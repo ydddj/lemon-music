@@ -194,7 +194,7 @@ import { api } from '../api.js'
 import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
-import { refreshPluginBootstrap } from '../stores/plugins.js'
+import { loadPluginUi } from '../stores/pluginUi.js'
 import ConfirmModal from '../components/ConfirmModal.vue'
 
 defineOptions({ name: 'PluginStore' })
@@ -270,12 +270,12 @@ async function reloadOnline(force = false) {
 async function reloadAll() {
   error.value = ''
   notice.value = ''
-  await Promise.all([reloadLocal(), reloadOnline(true)])
+  await Promise.all([reloadLocal(), reloadOnline(true), loadPluginUi({ force: true })])
 }
 
-function applyCatalog(res) {
+async function applyCatalog(res) {
   catalog.value = res?.data || res
-  refreshPluginBootstrap()
+  await loadPluginUi({ force: true })
 }
 
 async function enable(p) {
@@ -283,7 +283,7 @@ async function enable(p) {
   error.value = ''
   notice.value = ''
   try {
-    applyCatalog(await api.plugins.enable(p.id))
+    await applyCatalog(await api.plugins.enable(p.id))
     notice.value = `已启用「${p.name}」`
     await reloadOnline(false)
   } catch (e) {
@@ -298,7 +298,7 @@ async function disable(p) {
   error.value = ''
   notice.value = ''
   try {
-    applyCatalog(await api.plugins.disable(p.id))
+    await applyCatalog(await api.plugins.disable(p.id))
     notice.value = `已停用「${p.name}」`
     await reloadOnline(false)
   } catch (e) {
@@ -335,7 +335,7 @@ async function confirmUninstall() {
   error.value = ''
   notice.value = ''
   try {
-    applyCatalog(await api.plugins.uninstall(p.id))
+    await applyCatalog(await api.plugins.uninstall(p.id))
     notice.value = `已卸载「${p.name}」`
     uninstallTarget.value = null
     await reloadOnline(false)
@@ -351,7 +351,7 @@ async function installOnline(p) {
   error.value = ''
   notice.value = ''
   try {
-    applyCatalog(await api.plugins.installOnline({
+    await applyCatalog(await api.plugins.installOnline({
       id: p.id,
       zipUrl: p.zipUrlOrigin || p.zipUrl,
       zipUrls: p.zipUrls,
@@ -373,7 +373,7 @@ async function onImport(ev) {
   error.value = ''
   notice.value = ''
   try {
-    applyCatalog(await api.plugins.importZip(file))
+    await applyCatalog(await api.plugins.importZip(file))
     notice.value = '插件已导入并启用'
     await reloadOnline(false)
   } catch (e) {

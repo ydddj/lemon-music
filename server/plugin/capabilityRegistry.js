@@ -5,6 +5,7 @@
 
 import { unregisterPluginHttp } from './httpRegistry.js'
 import { unregisterPluginUi } from './uiRegistry.js'
+import { unsubscribePluginEvents } from './eventBus.js'
 
 export const PLUGIN_API_VERSION = 1
 
@@ -12,6 +13,16 @@ export const PLUGIN_API_VERSION = 1
 const byCapability = new Map()
 /** @type {Map<string, Set<string>>} */
 const capsByPlugin = new Map()
+
+function unregisterPluginCapabilities(id) {
+  const owned = capsByPlugin.get(id)
+  if (!owned) return
+  for (const capId of owned) {
+    const row = byCapability.get(capId)
+    if (row?.pluginId === id) byCapability.delete(capId)
+  }
+  capsByPlugin.delete(id)
+}
 
 export function registerCapabilities(pluginId, payload = {}) {
   const id = String(pluginId || '').trim()
@@ -40,7 +51,7 @@ export function registerCapabilities(pluginId, payload = {}) {
     }
   }
 
-  unregisterPlugin(id)
+  unregisterPluginCapabilities(id)
   const owned = new Set()
   for (const [capId, impl] of Object.entries(capabilities)) {
     byCapability.set(capId, { pluginId: id, impl: impl && typeof impl === 'object' ? impl : {} })
@@ -53,16 +64,10 @@ export function registerCapabilities(pluginId, payload = {}) {
 export function unregisterPlugin(pluginId) {
   const id = String(pluginId || '').trim()
   if (!id) return
-  const owned = capsByPlugin.get(id)
-  if (owned) {
-    for (const capId of owned) {
-      const row = byCapability.get(capId)
-      if (row?.pluginId === id) byCapability.delete(capId)
-    }
-    capsByPlugin.delete(id)
-  }
+  unregisterPluginCapabilities(id)
   unregisterPluginHttp(id)
   unregisterPluginUi(id)
+  unsubscribePluginEvents(id)
 }
 
 export function hasCapability(capabilityId) {

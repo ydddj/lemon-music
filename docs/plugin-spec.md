@@ -174,6 +174,9 @@ my-plugin/
 | `library.write` | 写曲库相关数据（一期官方大包不需要；自定义插件慎用） |
 | `settings.read` | 读与插件相关的用户设置项 |
 | `settings.write` | 写插件私有设置命名空间 |
+| `events.play` | 通过 `api.on('play.resolved', handler)` 订阅播放取链成功事件（脱敏元数据，不含鉴权 URL / 票据） |
+| `events.library` | 通过 `api.on('library.favorites.changed', handler)` 订阅用户收藏变更 diff 事件（含 `origin` 来源标识） |
+| `download.enqueue` | 通过 `api.services.enqueueDownload(userId, track, opts)` 请求宿主合规下载入队（受用户下载权限、`onlineDownload` 能力与目录策略约束） |
 
 规则：
 
@@ -263,14 +266,26 @@ export async function deactivate() {
 }
 ```
 
-- **导入** → 校验清单 / 版本 / 权限 → 加载 `main` → `activate` → 成功才标记已启用。
-- **卸载** → `deactivate`（若有）→ `unregisterPlugin` → 删除包文件。
+- **导入 / 覆盖升级** → 校验清单 / 版本 / 权限 → 若已有旧活跃实例则先对原实例调用 `deactivate()` 并清理注册项 → 加载新 `main` → `activate` → 成功才标记已启用。
+- **停用 / 卸载** → 对已缓存的原模块实例调用 `deactivate(ctx)`（绝不重新加载新实例）→ `unregisterPlugin`（自动清理能力、HTTP 路由、UI 贡献与事件监听器）→（卸载时）删除包文件。
 - 无「包内半开」：不做「已导入但关闭在线」的二级开关；要关就卸载。
 
-### 6.4 前端门控
+### 6.4 可选事件钩子与受控宿主服务（`pluginApiVersion = 1` 向后兼容扩展）
+
+`activate(api)` 可选使用以下宿主能力（旧插件忽略即可，完全向后兼容）：
+
+1. **事件订阅 `api.on(eventName, handler)`**（返回幂等 `unsubscribe()`；插件停用/卸载时由 `unregisterPlugin(pluginId)` 自动解绑；派发采用异步隔离，单监听器异常不影响宿主或其它插件）：
+   - `play.resolved`（需 `events.play` 权限）：`POST /api/play/url` 成功返回后触发，载荷 `{ userId, track, quality, mimeType, local, resolvedAt }`，不包含 `ticket`/`token`/`cookie` 或带鉴权参数的原始 URL。
+   - `library.favorites.changed`（需 `events.library` 权限）：`setLibraryUserData` 写入 `library.favorites` 且存在增删变化时触发，载荷 `{ userId, origin: 'user' | 'subsonic' | 'backup', added, removed, timestamp }`（插件可按 `origin === 'backup'` 跳过备份恢复批量事件）。
+2. **受控宿主服务 `api.services`**：
+   - `checkTrackExistsInLibrary(userId, { name, singer, album })`（需 `library.read` 权限）：复用宿主同曲索引与目录查重逻辑，结果严格收敛在目标用户可访问目录内。
+   - `enqueueDownload(userId, track, opts)`（需 `download.enqueue` 权限）：强制校验 `onlineDownload` 能力、`isDownloadAllowedForUser`、平台启用状态、激活音源及 `download.pathPolicy` / 用户目录边界，禁止指定 `replacePath` 或强制覆写本地文件。
+
+### 6.5 前端门控与路由命名安全
 
 - 建议接口：`GET /api/plugins/capabilities`（或并入 bootstrap），返回当前已注册能力 ID 列表。
 - 路由与菜单**只问** `has('discover')` 等，禁止硬编码「必有音源」。
+- 插件动态路由名在前端统一规范为 `plugin:${pluginId}:<name>` 前缀，禁止覆盖或移除宿主保留路由名与核心路径。
 
 ---
 

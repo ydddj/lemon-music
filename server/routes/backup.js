@@ -170,7 +170,7 @@ backupRouter.post('/import', (req, res) => {
       recentPlays: nextRecent,
       playStats: nextPlayStats,
       revision: (current.revision || 0) + 1,
-    })
+    }, { origin: 'backup' })
 
     const toSet = {}
     for (const key of EXPORTABLE_USER_KEYS) {

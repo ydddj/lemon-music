@@ -1,10 +1,18 @@
 import { computed, ref, watch } from 'vue'
 import { router } from '../router.js'
 import { pluginBootstrap, pluginBootstrapReady, refreshPluginBootstrap } from './plugins.js'
+import {
+  normalizePluginRouteName,
+  syncPluginRoutesToRouter,
+} from '../utils/pluginRouteSync.js'
 
 const synced = ref(false)
-const dynamicNames = new Set()
-let lastSignature = ''
+const routeSyncState = {
+  dynamicNames: new Set(),
+  lastSignature: '',
+  reservedNames: null,
+  reservedPaths: null,
+}
 let guardInstalled = false
 let watching = false
 let syncing = null
@@ -45,53 +53,14 @@ function routeMatches(pattern, path) {
   return re.test(cur)
 }
 
-function orderPluginRoutes(routes) {
-  return [...routes].sort((a, b) => {
-    const ad = String(a.path || '').includes(':') ? 1 : 0
-    const bd = String(b.path || '').includes(':') ? 1 : 0
-    if (ad !== bd) return ad - bd
-    return (Number(a.order) || 0) - (Number(b.order) || 0)
-  })
-}
-
-function routeSignature(routes) {
-  return JSON.stringify(routes.map((row) => ([
-    row.name,
-    row.path,
-    row.pluginId,
-    row.entry,
-    Boolean(row.contentFixed),
-    Boolean(row.hidePlayerBar),
-    row.styleEntry || 'mv.css',
-    row.skeleton || 'default',
-  ])))
-}
-
-function clearDynamicRoutes() {
-  for (const name of [...dynamicNames]) {
-    if (router.hasRoute(name)) router.removeRoute(name)
-    dynamicNames.delete(name)
-  }
-}
-
 export function syncPluginUiRoutes() {
-  const ordered = orderPluginRoutes(pluginUiRoutes.value)
-  const signature = routeSignature(ordered)
-  if (signature === lastSignature && ordered.every((row) => {
-    const name = String(row.name || `Plugin_${row.pluginId}_${row.path}`)
-    return router.hasRoute(name)
-  })) {
-    synced.value = true
-    return ordered
-  }
-
-  clearDynamicRoutes()
-  for (const row of ordered) {
-    const name = String(row.name || `Plugin_${row.pluginId}_${row.path}`)
-    if (router.hasRoute(name)) router.removeRoute(name)
-    router.addRoute({
+  const registered = syncPluginRoutesToRouter(
+    router,
+    pluginUiRoutes.value,
+    routeSyncState,
+    (row, safeName) => ({
       path: row.path,
-      name,
+      name: safeName,
       component: () => import('../views/PluginPageHost.vue'),
       props: () => ({
         pluginId: row.pluginId,
@@ -101,16 +70,26 @@ export function syncPluginUiRoutes() {
       }),
       meta: {
         pluginId: row.pluginId,
+        pluginRouteName: safeName,
         skeleton: row.skeleton || 'default',
         hidePlayerBar: Boolean(row.hidePlayerBar),
         contentFixed: Boolean(row.contentFixed),
       },
-    })
-    dynamicNames.add(name)
-  }
-  lastSignature = signature
+    }),
+  )
   synced.value = true
-  return ordered
+  return registered
+}
+
+/** 别名导出，兼容调用方命名 */
+export const syncPluginDynamicRoutes = syncPluginUiRoutes
+export { normalizePluginRouteName }
+
+/** 刷新插件 bootstrap 并同步注册/移除动态路由（支持 { force: true } 穿透 60s 缓存） */
+export async function loadPluginUi({ force = false } = {}) {
+  const data = await refreshPluginBootstrap({ force })
+  syncPluginUiRoutes()
+  return data
 }
 
 /** 拉 bootstrap（如需）并注册插件路由；可在导航守卫里 await */

@@ -31,6 +31,11 @@ import { ensureSmoothPlayAac, canSmoothOrRepairTranscode, warmSmoothPlayAac } fr
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
 import { assertPluginCapability } from '../plugin/guards.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
+import {
+  emitPluginEvent,
+  hasPluginEventListeners,
+  stripSensitiveUrlParams,
+} from '../plugin/eventBus.js'
 import { ensureDlnaPlayMp3 } from '../utils/dlnaTranscode.js'
 import {
   getDlnaCastSlot,
@@ -358,6 +363,72 @@ playRouter.post('/ticket', (req, res) => {
   }
 })
 
+function inferPlayResolvedMimeType(rel, extra = {}, quality = '') {
+  if (extra?.local) {
+    const fmt = String(extra.format || '').toLowerCase()
+    if (extra.smooth) {
+      if (fmt === 'ape') return 'audio/wav'
+      return 'audio/mp4'
+    }
+    if (fmt && AUDIO_MIME[`.${fmt}`]) return AUDIO_MIME[`.${fmt}`]
+    return 'audio/mpeg'
+  }
+  const q = String(quality || '').toLowerCase()
+  if (q === 'flac' || q === 'flac24bit' || q === 'hires') return 'audio/flac'
+  if (q === 'ape') return 'audio/ape'
+  if (q === 'wav') return 'audio/wav'
+  if (q === 'm4a' || q === 'aac' || q === 'atmos') return 'audio/mp4'
+  try {
+    const u = new URL(String(rel || ''), 'http://lemon.local')
+    const upstream = u.searchParams.get('url')
+    if (upstream) return guessMimeFromUrl(upstream)
+  } catch {}
+  return 'audio/mpeg'
+}
+
+/**
+ * 构造脱敏后的 play.resolved 事件载荷。
+ * 严禁包含 ticket/token/cookie 或带鉴权参数的原始播放 URL。
+ */
+export function buildPlayResolvedPayload(req, { rel = '', extra = {} } = {}) {
+  const body = req?.body || {}
+  const isLocal = Boolean(extra?.local)
+  const source = isLocal
+    ? 'local'
+    : (extra?.podcast ? 'podcast' : (extra?.radio ? 'radio' : String(body.source || '').trim()))
+  const quality = isLocal
+    ? String(extra?.format || body.quality || '').trim()
+    : String(body.quality || (extra?.podcast || extra?.radio ? '' : '128k')).trim()
+  const track = {
+    id: String(body.trackId || body.id || body.songId || '').trim(),
+    songId: String(body.songId || body.id || '').trim(),
+    name: String(body.name || body.title || '').trim(),
+    singer: String(body.singer || body.artist || '').trim(),
+    album: String(body.album || body.albumName || '').trim(),
+    source,
+    duration: body.duration ?? '',
+    interval: String(body.interval || '').trim(),
+    hash: String(body.hash || '').trim(),
+    songmid: String(body.songmid || '').trim(),
+    copyrightId: String(body.copyrightId || '').trim(),
+    albumAudioId: String(body.albumAudioId || '').trim(),
+    musicId: String(body.musicId || '').trim(),
+    rid: String(body.rid || '').trim(),
+    strMediaMid: String(body.strMediaMid || '').trim(),
+    albumId: String(body.albumId || body.albumMid || body.albummid || '').trim(),
+    albumMid: String(body.albumMid || body.albummid || body.albumId || '').trim(),
+    picUrl: stripSensitiveUrlParams(body.picUrl || body.img || ''),
+  }
+  return {
+    userId: String(req?.user?.id || ''),
+    track,
+    quality,
+    mimeType: inferPlayResolvedMimeType(rel, extra, quality),
+    local: isLocal,
+    resolvedAt: Date.now(),
+  }
+}
+
 playRouter.post('/url', async (req, res) => {
   try {
     const { rel, extra } = await resolvePlayStreamRel(req)
@@ -366,6 +437,9 @@ playRouter.post('/url', async (req, res) => {
       url: signPlayStreamUrl(rel, req),
       ...(extra || {}),
     })
+    if (hasPluginEventListeners('play.resolved')) {
+      void emitPluginEvent('play.resolved', buildPlayResolvedPayload(req, { rel, extra }))
+    }
   } catch (e) {
     const offer = buildSourceFallbackOffer(e)
     if (offer) {

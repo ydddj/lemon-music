@@ -480,7 +480,7 @@ async function streamLocalFile(req, res, filePath, { forceTranscode = false, tim
 /** Subsonic 写库后通知 Web（WS library:user-data-changed） */
 function bumpAndNotifyUserData(userId, patch, baseRevision = 0) {
   const revision = (Number(baseRevision) || 0) + 1
-  setLibraryUserData(userId, { ...patch, revision })
+  setLibraryUserData(userId, { ...patch, revision }, { origin: 'subsonic' })
   notifyLibraryUserDataChanged(userId, { revision })
   return revision
 }

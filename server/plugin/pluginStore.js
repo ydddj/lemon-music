@@ -11,6 +11,8 @@ import {
 import {
   activatePluginDir,
   deactivatePluginModule,
+  isPluginActive,
+  listActivePluginIds,
   readPluginManifest,
 } from './loader.js'
 import {
@@ -395,6 +397,11 @@ export async function importPluginZip(zipPath) {
     }
     const manifest = readPluginManifest(root)
     const dest = getPluginInstallDir(manifest.id)
+    // 覆盖升级前先停用旧实例并清理其全部注册项，防止旧定时器/句柄泄漏
+    if (isPluginActive(manifest.id) || fs.existsSync(dest)) {
+      await deactivatePluginModule(dest, manifest.id)
+      await invalidateMvBridgeIfNeeded(manifest.id)
+    }
     rmDirSafe(dest)
     copyDirSync(root, dest)
     ensurePluginPackageJson(dest)
@@ -446,11 +453,25 @@ export async function uninstallPlugin(pluginId) {
   return listPluginCatalog()
 }
 
-/** 启动时按 state 启用插件；无 state 则写入默认三项 */
-export async function bootPlugins() {
-  if (bootPromise) return bootPromise
-  bootPromise = (async () => {
+/** 启动时按 state 启用插件；支持 { force: true } 强制重引导并清理已下线的活跃插件 */
+export async function bootPlugins({ force = false } = {}) {
+  if (!force && bootPromise) return bootPromise
+  if (force && bootPromise) {
+    try { await bootPromise } catch {}
+    bootPromise = null
+  }
+  const run = (async () => {
     const state = ensureState()
+    const enabledSet = new Set(state.enabled)
+    if (force) {
+      for (const activeId of listActivePluginIds()) {
+        if (!enabledSet.has(activeId)) {
+          const hit = resolvePluginDir(activeId, state)
+          await deactivatePluginModule(hit?.dir || '', activeId)
+          await invalidateMvBridgeIfNeeded(activeId)
+        }
+      }
+    }
     const errors = []
     for (const id of state.enabled) {
       try {
@@ -462,7 +483,8 @@ export async function bootPlugins() {
     }
     return { ...snapshotRegistry(), errors }
   })()
-  return bootPromise
+  bootPromise = run
+  return run
 }
 
 export function getPluginBootstrap() {

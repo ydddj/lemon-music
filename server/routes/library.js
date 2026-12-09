@@ -1176,7 +1176,7 @@ libraryRouter.put('/user-data', (req, res) => {
       recentPlays,
       playStats,
       revision: (hasRev || hasBase) ? nextRevision : undefined,
-    })
+    }, { origin: 'user' })
     notifyLibraryUserDataChanged(req.user.id, { revision: (hasRev || hasBase) ? nextRevision : serverRev })
     const saved = getLibraryUserData(req.user.id)
     res.json({ ok: true, revision: saved.revision, data: saved })

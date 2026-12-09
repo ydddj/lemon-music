@@ -178,10 +178,11 @@ pluginsRouter.post('/uninstall', requireAdmin, async (req, res) => {
   }
 })
 
-/** 供启动脚本调用；路由侧也可手动刷新 */
-pluginsRouter.post('/boot', requireAdmin, async (_req, res) => {
+/** 供启动脚本调用；路由侧也可手动强制刷新 */
+pluginsRouter.post('/boot', requireAdmin, async (req, res) => {
   try {
-    const data = await bootPlugins()
+    const force = req.body?.force !== false
+    const data = await bootPlugins({ force })
     res.json({ ok: true, data })
   } catch (e) {
     res.status(500).json({ error: formatUserError(e, '插件启动失败') })

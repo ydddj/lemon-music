@@ -40,27 +40,32 @@ export const pluginFlags = computed(() => {
 
 let loading = null
 let lastFetchAt = 0
+let fetchSeq = 0
 const BOOTSTRAP_TTL_MS = 60_000
 
 export async function refreshPluginBootstrap({ force = false } = {}) {
   if (!force && pluginBootstrapReady.value && (Date.now() - lastFetchAt) < BOOTSTRAP_TTL_MS) {
     return pluginBootstrap.value
   }
-  if (loading) return loading
-  loading = (async () => {
+  if (!force && loading) return loading
+  const seq = ++fetchSeq
+  const req = (async () => {
     try {
       const res = await api.plugins.bootstrap()
-      pluginBootstrap.value = res?.data || res
-      pluginBootstrapReady.value = true
-      lastFetchAt = Date.now()
+      if (seq === fetchSeq) {
+        pluginBootstrap.value = res?.data || res
+        pluginBootstrapReady.value = true
+        lastFetchAt = Date.now()
+      }
     } catch {
       // 后端未就绪：保持「全开」兼容，避免侧栏闪空
     } finally {
-      loading = null
+      if (loading === req) loading = null
     }
     return pluginBootstrap.value
   })()
-  return loading
+  loading = req
+  return req
 }
 
 /**
