@@ -1095,40 +1095,57 @@ test('CS-R2-002: api.services 音质证据、skipOnlyIfMeetsFloor 放行/跳过�
     singer: '周杰伦',
     qualityFloor: 'FLAC',
   })
+  assert.equal(q128VsFlac.qualityVerified, true)
+  assert.equal(q128VsFlac.verifiedQuality, '128k')
   assert.equal(q128VsFlac.bestQuality, '128k')
   assert.equal(q128VsFlac.isLossless, false)
   assert.equal(q128VsFlac.meetsQualityFloor, false)
+  assert.equal(q128VsFlac.qualityMatchStatus, 'verified_below')
 
   const q128Vs128 = await services.checkTrackExistsInLibrary(userA.id, {
     name: '夜曲',
     singer: '周杰伦',
     qualityFloor: '128k',
   })
+  assert.equal(q128Vs128.qualityVerified, true)
   assert.equal(q128Vs128.meetsQualityFloor, true)
+  assert.equal(q128Vs128.qualityMatchStatus, 'verified_meet')
 
-  // 4. 未知码率 MP3 保守判定：320k / flac 未达标，128k 达标
+  // 4. 探测失败的未知码率 MP3 与损坏假 FLAC：严格判 unverified，绝不盲判达标
   const qUnknownVsFlac = await services.checkTrackExistsInLibrary(userA.id, {
     name: '枫',
     singer: '周杰伦',
     qualityFloor: 'flac',
   })
+  assert.equal(qUnknownVsFlac.qualityVerified, false)
+  assert.equal(qUnknownVsFlac.verifiedQuality, '')
   assert.equal(qUnknownVsFlac.bestQuality, '')
   assert.equal(qUnknownVsFlac.isLossless, false)
   assert.equal(qUnknownVsFlac.meetsQualityFloor, false)
-
-  const qUnknownVs320 = await services.checkTrackExistsInLibrary(userA.id, {
-    name: '枫',
-    singer: '周杰伦',
-    qualityFloor: '320k',
-  })
-  assert.equal(qUnknownVs320.meetsQualityFloor, false)
+  assert.equal(qUnknownVsFlac.qualityMatchStatus, 'unverified')
 
   const qUnknownVs128 = await services.checkTrackExistsInLibrary(userA.id, {
     name: '枫',
     singer: '周杰伦',
     qualityFloor: '128k',
   })
-  assert.equal(qUnknownVs128.meetsQualityFloor, true)
+  assert.equal(qUnknownVs128.qualityVerified, false)
+  assert.equal(qUnknownVs128.meetsQualityFloor, false)
+  assert.equal(qUnknownVs128.qualityMatchStatus, 'unverified')
+
+  const fakeFlacFile = path.join(personalDownloadDirA, '轨迹 - 周杰伦.flac')
+  fs.writeFileSync(fakeFlacFile, Buffer.from('fLaC-invalid-header-bytes'))
+  const qFakeFlac = await services.checkTrackExistsInLibrary(userA.id, {
+    name: '轨迹',
+    singer: '周杰伦',
+    qualityFloor: 'flac',
+  })
+  assert.equal(qFakeFlac.exists, true)
+  assert.equal(qFakeFlac.qualityVerified, false)
+  assert.equal(qFakeFlac.verifiedQuality, '')
+  assert.equal(qFakeFlac.isLossless, false)
+  assert.equal(qFakeFlac.meetsQualityFloor, false)
+  assert.equal(qFakeFlac.qualityMatchStatus, 'unverified')
 
   // 5. 混合 320k + FLAC：择优为 FLAC，满足 flac 底线但不满足 hires 底线
   const qMixedFlac = await services.checkTrackExistsInLibrary(userA.id, {
@@ -1137,9 +1154,12 @@ test('CS-R2-002: api.services 音质证据、skipOnlyIfMeetsFloor 放行/跳过�
     qualityFloor: 'flac',
   })
   assert.equal(qMixedFlac.bestFile?.filePath, mixedFlacPath)
+  assert.equal(qMixedFlac.qualityVerified, true)
+  assert.equal(qMixedFlac.verifiedQuality, 'flac')
   assert.equal(qMixedFlac.bestQuality, 'flac')
   assert.equal(qMixedFlac.isLossless, true)
   assert.equal(qMixedFlac.meetsQualityFloor, true)
+  assert.equal(qMixedFlac.qualityMatchStatus, 'verified_meet')
 
   const qMixedHires = await services.checkTrackExistsInLibrary(userA.id, {
     name: '发如雪',
@@ -1147,6 +1167,7 @@ test('CS-R2-002: api.services 音质证据、skipOnlyIfMeetsFloor 放行/跳过�
     qualityFloor: 'hires',
   })
   assert.equal(qMixedHires.meetsQualityFloor, false)
+  assert.equal(qMixedHires.qualityMatchStatus, 'verified_below')
 
   // 6. Live 版本不被原曲误命中
   const qLiveMiss = await services.checkTrackExistsInLibrary(userA.id, {
@@ -1222,23 +1243,26 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
     assert.equal(skipNoFloor.reason, 'already_exists')
     assert.equal(enqueuedCalls.length, 0)
 
-    // 8c. 本地仅 128k + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 放行入队并标记 existingBelowFloor
+    // 8c. 本地仅 128k + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 放行入队、透传 upgradeBelowFloor 与显式 durationMs
     const allowUpgrade = await services.enqueueDownload(
       userA.id,
-      { name: '夜曲', singer: '周杰伦', source: 'wy', durationMs: 226000, forceOverwrite: true },
+      { name: '夜曲', singer: '周杰伦', source: 'wy', durationMs: 8000, forceOverwrite: true },
       { skipIfExists: true, skipOnlyIfMeetsFloor: true, quality: 'flac', qualityFloor: 'FLAC', qualityPolicy: 'floor' },
     )
     assert.equal(allowUpgrade.ok, true)
     assert.equal(allowUpgrade.added.length, 1)
     assert.equal(allowUpgrade.existingBelowFloor, true)
     assert.equal(allowUpgrade.existingBestQuality, '128k')
+    assert.equal(allowUpgrade.existingQualityMatchStatus, 'verified_below')
     assert.equal(enqueuedCalls.length, 1)
-    assert.equal(enqueuedCalls[0].tasks[0].duration, 226000)
+    assert.equal(enqueuedCalls[0].tasks[0].duration, '', '不得把 durationMs 盲复制到歧义 duration 字段')
+    assert.equal(enqueuedCalls[0].tasks[0].durationMs, 8000)
     assert.equal(enqueuedCalls[0].tasks[0].qualityFloor, 'flac')
+    assert.equal(enqueuedCalls[0].tasks[0].upgradeBelowFloor, true)
     assert.equal(enqueuedCalls[0].tasks[0].replacePath, '')
     assert.equal(enqueuedCalls[0].tasks[0].forceOverwrite, false)
 
-    // 8d. 本地已有 FLAC + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 短路跳过
+    // 8d. 本地已有实测 FLAC + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 短路跳过
     const skipMeets = await services.enqueueDownload(
       userA.id,
       { name: '发如雪', singer: '周杰伦', source: 'wy' },
@@ -1247,17 +1271,21 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
     assert.equal(skipMeets.skipped, 1)
     assert.equal(skipMeets.reason, 'already_exists')
     assert.equal(skipMeets.existingBestQuality, 'flac')
+    assert.equal(skipMeets.qualityVerified, true)
+    assert.equal(skipMeets.qualityMatchStatus, 'verified_meet')
     assert.equal(skipMeets.meetsQualityFloor, true)
     assert.equal(enqueuedCalls.length, 1)
 
-    // 8e. track.duration 优先于 track.durationMs；仅传 durationMs 时正确透传
+    // 8e. track.duration 与 track.durationMs 独立透传，互不覆盖
     const durPriority = await services.enqueueDownload(
       userA.id,
-      { name: '告白气球', singer: '周杰伦', source: 'wy', duration: 215, durationMs: 999000 },
+      { name: '告白气球', singer: '周杰伦', source: 'wy', duration: 215, durationMs: 215000 },
       { quality: 'flac' },
     )
     assert.equal(durPriority.ok, true)
     assert.equal(enqueuedCalls[1].tasks[0].duration, 215)
+    assert.equal(enqueuedCalls[1].tasks[0].durationMs, 215000)
+    assert.equal(enqueuedCalls[1].tasks[0].upgradeBelowFloor, false)
   } finally {
     unloadSource('test_src_csr2')
     unregisterPlugin('test.cs.r2.cap')

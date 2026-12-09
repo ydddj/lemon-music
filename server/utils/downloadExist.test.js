@@ -24,13 +24,18 @@ const { addMusicPath, setDownloadSavePath } = await import('./filePaths.js')
 const { ensureLibraryCacheTable, normalizeAudioFileBaseKey } = await import('./libraryCache.js')
 const {
   entryMatchesDownloadTask,
+  evaluateVerifiedQualityFloor,
   findExistingSameNameFiles,
   inferQualityFromAudioMeta,
+  inferVerifiedAudioQuality,
   isSameAudioBaseName,
   pickBestExistingFile,
+  probeLocalFileQuality,
   resolveTaskBaseName,
 } = await import('./downloadExist.js')
 const { qualityRank, isQualityWithinFloor } = await import('./downloadQuality.js')
+const { detectPreviewClip, resolveExpectedDurationSeconds } = await import('./audioDuration.js')
+const { parseTrackDurationSec } = await import('../../shared/songIdentity.js')
 
 addMusicPath(musicDir)
 setDownloadSavePath(downloadDir)
@@ -198,4 +203,140 @@ test('CS-R2-002: qualityRank 正确排布 192k 与大小写，pickBestExistingFi
     mixedPicked.all.map((x) => x.quality),
     ['hires', 'flac', '320k', '128k'],
   )
+})
+
+test('CS-R3-P1-2: 严格实测达标证据拆分（16bit WAV 不误判 hires、高码率 AAC 不误判 atmos、假 FLAC 判 unverified）', async () => {
+  const makeWav = ({ sampleRate = 44100, bitsPerSample = 16, channels = 2, dataLen = 4096 } = {}) => {
+    const buf = Buffer.alloc(44 + dataLen, 0)
+    buf.write('RIFF', 0)
+    buf.writeUInt32LE(36 + dataLen, 4)
+    buf.write('WAVE', 8)
+    buf.write('fmt ', 12)
+    buf.writeUInt32LE(16, 16)
+    buf.writeUInt16LE(1, 20)
+    buf.writeUInt16LE(channels, 22)
+    buf.writeUInt32LE(sampleRate, 24)
+    buf.writeUInt32LE(sampleRate * channels * (bitsPerSample / 8), 28)
+    buf.writeUInt16LE(channels * (bitsPerSample / 8), 32)
+    buf.writeUInt16LE(bitsPerSample, 34)
+    buf.write('data', 36)
+    buf.writeUInt32LE(dataLen, 40)
+    return buf
+  }
+
+  // 1. 16bit/44.1kHz WAV -> verifiedQuality='flac'，满足 flac 但不满足 hires
+  const wav16Path = path.join(musicDir, 'strict-wav16.wav')
+  const wav24Path = path.join(musicDir, 'strict-wav24-96.wav')
+  const fakeFlacPath = path.join(musicDir, 'strict-fake.flac')
+  const spoofedMp3AsFlac = path.join(musicDir, 'strict-mp3-as-flac.flac')
+  const real320Path = path.join(musicDir, 'strict-320.mp3')
+
+  fs.writeFileSync(wav16Path, makeWav({ sampleRate: 44100, bitsPerSample: 16 }))
+  fs.writeFileSync(wav24Path, makeWav({ sampleRate: 96000, bitsPerSample: 24 }))
+  fs.writeFileSync(fakeFlacPath, Buffer.from('fLaC-corrupted-not-real-audio'))
+  fs.writeFileSync(spoofedMp3AsFlac, makeMp3Buffer(128))
+  fs.writeFileSync(real320Path, makeMp3Buffer(320))
+
+  const probedWav16 = await probeLocalFileQuality(wav16Path)
+  assert.equal(probedWav16.qualityVerified, true)
+  assert.equal(probedWav16.verifiedQuality, 'flac')
+  assert.equal(probedWav16.isVerifiedLossless, true)
+  assert.equal(evaluateVerifiedQualityFloor(probedWav16, 'flac').meetsQualityFloor, true)
+  assert.equal(evaluateVerifiedQualityFloor(probedWav16, 'flac').qualityMatchStatus, 'verified_meet')
+  assert.equal(evaluateVerifiedQualityFloor(probedWav16, 'hires').meetsQualityFloor, false)
+  assert.equal(evaluateVerifiedQualityFloor(probedWav16, 'hires').qualityMatchStatus, 'verified_below')
+
+  const probedWav24 = await probeLocalFileQuality(wav24Path)
+  assert.equal(probedWav24.qualityVerified, true)
+  assert.equal(probedWav24.verifiedQuality, 'hires')
+  assert.equal(evaluateVerifiedQualityFloor(probedWav24, 'hires').meetsQualityFloor, true)
+
+  // 2. 损坏假 .flac：绝不凭扩展名判无损，返回 unverified
+  const probedFake = await probeLocalFileQuality(fakeFlacPath)
+  assert.equal(probedFake.probeOk, false)
+  assert.equal(probedFake.qualityVerified, false)
+  assert.equal(probedFake.verifiedQuality, '')
+  assert.equal(probedFake.isVerifiedLossless, false)
+  const fakeEval = evaluateVerifiedQualityFloor(probedFake, 'flac')
+  assert.equal(fakeEval.meetsQualityFloor, false)
+  assert.equal(fakeEval.qualityMatchStatus, 'unverified')
+
+  // 3. 改后缀 128k MP3 伪装为 .flac：绝不判无损
+  const probedSpoof = await probeLocalFileQuality(spoofedMp3AsFlac)
+  assert.equal(probedSpoof.isVerifiedLossless, false)
+  assert.equal(evaluateVerifiedQualityFloor(probedSpoof, 'flac').meetsQualityFloor, false)
+
+  // 4. 高码率普通 AAC（>= 700kbps，非 ALAC / 非 Atmos JOC）最高归 320k，不判 atmos/无损
+  const highBitrateAac = inferVerifiedAudioQuality({
+    probeOk: true,
+    codec: 'MPEG-4/AAC',
+    container: 'M4A/mp42/isom',
+    lossless: false,
+    bitrate: 820000,
+    sampleRate: 48000,
+    bitsPerSample: 0,
+  })
+  assert.equal(highBitrateAac.qualityVerified, true)
+  assert.equal(highBitrateAac.verifiedQuality, '320k')
+  assert.equal(highBitrateAac.isLossless, false)
+
+  // 显式 Atmos JOC 仍可识别
+  const atmosJoc = inferVerifiedAudioQuality({
+    probeOk: true,
+    codec: 'E-AC-3 JOC',
+    container: 'MP4',
+    lossless: false,
+    bitrate: 768000,
+    sampleRate: 48000,
+  })
+  assert.equal(atmosJoc.qualityVerified, true)
+  assert.equal(atmosJoc.verifiedQuality, 'atmos')
+
+  // 5. pickBestExistingFile 优先已实测文件高于未验证的假 .flac
+  const picked = await pickBestExistingFile([fakeFlacPath, real320Path])
+  assert.equal(picked.best.filePath, real320Path)
+  assert.equal(picked.best.qualityVerified, true)
+  assert.equal(picked.best.verifiedQuality, '320k')
+})
+
+test('CS-R3-005: 显式 durationMs 精确按毫秒换算秒，8000ms/10000ms 不误算为 8000s/10000s', () => {
+  assert.equal(resolveExpectedDurationSeconds({ durationMs: 8000 }), 8)
+  assert.equal(resolveExpectedDurationSeconds({ durationMs: 10000 }), 10)
+  assert.equal(resolveExpectedDurationSeconds({ durationMs: 226000 }), 226)
+  assert.equal(resolveExpectedDurationSeconds({ durationMs: 8000, duration: 999 }), 8)
+  assert.equal(resolveExpectedDurationSeconds({ interval: '03:46' }), 226)
+  assert.equal(parseTrackDurationSec({ durationMs: 8000 }), 8)
+  assert.equal(parseTrackDurationSec({ durationMs: 10000 }), 10)
+
+  // 60s 音频对照 8000ms (8s) 或 10000ms (10s) 绝不误判为试听片段
+  assert.equal(
+    detectPreviewClip(60, resolveExpectedDurationSeconds({ durationMs: 8000 }), { forDownload: true }),
+    null,
+  )
+  assert.equal(
+    detectPreviewClip(60, resolveExpectedDurationSeconds({ durationMs: 10000 }), { forDownload: true }),
+    null,
+  )
+})
+
+test('CS-R3-OPT-1: library_index 兜底粗筛支持范围优先分批复核，不被其他目录 100+ 候选挤出', () => {
+  const otherDir = path.join(tmpRoot, 'other-user-dir')
+  fs.mkdirSync(otherDir, { recursive: true })
+  const db = getDB()
+  const ins = db.prepare(`
+    INSERT OR REPLACE INTO library_index (file_path, mtime, size, meta_json, title, artist, file_base, track_id)
+    VALUES (?, ?, ?, '{}', '', '', ?, ?)
+  `)
+  // 先插 110 条其他目录的匹配行（远超旧 LIMIT 80）
+  for (let i = 0; i < 110; i += 1) {
+    const fp = path.join(otherDir, `周杰伦 - 七里香 (${i}).flac`)
+    ins.run(fp, Date.now(), 64, normalizeAudioFileBaseKey(fp), `opt1_other_${i}`)
+  }
+  // 再在合法 musicDir 插入真实文件
+  const realTarget = path.join(musicDir, '05. 周杰伦 - 七里香 (国语).flac')
+  fs.writeFileSync(realTarget, makeFlacBuffer())
+  ins.run(realTarget, Date.now(), 64, normalizeAudioFileBaseKey(realTarget), 'opt1_real_target')
+
+  const hits = findExistingSameNameFiles({ name: '七里香', singer: '周杰伦' }, { __savePath: downloadDir })
+  assert.ok(hits.includes(realTarget), '不应被其他目录超过 80 条的粗筛记录挤出')
 })

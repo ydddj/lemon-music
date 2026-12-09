@@ -225,7 +225,11 @@ async function attachWordLyric(lrc, merged = {}, task = {}) {
 
   // 1) 酷狗 KRC：覆盖面广、解密简单，多数曲目有逐字
   try {
-    const durationMs = Number(merged.duration || task.duration || 0)
+    const explicitDurationMs = Number(merged.durationMs || task.durationMs || 0)
+    const rawDur = Number(merged.duration || task.duration || 0)
+    const durationMs = explicitDurationMs > 0
+      ? Math.round(explicitDurationMs)
+      : (rawDur > 10000 ? Math.round(rawDur) : (rawDur > 0 ? Math.round(rawDur * 1000) : 0))
     const intervalSec = parseIntervalToMs(merged.interval || task.interval)
     const ylyric = await fetchKugouWordLyricByKeyword(
       merged.name || task?.name || '',

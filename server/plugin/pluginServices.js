@@ -11,10 +11,11 @@ import { hasCapability } from './capabilityRegistry.js'
 import { findUserById } from '../utils/auth.js'
 import { getMergedSettings } from '../utils/userSettings.js'
 import {
+  evaluateVerifiedQualityFloor,
   findExistingSameNameFiles,
+  normalizeQualityFloor,
   pickBestExistingFile,
 } from '../utils/downloadExist.js'
-import { QUALITY_LADDER, qualityRank } from '../utils/downloadQuality.js'
 import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
@@ -116,50 +117,14 @@ function assertDownloadPathBoundary(userId, track = {}, opts = {}) {
   }
 }
 
-const VALID_QUALITY_FLOORS = new Set([...QUALITY_LADDER, '192k'])
-const LOSSLESS_QUALITIES = new Set(['master', 'atmos_plus', 'atmos', 'hires', 'flac24bit', 'flac'])
 const LOSSLESS_EXTS = new Set(['flac', 'wav', 'ape', 'aiff', 'aif', 'alac', 'dsf', 'dff'])
-const LOSSY_EXTS = new Set(['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'mp4'])
 const MAX_PROBED_EXISTING_FILES = 20
 const MAX_MATCHED_FILES_RETURNED = 5
-
-function normalizeQualityFloor(raw) {
-  const q = String(raw || '').trim().toLowerCase()
-  return VALID_QUALITY_FLOORS.has(q) ? q : ''
-}
 
 function resolveFileFormatExt(file) {
   const fromFormat = String(file?.format || '').trim().toLowerCase().replace(/^\./, '')
   if (fromFormat) return fromFormat
   return path.extname(String(file?.filePath || file?.fileName || '')).slice(1).toLowerCase()
-}
-
-function isLosslessAudioFile(file) {
-  if (!file) return false
-  const q = String(file.quality || '').trim().toLowerCase()
-  if (q) return LOSSLESS_QUALITIES.has(q)
-  return LOSSLESS_EXTS.has(resolveFileFormatExt(file))
-}
-
-function evaluateMeetsQualityFloor(bestFile, floor) {
-  const normalizedFloor = normalizeQualityFloor(floor)
-  if (!normalizedFloor) return null
-  if (!bestFile) return false
-  const bestQ = String(bestFile.quality || '').trim().toLowerCase()
-  const floorRank = qualityRank(normalizedFloor)
-  if (bestQ && qualityRank(bestQ) < 999) {
-    return qualityRank(bestQ) <= floorRank
-  }
-  const ext = resolveFileFormatExt(bestFile)
-  if (LOSSY_EXTS.has(ext)) {
-    // 明确有损但码率未知：仅当底线为最低有损 128k 时保守放行，要求 192k/320k/无损一律判未达标
-    return floorRank >= qualityRank('128k')
-  }
-  if (LOSSLESS_EXTS.has(ext)) {
-    // 明确无损但采样率/位深未知：按标准无损 flac 保守判定（flac 及以下达标，Hi-Res/24bit 不盲判达标）
-    return qualityRank('flac') <= floorRank
-  }
-  return false
 }
 
 function prioritizeFilesForProbe(files = []) {
@@ -178,10 +143,14 @@ function formatBestFilePayload(file) {
   return {
     filePath: file.filePath,
     fileName: file.fileName,
-    quality: String(file.quality || '').trim().toLowerCase(),
+    quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
+    verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
+    qualityVerified: Boolean(file.qualityVerified),
     label: file.label || '未知音质',
     bitrate: Number(file.bitrate) || 0,
     sampleRate: Number(file.sampleRate) || 0,
+    bitsPerSample: Number(file.bitsPerSample) || 0,
+    codec: String(file.codec || '').trim(),
     format: resolveFileFormatExt(file),
     size: Number(file.size) || 0,
   }
@@ -191,7 +160,9 @@ function formatMatchedFilePayload(file) {
   return {
     filePath: file.filePath,
     fileName: file.fileName,
-    quality: String(file.quality || '').trim().toLowerCase(),
+    quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
+    verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
+    qualityVerified: Boolean(file.qualityVerified),
     label: file.label || '未知音质',
     format: resolveFileFormatExt(file),
     size: Number(file.size) || 0,
@@ -216,7 +187,10 @@ async function checkExistsForUser(userId, query = {}) {
       bestFile: null,
       bestQuality: '',
       isLossless: false,
+      qualityVerified: false,
+      verifiedQuality: '',
       meetsQualityFloor: normalizedFloor ? false : null,
+      qualityMatchStatus: null,
       matchedFiles: [],
     }
   }
@@ -250,13 +224,18 @@ async function checkExistsForUser(userId, query = {}) {
       bestFile: null,
       bestQuality: '',
       isLossless: false,
+      qualityVerified: false,
+      verifiedQuality: '',
       meetsQualityFloor: normalizedFloor ? false : null,
+      qualityMatchStatus: null,
       matchedFiles: [],
     }
   }
 
   const picked = await pickBestExistingFile(prioritizeFilesForProbe(files))
-  const bestFile = formatBestFilePayload(picked?.best || null)
+  const bestRaw = picked?.best || null
+  const floorEval = evaluateVerifiedQualityFloor(bestRaw, normalizedFloor)
+  const bestFile = formatBestFilePayload(bestRaw)
   const matchedFiles = (picked?.all || [])
     .slice(0, MAX_MATCHED_FILES_RETURNED)
     .map(formatMatchedFilePayload)
@@ -264,9 +243,12 @@ async function checkExistsForUser(userId, query = {}) {
   return {
     ...baseResult,
     bestFile,
-    bestQuality: bestFile?.quality || '',
-    isLossless: isLosslessAudioFile(bestFile),
-    meetsQualityFloor: normalizedFloor ? evaluateMeetsQualityFloor(bestFile, normalizedFloor) : null,
+    bestQuality: floorEval.verifiedQuality || bestFile?.quality || '',
+    isLossless: floorEval.isLossless,
+    qualityVerified: floorEval.qualityVerified,
+    verifiedQuality: floorEval.verifiedQuality,
+    meetsQualityFloor: floorEval.meetsQualityFloor,
+    qualityMatchStatus: floorEval.qualityMatchStatus,
     matchedFiles,
   }
 }
@@ -332,10 +314,11 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
 
     const rawQualityFloor = String(opts?.qualityFloor || track.qualityFloor || '').trim()
     const normalizedFloor = normalizeQualityFloor(rawQualityFloor)
+    const upgradeBelowFloor = Boolean(opts?.skipOnlyIfMeetsFloor && normalizedFloor)
     let existingBelowFloorInfo = null
 
     if (opts?.skipIfExists) {
-      const wantFloorCheck = Boolean(opts?.skipOnlyIfMeetsFloor && normalizedFloor)
+      const wantFloorCheck = upgradeBelowFloor
       const check = await checkExistsForUser(user.id, {
         name,
         singer: track.singer || track.artist || '',
@@ -352,7 +335,9 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
             reason: 'already_exists',
             existingFiles: check.files,
             ...(wantFloorCheck ? {
-              existingBestQuality: check.bestQuality || '',
+              existingBestQuality: check.verifiedQuality || check.bestQuality || '',
+              qualityVerified: check.qualityVerified,
+              qualityMatchStatus: check.qualityMatchStatus,
               meetsQualityFloor: true,
             } : {}),
             pathPolicy: saveInfo.pathPolicy,
@@ -361,7 +346,9 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
         }
         existingBelowFloorInfo = {
           existingBelowFloor: true,
-          existingBestQuality: check.bestQuality || '',
+          existingBestQuality: check.verifiedQuality || check.bestQuality || '',
+          existingQualityVerified: check.qualityVerified,
+          existingQualityMatchStatus: check.qualityMatchStatus,
         }
       }
     }
@@ -376,7 +363,11 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       && rawDuration !== '0'
     )
       ? rawDuration
-      : (track.durationMs || '')
+      : ''
+    const rawDurationMs = Number(track.durationMs)
+    const resolvedDurationMs = Number.isFinite(rawDurationMs) && rawDurationMs > 0
+      ? Math.round(rawDurationMs)
+      : 0
     const cleanTask = {
       name,
       singer: String(track.singer || track.artist || '').trim(),
@@ -385,10 +376,12 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       album: String(track.album || '').trim(),
       interval: String(track.interval || '').trim(),
       duration: resolvedDuration,
+      durationMs: resolvedDurationMs,
       quality,
       preferredQuality: String(opts?.preferredQuality || track.preferredQuality || quality).trim() || quality,
       qualityPolicy: String(opts?.qualityPolicy || track.qualityPolicy || '').trim(),
       qualityFloor: normalizedFloor || rawQualityFloor.toLowerCase(),
+      upgradeBelowFloor,
       autoCascade: Boolean(opts?.autoCascade ?? track.autoCascade),
       deferExistAsk: Boolean(opts?.deferExistAsk ?? track.deferExistAsk ?? true),
       songId: track.songId || track.id || '',

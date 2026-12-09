@@ -7,6 +7,23 @@ import { buildMusicCdnHeaders } from './musicCdnHeaders.js'
 import { assertSafeDownloadUrl } from './downloadQuality.js'
 import { assertPublicHttpUrl, SafeHttpUrlError } from './safeHttpUrl.js'
 
+export function parseDurationMsToSeconds(value) {
+  if (value == null || value === '') return 0
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n / 1000
+}
+
+export function resolveExpectedDurationSeconds(input = {}) {
+  if (input == null) return 0
+  if (typeof input !== 'object') return parseDurationSeconds(input)
+  const fromMs = parseDurationMsToSeconds(input.durationMs)
+  if (fromMs > 0) return fromMs
+  const fromInterval = parseDurationSeconds(input.interval)
+  if (fromInterval > 0) return fromInterval
+  return parseDurationSeconds(input.duration)
+}
+
 export function parseDurationSeconds(value) {
   if (value == null || value === '') return 0
   if (typeof value === 'number' && Number.isFinite(value)) {

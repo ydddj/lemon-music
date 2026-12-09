@@ -952,6 +952,15 @@ function buildMetaFromParsed(metadata, filePath, { includeContent = false } = {}
     sampleRate: metadata.format.sampleRate || 0,
     bitsPerSample: metadata.format.bitsPerSample || 0,
     format: formatFromPath(filePath, metadata.format.container),
+    codec: String(metadata.format.codec || '').trim(),
+    container: String(metadata.format.container || '').trim(),
+    lossless: typeof metadata.format.lossless === 'boolean' ? metadata.format.lossless : null,
+    probeOk: Boolean(
+      metadata.format.codec
+      || metadata.format.container
+      || Number(metadata.format.sampleRate) > 0
+      || Number(metadata.format.bitrate) > 0,
+    ),
     hasPicture,
     hasLyrics: includeContent ? Boolean(lyric) : flags.hasLyrics,
     lyric,
@@ -975,6 +984,10 @@ function buildEmptyMeta(filePath) {
     sampleRate: 0,
     bitsPerSample: 0,
     format: formatFromPath(filePath, ''),
+    codec: '',
+    container: '',
+    lossless: null,
+    probeOk: false,
     hasPicture: false,
     hasLyrics: false,
     lyric: '',

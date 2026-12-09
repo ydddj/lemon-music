@@ -37,6 +37,7 @@ import {
 } from '../utils/crossPlatformMatch.js'
 import {
   parseDurationSeconds,
+  resolveExpectedDurationSeconds,
   probeFileDurationSeconds,
   probeRemoteAudioDurationSeconds,
   assertNotPreviewClip,
@@ -74,6 +75,8 @@ import {
   buildExistFileOffer,
   isSameAudioBaseName,
   allocateCoexistFilePath,
+  normalizeQualityFloor,
+  evaluateVerifiedQualityFloor,
 } from '../utils/downloadExist.js'
 import {
   recordSourceHealthOutcome,
@@ -281,6 +284,7 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         copyrightId: t.copyrightId || '',
         albumAudioId: t.albumAudioId || '',
         duration: t.duration || '',
+        durationMs: Number(t.durationMs) > 0 ? Math.round(Number(t.durationMs)) : 0,
         musicId: t.musicId || '',
         rid: t.rid || '',
         dcTargetId: t.dcTargetId || '',
@@ -297,6 +301,7 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         preferredQuality: t.preferredQuality || t.quality || '320k',
         qualityPolicy: t.qualityPolicy || '',
         qualityFloor: t.qualityFloor || '',
+        upgradeBelowFloor: Boolean(t.upgradeBelowFloor),
         autoCascade: Boolean(t.autoCascade) || t.qualityPolicy === 'cascade',
         deferExistAsk: Boolean(t.deferExistAsk),
         batchId: t.batchId || '',
@@ -1112,6 +1117,7 @@ function applyCrossPlatformDownloadHit(task, meta, hit, quality) {
   meta.types = Array.isArray(hit.types) ? hit.types : meta.types
   meta.qualitys = Array.isArray(hit.qualitys) ? hit.qualitys : meta.qualitys
   meta.duration = hit.duration ?? hit.interval ?? meta.duration
+  if (Number(hit.durationMs) > 0) meta.durationMs = Math.round(Number(hit.durationMs))
   // 跨平台切换仅在显式锁源或调用方明确传入 lockedSourceId 时保留单源约束
   delete meta.sourceApiId
   if (!meta.lockedSourceApiId) {
@@ -1949,6 +1955,27 @@ async function handleExistingSameNameFile(task, meta, settings) {
     all: picked?.all || [],
   })
 
+  // CS-R3-P1-1：门槛升级任务（如插件 skipOnlyIfMeetsFloor + qualityFloor）
+  // 严格按实测达标证据判定：已确证达标则跳过复用本地文件；低于底线或未确证则保留原文件并以并存路径落盘，
+  // 不受用户 existFileMode='skip'/'ask' 或 autoExistAction 影响。
+  const upgradeFloor = meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : ''
+  if (upgradeFloor) {
+    const evalRes = evaluateVerifiedQualityFloor(picked?.best || null, upgradeFloor)
+    if (evalRes.meetsQualityFloor === true) {
+      meta.existFileOffer = offer
+      saveTaskMeta(task.id, meta)
+      completeTaskWithExistingFile({ ...task, meta: JSON.stringify(meta) })
+      return true
+    }
+    meta.existFileConfirmed = true
+    meta.forceRedownload = true
+    meta.keepOtherFormats = true
+    cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
+    clearTaskStoredFilePath(task.id)
+    saveTaskMeta(task.id, meta)
+    return false
+  }
+
   const autoAction = task.user_id ? autoExistActionByUser.get(task.user_id) : ''
   const effectiveMode = autoAction || mode
 
@@ -2604,6 +2631,7 @@ function snapshotTrackIdentity(task, meta) {
     picUrl: meta.picUrl || '',
     img: meta.img || '',
     duration: meta.duration,
+    durationMs: meta.durationMs || 0,
   }
 }
 
@@ -2628,6 +2656,7 @@ function restoreTrackIdentity(task, meta, snap) {
   meta.picUrl = snap.picUrl
   meta.img = snap.img
   meta.duration = snap.duration
+  meta.durationMs = snap.durationMs || 0
 }
 
 async function downloadTask(task, settings, abortSignal = null) {
@@ -2854,6 +2883,10 @@ async function downloadTask(task, settings, abortSignal = null) {
           if (sameNameAgain.length) {
             if (await handleExistingSameNameFile(task, meta, settings)) return 'completed'
             if (isTaskAborted()) return 'aborted'
+            if (meta.forceRedownload) {
+              delete meta.forceRedownload
+              saveTaskMeta(task.id, meta)
+            }
           }
         }
 
@@ -2862,9 +2895,11 @@ async function downloadTask(task, settings, abortSignal = null) {
           onlyTracked: true,
         })
 
-        const expectedSec = parseDurationSeconds(
-          task.interval || meta.duration || meta.interval || musicInfo.interval || musicInfo.duration,
-        )
+        const expectedSec = resolveExpectedDurationSeconds({
+          durationMs: meta.durationMs || musicInfo.durationMs,
+          interval: task.interval || meta.interval || musicInfo.interval,
+          duration: meta.duration || musicInfo.duration,
+        })
 
         const remoteSec = await probeRemoteAudioDurationSeconds(url, {
           source,

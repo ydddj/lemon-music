@@ -351,38 +351,62 @@ export function findIndexedExistingForDownload(task, {
       pushRows(matched)
     } catch { /* ignore */ }
 
-    // 文件名解析兜底：先用 LIKE 粗筛，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核（防短歌名/Live/Remix/衍生曲误命中）
+    // 文件名解析兜底：按 rowid 分批扫描并优先过滤用户目录范围，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核
+    // （避免 LIMIT 80 被其他目录或无关衍生曲挤出合法命中，并防短歌名/Live/Remix/衍生曲误命中）
     const titleHint = collapseDupField(wantTitle)
     const artistHint = collapseDupField(wantArtist).split(/[/／,，&＆+、]/)[0]?.trim() || ''
     if (titleHint && artistHint) {
       try {
         const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&')
         const probe = { name: wantTitle, singer: wantArtist }
-        const rows = db.prepare(`
-          SELECT file_path, file_base FROM library_index
-          WHERE file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'
-          LIMIT 80
-        `).all(`%${escapeLike(titleHint)}%`, `%${escapeLike(artistHint)}%`)
-        const verified = []
-        for (const row of rows || []) {
-          if (!row?.file_path) continue
-          const parsed = parseFilename(path.basename(row.file_path))
-          const matchedPrimary = parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
-            probe,
-            { name: parsed.title, singer: parsed.artist },
-          )
-          const matchedSwapped = !matchedPrimary
-            && parsed?.swapped?.title
-            && parsed?.swapped?.artist
-            && isSameSongForLibraryMatch(
-              probe,
-              { name: parsed.swapped.title, singer: parsed.swapped.artist },
-            )
-          if (matchedPrimary || matchedSwapped) {
-            verified.push(row)
+        const likeTitle = `%${escapeLike(titleHint)}%`
+        const likeArtist = `%${escapeLike(artistHint)}%`
+        const stmt = db.prepare(`
+          SELECT rowid AS rid, file_path, file_base FROM library_index
+          WHERE rowid > ? AND file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'
+          ORDER BY rowid ASC
+          LIMIT 200
+        `)
+        const MAX_BATCHES = 20
+        const MAX_VERIFIED = 50
+        let cursor = 0
+        let totalVerified = 0
+        for (let batch = 0; batch < MAX_BATCHES && totalVerified < MAX_VERIFIED; batch += 1) {
+          const rows = stmt.all(cursor, likeTitle, likeArtist)
+          if (!rows || !rows.length) break
+          cursor = Number(rows[rows.length - 1].rid) || cursor
+          const scopedRows = []
+          for (const row of rows) {
+            const fp = normalizePathKey(row?.file_path)
+            if (!fp) continue
+            if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+            scopedRows.push(row)
           }
+          if (scopedRows.length) {
+            const verified = []
+            for (const row of scopedRows) {
+              const parsed = parseFilename(path.basename(row.file_path))
+              const matchedPrimary = parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+                probe,
+                { name: parsed.title, singer: parsed.artist },
+              )
+              const matchedSwapped = !matchedPrimary
+                && parsed?.swapped?.title
+                && parsed?.swapped?.artist
+                && isSameSongForLibraryMatch(
+                  probe,
+                  { name: parsed.swapped.title, singer: parsed.swapped.artist },
+                )
+              if (matchedPrimary || matchedSwapped) {
+                verified.push(row)
+                totalVerified += 1
+                if (totalVerified >= MAX_VERIFIED) break
+              }
+            }
+            pushRows(verified)
+          }
+          if (rows.length < 200) break
         }
-        pushRows(verified)
       } catch { /* ignore */ }
     }
   }
