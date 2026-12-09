@@ -114,8 +114,9 @@ export function isRetryableDownloadError(error) {
   if (isNoActiveSourceError(error)) return false
   if (code === 'RANGE_RESET' || code === 'STREAM_TRUNCATED') return true
   if (code === 'URL_NOT_PUBLIC' || code === 'ENCRYPTED_AUDIO_URL' || error instanceof SafeHttpUrlError) return true
-  // 假无损 / 试听片段 / 上游错曲：换其他激活音源再试同一音质
+  // 假无损 / 实测音质未达门槛 / 试听片段 / 上游错曲：换其他激活音源再试同一音质
   if (code === 'FAKE_LOSSLESS' || /假无损|假 FLAC|不是有效 FLAC|不是 FLAC/i.test(message)) return true
+  if (code === 'QUALITY_FLOOR_NOT_MET' || /实测音质未达到门槛/i.test(message)) return true
   if (code === 'PREVIEW_CLIP' || /仅提供约.*试听片段|时长不完整/i.test(message)) return true
   if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(message)) return true
   // 单源拒绝 / 链接失效：同档换其它激活音源再试

@@ -1262,7 +1262,7 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
     assert.equal(enqueuedCalls[0].tasks[0].replacePath, '')
     assert.equal(enqueuedCalls[0].tasks[0].forceOverwrite, false)
 
-    // 8d. 本地已有实测 FLAC + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 短路跳过
+    // 8d. 本地同时存在 320k MP3 与实测 FLAC + skipOnlyIfMeetsFloor=true + qualityFloor='flac' -> 短路跳过并绑定达标文件路径（CS-R4-P1-1）
     const skipMeets = await services.enqueueDownload(
       userA.id,
       { name: '发如雪', singer: '周杰伦', source: 'wy' },
@@ -1270,6 +1270,12 @@ globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
     )
     assert.equal(skipMeets.skipped, 1)
     assert.equal(skipMeets.reason, 'already_exists')
+    assert.equal(skipMeets.existingBestFilePath, mixedFlacPath, '必须严格返回已确证达标的 FLAC 路径而非低档 MP3')
+    assert.equal(skipMeets.bestFile?.filePath, mixedFlacPath)
+    assert.equal(skipMeets.bestFile?.verifiedQuality, 'flac')
+    assert.equal(skipMeets.bestFile?.qualityVerified, true)
+    assert.equal(skipMeets.bestFile?.isLossless, true)
+    assert.equal(skipMeets.verifiedQuality, 'flac')
     assert.equal(skipMeets.existingBestQuality, 'flac')
     assert.equal(skipMeets.qualityVerified, true)
     assert.equal(skipMeets.qualityMatchStatus, 'verified_meet')

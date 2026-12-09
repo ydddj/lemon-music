@@ -105,13 +105,16 @@ async function waitForTaskTerminal(taskId, timeoutMs = 8000) {
 
 const flac180Buf = makeValidFlacPayload({ durationSec: 180 })
 const flac60Buf = makeValidFlacPayload({ durationSec: 60 })
+const flacHires180Buf = makeValidFlacPayload({ sampleRate: 96000, bitsPerSample: 24, durationSec: 180 })
 const cdnHits = []
 
 const cdnSrv = http.createServer((req, res) => {
   const reqUrl = new URL(req.url, 'http://127.0.0.1')
   cdnHits.push(reqUrl.pathname)
 
-  const body = reqUrl.pathname === '/short-60s.flac' ? flac60Buf : flac180Buf
+  const body = reqUrl.pathname === '/short-60s.flac'
+    ? flac60Buf
+    : (reqUrl.pathname === '/hires-24-96.flac' ? flacHires180Buf : flac180Buf)
   const range = req.headers.range
   if (range) {
     const m = String(range).match(/^bytes=(\d+)-(\d*)$/)
@@ -175,10 +178,12 @@ globalThis.lx.on(globalThis.lx.EVENT_NAMES.request, ({ info }) => {
   if (sid === 'race_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/race-mp3.flac')
   if (sid === 'race_good_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/race-good-flac.flac')
   if (sid === 'short_ms_song' || sid === 'short_ms_10s_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/short-60s.flac')
+  if (sid === 'lying_hires_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/lying-hires-16bit.flac')
+  if (sid === 'real_hires_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/hires-24-96.flac')
   return Promise.resolve('http://127.0.0.1:${cdnPort}/valid-180s.flac')
 })
 globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
-  sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] } }
+  sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'hires'] } }
 })`
   await loadSource('qfloor_src', mockSource)
   setGlobalDefaultSourceIds(['qfloor_src'])
@@ -309,20 +314,116 @@ test('CS-R3-P1-1: 下载中途并发落盘低音质 MP3（命中工作器第 2 �
   assert.equal(probedNew.qualityVerified, true)
   assert.equal(probedNew.verifiedQuality, 'flac')
 
-  // 对照：若在第 2 处同名检查点前并发落盘了已达标的真 FLAC，工作器直接复用并跳过 CDN 下载
+  // 对照：若在第 2 处同名检查点前并发落盘了已达标的真 FLAC，带 batchId 的门槛升级任务直接复用并保留 completed 终态（CS-R4-P2-1）
   const raceGood = path.join(downloadDir, '暗号 - 周杰伦.flac')
   try { fs.unlinkSync(raceGood) } catch {}
   const hitsBefore = cdnHits.length
   const enqGood = await services.enqueueDownload(
     user.id,
     { songId: 'race_good_song', name: '暗号', singer: '周杰伦', source: 'wy' },
-    { skipIfExists: true, skipOnlyIfMeetsFloor: true, quality: 'flac', qualityFloor: 'flac', qualityPolicy: 'floor' },
+    {
+      skipIfExists: true,
+      skipOnlyIfMeetsFloor: true,
+      quality: 'flac',
+      qualityFloor: 'flac',
+      qualityPolicy: 'floor',
+      batchId: 'batch-race-good-reuse',
+    },
   )
   assert.equal(enqGood.added.length, 1)
   const rowGood = await waitForTaskTerminal(enqGood.added[0])
-  assert.equal(rowGood.status, 'skipped_removed')
+  assert.equal(rowGood.status, 'completed', '带 batchId 的门槛升级复用任务应保留 completed 终态供续刷识别')
+  assert.equal(rowGood.progress, 1)
+  assert.equal(rowGood.file_path, raceGood)
+  const rowGoodMeta = JSON.parse(rowGood.meta || '{}')
+  assert.equal(rowGoodMeta.reusedExistingFile, true)
+  assert.equal(rowGoodMeta.batchId, 'batch-race-good-reuse')
   assert.ok(fs.existsSync(raceGood))
   assert.equal(cdnHits.length, hitsBefore, '第 2 处检查点发现达标 FLAC 后不得继续下载 CDN')
+})
+
+test('CS-R4-P2-1: 带 batchId 的门槛升级整批复用保留 completed 终态，普通非门槛 skip 仍移出队列', async () => {
+  setGlobalSettings({ 'download.existFileMode': 'skip' })
+  const batchFlac = path.join(downloadDir, '简单爱 - 周杰伦.flac')
+  fs.writeFileSync(batchFlac, flac180Buf)
+
+  const hitsBefore = cdnHits.length
+  const { added: batchAdded } = enqueueDownloadTasks(user.id, [{
+    songId: 'batch_reuse_song',
+    name: '简单爱',
+    singer: '周杰伦',
+    source: 'wy',
+    quality: 'flac',
+    preferredQuality: 'flac',
+    qualityPolicy: 'floor',
+    qualityFloor: 'flac',
+    upgradeBelowFloor: true,
+    batchId: 'chart-batch-all-reused',
+  }], { broadcastAdded: false })
+  assert.equal(batchAdded.length, 1)
+
+  const batchRow = await waitForTaskTerminal(batchAdded[0])
+  assert.equal(batchRow.status, 'completed')
+  assert.equal(batchRow.progress, 1)
+  assert.equal(batchRow.file_path, batchFlac)
+  const batchMeta = JSON.parse(batchRow.meta || '{}')
+  assert.equal(batchMeta.reusedExistingFile, true)
+  assert.equal(batchMeta.batchId, 'chart-batch-all-reused')
+  assert.equal(cdnHits.length, hitsBefore, '整批复用达标文件时应 0 次请求 CDN')
+
+  // 对照：普通非门槛升级任务命中 skip 保持原移出队列行为
+  const { added: normalAdded } = enqueueDownloadTasks(user.id, [{
+    songId: 'normal_skip_song',
+    name: '简单爱',
+    singer: '周杰伦',
+    source: 'wy',
+    quality: 'flac',
+    batchId: 'manual-normal-batch',
+  }], { broadcastAdded: false })
+  assert.equal(normalAdded.length, 1)
+  const normalRow = await waitForTaskTerminal(normalAdded[0])
+  assert.equal(normalRow.status, 'skipped_removed', '普通非门槛升级 skip 应保持原移出队列行为')
+  assert.ok(fs.existsSync(batchFlac))
+})
+
+test('CS-R4-P1-3: 发布前实测门槛校验拦截「上游声明 hires 实返 16bit FLAC」，真 24bit/96kHz 正常落盘', async () => {
+  setGlobalSettings({ 'download.existFileMode': 'skip' })
+  const services = createPluginServices({
+    pluginId: 'lemon.chart-sync',
+    permissions: new Set(['library.read', 'download.enqueue']),
+  })
+
+  // 1) 上游以 hires 档返回 16bit/44.1kHz 普通 FLAC：发布前必须拒绝落盘并标错
+  const lyingDest = path.join(downloadDir, '虚标高解析 - 测试歌手.flac')
+  try { fs.unlinkSync(lyingDest) } catch {}
+  const enqLying = await services.enqueueDownload(
+    user.id,
+    { songId: 'lying_hires_song', name: '虚标高解析', singer: '测试歌手', source: 'wy' },
+    { quality: 'hires', qualityFloor: 'hires', qualityPolicy: 'floor', skipOnlyIfMeetsFloor: true },
+  )
+  assert.equal(enqLying.added.length, 1)
+  const lyingRow = await waitForTaskTerminal(enqLying.added[0])
+  assert.equal(lyingRow.status, 'error', '实测 16bit FLAC 面对 hires 门槛不得落盘完成')
+  assert.equal(lyingRow.file_path, null)
+  assert.match(String(lyingRow.error || ''), /实测音质未达到门槛|无要求的音质/)
+  assert.equal(fs.existsSync(lyingDest), false, '未达标暂存文件必须彻底清理，绝不发布至目标目录')
+
+  // 2) 对照：上游返回真实 24bit/96kHz Hi-Res FLAC 时通过校验并成功落盘
+  const realDest = path.join(downloadDir, '真高解析 - 测试歌手.flac')
+  try { fs.unlinkSync(realDest) } catch {}
+  const enqReal = await services.enqueueDownload(
+    user.id,
+    { songId: 'real_hires_song', name: '真高解析', singer: '测试歌手', source: 'wy' },
+    { quality: 'hires', qualityFloor: 'hires', qualityPolicy: 'floor', skipOnlyIfMeetsFloor: true },
+  )
+  assert.equal(enqReal.added.length, 1)
+  const realRow = await waitForTaskTerminal(enqReal.added[0])
+  assert.equal(realRow.status, 'completed')
+  assert.ok(realRow.file_path && fs.existsSync(realRow.file_path))
+  const probedReal = await probeLocalFileQuality(realRow.file_path)
+  assert.equal(probedReal.qualityVerified, true)
+  assert.equal(probedReal.verifiedQuality, 'hires')
+  assert.equal(probedReal.isVerifiedLossless, true)
 })
 
 test('CS-R3-005: durationMs=8000 / 10000 走真实工作器不误算为 8000s/10000s，正常完成 60s 音频下载', async () => {

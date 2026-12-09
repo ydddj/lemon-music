@@ -146,6 +146,7 @@ function formatBestFilePayload(file) {
     quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
     verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
     qualityVerified: Boolean(file.qualityVerified),
+    isLossless: Boolean(file.isVerifiedLossless ?? file.isLossless),
     label: file.label || '未知音质',
     bitrate: Number(file.bitrate) || 0,
     sampleRate: Number(file.sampleRate) || 0,
@@ -163,6 +164,7 @@ function formatMatchedFilePayload(file) {
     quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
     verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
     qualityVerified: Boolean(file.qualityVerified),
+    isLossless: Boolean(file.isVerifiedLossless ?? file.isLossless),
     label: file.label || '未知音质',
     format: resolveFileFormatExt(file),
     size: Number(file.size) || 0,
@@ -232,7 +234,9 @@ async function checkExistsForUser(userId, query = {}) {
     }
   }
 
-  const picked = await pickBestExistingFile(prioritizeFilesForProbe(files))
+  const picked = await pickBestExistingFile(prioritizeFilesForProbe(files), {
+    qualityFloor: normalizedFloor,
+  })
   const bestRaw = picked?.best || null
   const floorEval = evaluateVerifiedQualityFloor(bestRaw, normalizedFloor)
   const bestFile = formatBestFilePayload(bestRaw)
@@ -327,7 +331,10 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
         qualityFloor: wantFloorCheck ? normalizedFloor : '',
       })
       if (check.exists) {
-        if (!wantFloorCheck || check.meetsQualityFloor === true) {
+        const verifiedBestPath = wantFloorCheck && check.meetsQualityFloor === true
+          ? String(check.bestFile?.filePath || '').trim()
+          : ''
+        if (!wantFloorCheck || (check.meetsQualityFloor === true && Boolean(verifiedBestPath))) {
           return {
             ok: true,
             added: [],
@@ -335,9 +342,12 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
             reason: 'already_exists',
             existingFiles: check.files,
             ...(wantFloorCheck ? {
+              bestFile: check.bestFile || null,
+              existingBestFilePath: verifiedBestPath,
               existingBestQuality: check.verifiedQuality || check.bestQuality || '',
-              qualityVerified: check.qualityVerified,
-              qualityMatchStatus: check.qualityMatchStatus,
+              verifiedQuality: check.verifiedQuality || '',
+              qualityVerified: Boolean(check.qualityVerified),
+              qualityMatchStatus: check.qualityMatchStatus || null,
               meetsQualityFloor: true,
             } : {}),
             pathPolicy: saveInfo.pathPolicy,

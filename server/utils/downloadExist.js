@@ -197,6 +197,7 @@ export function inferQualityFromAudioMeta(meta = {}, filePath = '') {
 }
 
 export const VALID_QUALITY_FLOORS = new Set([...QUALITY_LADDER, '192k'])
+export const LOSSLESS_QUALITY_FLOORS = new Set(['flac', 'flac24bit', 'hires', 'master'])
 const VERIFIED_LOSSLESS_CODEC_RE = /^(?:flac|alac|ape|monkey|wavpack|wv|tak|tta|dsd|dst|mlp|truehd)\b|^pcm\b|pcm_/i
 const VERIFIED_ATMOS_CODEC_RE = /atmos|\bjoc\b/i
 const VERIFIED_LOSSY_CODEC_RE = /mpeg|mp3|mp2|aac|vorbis|opus|wma|ac-?3|e-?ac-?3|ec-?3|amr|spx|speex/i
@@ -286,7 +287,9 @@ export function evaluateVerifiedQualityFloor(probedFile, floor = '') {
   const normalizedFloor = normalizeQualityFloor(floor)
   const qualityVerified = Boolean(probedFile?.qualityVerified && probedFile?.verifiedQuality)
   const verifiedQuality = qualityVerified ? String(probedFile.verifiedQuality).trim().toLowerCase() : ''
-  const isLossless = qualityVerified ? Boolean(probedFile?.isVerifiedLossless) : false
+  const isLossless = qualityVerified
+    ? Boolean(probedFile?.isVerifiedLossless ?? probedFile?.isLossless)
+    : false
 
   if (!normalizedFloor) {
     return {
@@ -310,7 +313,10 @@ export function evaluateVerifiedQualityFloor(probedFile, floor = '') {
     }
   }
 
-  const meets = qualityRank(verifiedQuality) <= qualityRank(normalizedFloor)
+  // CS-R4-P1-2：无损底线独立要求编码实测无损，拦截有损 Atmos 借档位排序绕过 flac/flac24bit/hires/master
+  const requiresLossless = LOSSLESS_QUALITY_FLOORS.has(normalizedFloor)
+  const meets = (!requiresLossless || isLossless)
+    && qualityRank(verifiedQuality) <= qualityRank(normalizedFloor)
   return {
     normalizedFloor,
     qualityVerified: true,
@@ -381,17 +387,24 @@ export async function probeLocalFileQuality(filePath) {
   }
 }
 
-/** 多文件同名时选「已实测且音质更好 / 体积更大」的作为代表展示 */
-export async function pickBestExistingFile(filePaths = []) {
+/** 多文件同名时选「满足门槛（若指定）且已实测、音质更好 / 体积更大」的作为代表展示 */
+export async function pickBestExistingFile(filePaths = [], { qualityFloor = '' } = {}) {
   if (!filePaths.length) return null
+  const normalizedFloor = normalizeQualityFloor(qualityFloor)
   const probed = []
   for (const fp of filePaths) {
     probed.push(await probeLocalFileQuality(fp))
   }
+  const tierScore = (item) => {
+    if (normalizedFloor && evaluateVerifiedQualityFloor(item, normalizedFloor).meetsQualityFloor === true) {
+      return 2
+    }
+    return item.qualityVerified ? 1 : 0
+  }
   probed.sort((a, b) => {
-    const va = a.qualityVerified ? 1 : 0
-    const vb = b.qualityVerified ? 1 : 0
-    if (va !== vb) return vb - va
+    const ta = tierScore(a)
+    const tb = tierScore(b)
+    if (ta !== tb) return tb - ta
     const ra = qualityRank(a.qualityVerified ? a.verifiedQuality : a.quality)
     const rb = qualityRank(b.qualityVerified ? b.verifiedQuality : b.quality)
     if (ra !== rb) return ra - rb

@@ -264,6 +264,37 @@ function resolveIndexScope({ userId = null, roots = null } = {}) {
   return userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots()
 }
 
+function escapeSqlLike(value) {
+  return String(value || '').replace(/[\\%_]/g, '\\$&')
+}
+
+function buildScopeSqlFilter(scope = []) {
+  if (!Array.isArray(scope) || !scope.length) return { clause: '', params: [] }
+  const prefixes = []
+  const seen = new Set()
+  for (const rawRoot of scope) {
+    if (!rawRoot) continue
+    let resolved = ''
+    try {
+      resolved = path.resolve(mapToContainerPath(rawRoot) || rawRoot)
+    } catch {
+      continue
+    }
+    if (!resolved) continue
+    if (resolved === path.parse(resolved).root) {
+      return { clause: '', params: [] }
+    }
+    const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`
+    if (seen.has(prefix)) continue
+    seen.add(prefix)
+    prefixes.push(prefix)
+  }
+  if (!prefixes.length) return { clause: '', params: [] }
+  const clause = `(${prefixes.map(() => "file_path LIKE ? ESCAPE '\\'").join(' OR ')})`
+  const params = prefixes.map((p) => `${escapeSqlLike(p)}%`)
+  return { clause, params }
+}
+
 /**
  * 按主文件名键查索引（不扫盘）。
  * @param {string} baseName 任务主文件名或路径
@@ -304,6 +335,7 @@ export function findIndexedExistingForDownload(task, {
   const db = getDB()
   if (!db) return []
   const scope = resolveIndexScope({ userId, roots })
+  const scopeSql = buildScopeSqlFilter(scope)
   const seen = new Set()
   const out = []
   const pushRows = (rows) => {
@@ -318,28 +350,35 @@ export function findIndexedExistingForDownload(task, {
   if (keys.length) {
     try {
       const placeholders = keys.map(() => '?').join(',')
+      const scopeAnd = scopeSql.clause ? ` AND ${scopeSql.clause}` : ''
       const rows = db.prepare(`
-        SELECT file_path FROM library_index WHERE file_base IN (${placeholders})
-      `).all(...keys)
+        SELECT file_path FROM library_index WHERE file_base IN (${placeholders})${scopeAnd}
+      `).all(...keys, ...scopeSql.params)
       pushRows(rows)
     } catch { /* ignore */ }
   }
 
-  // 身份匹配：与查重/同曲统一口径（繁简、尾部杂文）；读索引字段后在 JS 比对
+  // 身份匹配：与查重/同曲统一口径（繁简、尾部杂文）；SQL 先按用户根目录收敛，再在 JS 比对
   const wantTitle = String(task?.name || '').trim()
   const wantArtist = String(task?.singer || task?.albumArtist || '').trim()
   if (wantTitle && wantArtist && normalizeSongTitle(wantTitle) && normalizeSongArtist(wantArtist)) {
     try {
+      const whereScope = scopeSql.clause ? `WHERE ${scopeSql.clause}` : ''
       const rows = Array.isArray(indexRows)
         ? indexRows
         : db.prepare(`
             SELECT file_path, title, artist FROM library_index
+            ${whereScope}
             LIMIT 20000
-          `).all()
+          `).all(...scopeSql.params)
       const probe = { name: wantTitle, singer: wantArtist }
       const matched = []
       for (const row of rows || []) {
         if (!row?.file_path) continue
+        if (Array.isArray(indexRows) && scope.length) {
+          const fp = normalizePathKey(row.file_path)
+          if (!fp || !isPathUnderMusicDirs(fp, scope)) continue
+        }
         if (isSameSongForLibraryMatch(probe, {
           name: row.title || '',
           singer: row.artist || '',
@@ -351,19 +390,19 @@ export function findIndexedExistingForDownload(task, {
       pushRows(matched)
     } catch { /* ignore */ }
 
-    // 文件名解析兜底：按 rowid 分批扫描并优先过滤用户目录范围，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核
-    // （避免 LIMIT 80 被其他目录或无关衍生曲挤出合法命中，并防短歌名/Live/Remix/衍生曲误命中）
+    // 文件名解析兜底：SQL WHERE 前置用户根目录范围 + 按 rowid 分批扫描，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核
+    // （避免其他用户目录或无关衍生曲挤占批次配额，并防短歌名/Live/Remix/衍生曲误命中）
     const titleHint = collapseDupField(wantTitle)
     const artistHint = collapseDupField(wantArtist).split(/[/／,，&＆+、]/)[0]?.trim() || ''
     if (titleHint && artistHint) {
       try {
-        const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&')
         const probe = { name: wantTitle, singer: wantArtist }
-        const likeTitle = `%${escapeLike(titleHint)}%`
-        const likeArtist = `%${escapeLike(artistHint)}%`
+        const likeTitle = `%${escapeSqlLike(titleHint)}%`
+        const likeArtist = `%${escapeSqlLike(artistHint)}%`
+        const scopeAnd = scopeSql.clause ? ` AND ${scopeSql.clause}` : ''
         const stmt = db.prepare(`
           SELECT rowid AS rid, file_path, file_base FROM library_index
-          WHERE rowid > ? AND file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'
+          WHERE rowid > ? AND file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'${scopeAnd}
           ORDER BY rowid ASC
           LIMIT 200
         `)
@@ -372,7 +411,7 @@ export function findIndexedExistingForDownload(task, {
         let cursor = 0
         let totalVerified = 0
         for (let batch = 0; batch < MAX_BATCHES && totalVerified < MAX_VERIFIED; batch += 1) {
-          const rows = stmt.all(cursor, likeTitle, likeArtist)
+          const rows = stmt.all(cursor, likeTitle, likeArtist, ...scopeSql.params)
           if (!rows || !rows.length) break
           cursor = Number(rows[rows.length - 1].rid) || cursor
           const scopedRows = []

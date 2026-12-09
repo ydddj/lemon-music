@@ -72,6 +72,7 @@ import {
   resolveExistFileMode,
   findExistingSameNameFiles,
   pickBestExistingFile,
+  probeLocalFileQuality,
   buildExistFileOffer,
   isSameAudioBaseName,
   allocateCoexistFilePath,
@@ -732,7 +733,11 @@ function removeDownloadTask(id, { deleteFile = false } = {}) {
   if (deleteFile) {
     const settings = taskSettings(row)
     const meta = parseTaskMeta(row)
-    cleanupTaskDownloadArtifacts(row, meta, settings)
+    if (meta.reusedExistingFile) {
+      cleanupTaskDownloadArtifacts(row, meta, settings, { exceptPath: row.file_path || '', onlyTracked: true })
+    } else {
+      cleanupTaskDownloadArtifacts(row, meta, settings)
+    }
   }
   getDB().prepare('DELETE FROM download_tasks WHERE id = ?').run(taskId)
   // 删除前已取 user_id，避免广播回落成全站推送
@@ -871,11 +876,15 @@ function confirmExistOverwrite(row) {
   confirmExistKeepAndDownload(row)
 }
 
-function completeTaskWithExistingFile(row) {
+function completeTaskWithExistingFile(row, {
+  preserveBatchTerminal = false,
+  verifiedFilePath = '',
+  verifiedQuality = '',
+} = {}) {
   const settings = taskSettings(row)
   const meta = parseTaskMeta(row)
   const offer = meta.existFileOffer
-  const filePath = offer?.filePath || findExistingSameNameFiles(row, settings)[0] || ''
+  const filePath = verifiedFilePath || offer?.filePath || findExistingSameNameFiles(row, settings)[0] || ''
   delete meta.existFileOffer
   meta.existFileSkipped = true
   if (!filePath) {
@@ -890,8 +899,37 @@ function completeTaskWithExistingFile(row) {
     })
     return
   }
-  // 跳过：不占用「已完成」位、不顶到列表前；直接移出下载队列，本地文件不动
   cleanupTaskDownloadArtifacts(row, meta, settings, { exceptPath: filePath, onlyTracked: true })
+
+  // CS-R4-P2-1：带 batchId 的门槛升级任务复用本地已确证达标文件时，保留 download_tasks 终态（status='completed', progress=1），
+  // 供插件批次续刷（hostBridge.inspectDownloadBatch）与前端完成态口径保持一致；普通手动/非批次 skip 维持原移出队列行为。
+  if (preserveBatchTerminal) {
+    meta.reusedExistingFile = true
+    if (verifiedQuality) meta.verifiedQuality = verifiedQuality
+    delete meta.existFileConfirmed
+    delete meta.keepOtherFormats
+    delete meta.activeAttemptSourceId
+    delete meta.originalTrackIdentity
+    getDB().prepare(`
+      UPDATE download_tasks
+      SET status = 'completed', file_path = ?, progress = 1, error = NULL, meta = ?
+      WHERE id = ?
+    `).run(filePath, JSON.stringify(meta), row.id)
+    dlBroadcast('download:status', {
+      id: row.id,
+      status: 'completed',
+      progress: 1,
+      filePath,
+      quality: verifiedQuality || row.quality,
+      source: row.source,
+      tip: '',
+      existFileOffer: null,
+      reusedExistingFile: true,
+    })
+    return
+  }
+
+  // 跳过：不占用「已完成」位、不顶到列表前；直接移出下载队列，本地文件不动
   try {
     removeDownloadTask(row.id, { deleteFile: false })
   } catch {
@@ -1197,6 +1235,9 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
   if (code === 'FAKE_LOSSLESS' || /假无损|不是有效 FLAC|不是 FLAC/i.test(msg)) {
     return `文件校验失败（假无损），换源重试（${n}）…`
   }
+  if (code === 'QUALITY_FLOOR_NOT_MET' || /实测音质未达到门槛/i.test(msg)) {
+    return `实测音质未达到门槛，换源重试（${n}）…`
+  }
   if (code === 'PREVIEW_CLIP' || /试听片段|时长不完整/i.test(msg)) {
     return `检测到试听片段，换源重试（${n}）…`
   }
@@ -1220,8 +1261,8 @@ export function shouldSkipSourceAfterError(error) {
   const code = error?.code || ''
   if (code === 'RANGE_RESET' || code === 'STREAM_TRUNCATED') return false
   if (code === 'URL_NOT_PUBLIC' || code === 'ENCRYPTED_AUDIO_URL' || error instanceof SafeHttpUrlError) return true
-  if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP' || code === 'WRONG_AUDIO') return true
-  if (/假无损|试听片段|时长不完整|疑似错曲|上游返回错曲|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
+  if (code === 'FAKE_LOSSLESS' || code === 'QUALITY_FLOOR_NOT_MET' || code === 'PREVIEW_CLIP' || code === 'WRONG_AUDIO') return true
+  if (/假无损|实测音质未达到门槛|试听片段|时长不完整|疑似错曲|上游返回错曲|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
   return false
 }
 
@@ -1230,6 +1271,7 @@ function classifyDownloadFailureReason(error) {
   const code = error?.code || ''
   if (code === 'URL_NOT_PUBLIC' || error instanceof SafeHttpUrlError) return 'blocked_url'
   if (code === 'FAKE_LOSSLESS' || /假无损|假 FLAC|不是有效 FLAC|不是 FLAC/i.test(message)) return 'fake_lossless'
+  if (code === 'QUALITY_FLOOR_NOT_MET' || /实测音质未达到门槛/i.test(message)) return 'quality_floor_not_met'
   if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(message)) return 'wrong_audio'
   if (code === 'PREVIEW_CLIP' || /试听片段|时长不完整/i.test(message)) return 'preview_clip'
   if (isSourceExhaustedError(error)) return 'exhausted'
@@ -1947,7 +1989,8 @@ async function handleExistingSameNameFile(task, meta, settings) {
   if (!existingPaths.length) return false
 
   const mode = resolveExistFileMode(settings)
-  const picked = await pickBestExistingFile(existingPaths)
+  const upgradeFloor = meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : ''
+  const picked = await pickBestExistingFile(existingPaths, { qualityFloor: upgradeFloor })
   const offer = buildExistFileOffer({
     task,
     requestedQuality: task.quality || meta.preferredQuality || '320k',
@@ -1955,16 +1998,23 @@ async function handleExistingSameNameFile(task, meta, settings) {
     all: picked?.all || [],
   })
 
-  // CS-R3-P1-1：门槛升级任务（如插件 skipOnlyIfMeetsFloor + qualityFloor）
-  // 严格按实测达标证据判定：已确证达标则跳过复用本地文件；低于底线或未确证则保留原文件并以并存路径落盘，
-  // 不受用户 existFileMode='skip'/'ask' 或 autoExistAction 影响。
-  const upgradeFloor = meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : ''
+  // CS-R3-P1-1 / CS-R4-P2-1：门槛升级任务（如插件 skipOnlyIfMeetsFloor + qualityFloor）
+  // 严格按实测达标证据判定：已确证达标则跳过复用本地文件（带 batchId 时保留 completed 终态）；
+  // 低于底线或未确证则保留原文件并以并存路径落盘，不受用户 existFileMode='skip'/'ask' 或 autoExistAction 影响。
   if (upgradeFloor) {
     const evalRes = evaluateVerifiedQualityFloor(picked?.best || null, upgradeFloor)
-    if (evalRes.meetsQualityFloor === true) {
+    if (evalRes.meetsQualityFloor === true && picked?.best?.filePath) {
       meta.existFileOffer = offer
       saveTaskMeta(task.id, meta)
-      completeTaskWithExistingFile({ ...task, meta: JSON.stringify(meta) })
+      const preserveBatchTerminal = Boolean(String(meta.batchId || '').trim())
+      completeTaskWithExistingFile(
+        { ...task, meta: JSON.stringify(meta) },
+        {
+          preserveBatchTerminal,
+          verifiedFilePath: picked.best.filePath,
+          verifiedQuality: evalRes.verifiedQuality,
+        },
+      )
       return true
     }
     meta.existFileConfirmed = true
@@ -2990,6 +3040,42 @@ async function downloadTask(task, settings, abortSignal = null) {
           }
         }
 
+        // CS-R4-P1-3：发布前实测门槛校验（拦截上游声明档位高于实际档位、有损 Atmos 充无损或损坏无法验证音质）
+        {
+          const effectiveFloor = (meta.qualityPolicy === 'floor' || meta.upgradeBelowFloor === true)
+            ? normalizeQualityFloor(meta.qualityFloor)
+            : ''
+          if (effectiveFloor) {
+            const probedStaged = await probeLocalFileQuality(stagedPath)
+            if (isTaskAborted()) return 'aborted'
+            const floorEval = evaluateVerifiedQualityFloor(probedStaged, effectiveFloor)
+            if (floorEval.meetsQualityFloor !== true) {
+              cleanupDownloadPath(stagedPath)
+              cleanupStagingDir(task.id)
+              const actualDesc = floorEval.qualityVerified
+                ? `${qualityLabel(floorEval.verifiedQuality) || floorEval.verifiedQuality}${floorEval.isLossless ? '' : '（有损）'}`
+                : '无法验证音质'
+              const floorDesc = qualityLabel(effectiveFloor) || effectiveFloor
+              publishTaskProgress(task.id, {
+                downloaded: 0,
+                total: 0,
+                tip: `实测音质（${actualDesc}）未达到门槛（${floorDesc}），已拒绝保存，正在换源…`,
+              })
+              if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
+              throw Object.assign(
+                new Error(`实测音质未达到门槛：需要不低于 ${floorDesc}，实测为 ${actualDesc}`),
+                {
+                  code: 'QUALITY_FLOOR_NOT_MET',
+                  qualityFloor: effectiveFloor,
+                  verifiedQuality: floorEval.verifiedQuality || '',
+                  qualityVerified: Boolean(floorEval.qualityVerified),
+                  qualityMatchStatus: floorEval.qualityMatchStatus || 'unverified',
+                },
+              )
+            }
+          }
+        }
+
         const replacePath = protectReplacePath
         const keepOriginal = meta.keepOriginal === true
         keepOriginalForRestore = keepOriginal
@@ -3120,8 +3206,8 @@ async function downloadTask(task, settings, abortSignal = null) {
         // 暂停或服务优雅停机中止：保留 .part 半成品以便断点续传，直接退出不标失败
         if (e.name === 'AbortError' || abort.signal.aborted || downloadQueueShuttingDown) return 'aborted'
         const retryableEarly = isRetryableDownloadError(e)
-        // 首包假无损、Range 失配或不可重试错误立即清掉半成品，避免污染后续换源续传；网络流传输抖动保留 .part 断点续传
-        if (e?.code === 'FAKE_LOSSLESS' || e?.code === 'RANGE_RESET' || !retryableEarly) {
+        // 首包假无损、实测未达门槛、Range 失配或不可重试错误立即清掉半成品，避免污染后续换源续传；网络流传输抖动保留 .part 断点续传
+        if (e?.code === 'FAKE_LOSSLESS' || e?.code === 'QUALITY_FLOOR_NOT_MET' || e?.code === 'RANGE_RESET' || !retryableEarly) {
           cleanupDownloadPath(partPath)
           cleanupStagingDir(task.id)
         }
@@ -3473,7 +3559,9 @@ async function downloadTask(task, settings, abortSignal = null) {
 
     const preferred = meta.preferredQuality || meta.requestedQuality || quality
     const policy = meta.qualityPolicy || (meta.autoCascade ? 'cascade' : '')
-    const floor = policy === 'floor' ? (meta.qualityFloor || preferred) : ''
+    const floor = policy === 'floor'
+      ? (normalizeQualityFloor(meta.qualityFloor) || preferred)
+      : (meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : '')
     const available = [
       ...(Array.isArray(meta.qualitys) ? meta.qualitys : []),
       ...(Array.isArray(meta.types) ? meta.types.map(t => t?.type || t).filter(Boolean) : []),
@@ -3482,7 +3570,7 @@ async function downloadTask(task, settings, abortSignal = null) {
     const nextQuality = getNextLowerQuality(
       quality,
       available,
-      policy === 'floor' ? floor : '',
+      floor,
     )
 
     // 「不降档」：不自动改档，但弹出确认是否降到下一档（避免重试死循环）

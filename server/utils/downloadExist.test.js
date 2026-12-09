@@ -299,6 +299,51 @@ test('CS-R3-P1-2: 严格实测达标证据拆分（16bit WAV 不误判 hires、�
   assert.equal(picked.best.verifiedQuality, '320k')
 })
 
+test('CS-R4-P1-2: 无损底线独立校验编码无损性，拦截有损 Atmos 绕过 flac/flac24bit/hires/master', () => {
+  const lossyAtmos = inferVerifiedAudioQuality({
+    probeOk: true,
+    codec: 'E-AC-3 JOC',
+    container: 'MP4',
+    lossless: false,
+    bitrate: 768000,
+    sampleRate: 48000,
+  })
+  assert.equal(lossyAtmos.qualityVerified, true)
+  assert.equal(lossyAtmos.verifiedQuality, 'atmos')
+  assert.equal(lossyAtmos.isLossless, false)
+
+  for (const losslessFloor of ['flac', 'flac24bit', 'hires', 'master']) {
+    const res = evaluateVerifiedQualityFloor(lossyAtmos, losslessFloor)
+    assert.equal(res.qualityVerified, true)
+    assert.equal(res.verifiedQuality, 'atmos')
+    assert.equal(res.isLossless, false)
+    assert.equal(res.meetsQualityFloor, false, `有损 Atmos 不得通过无损底线 ${losslessFloor}`)
+    assert.equal(res.qualityMatchStatus, 'verified_below')
+  }
+
+  for (const allowedFloor of ['atmos', '320k', '192k', '128k']) {
+    const res = evaluateVerifiedQualityFloor(lossyAtmos, allowedFloor)
+    assert.equal(res.meetsQualityFloor, true, `有损 Atmos 面对 ${allowedFloor} 应正常通过`)
+    assert.equal(res.qualityMatchStatus, 'verified_meet')
+  }
+
+  assert.equal(evaluateVerifiedQualityFloor(lossyAtmos, 'atmos_plus').meetsQualityFloor, false)
+
+  // 真无损 Atmos（如 TrueHD Atmos，lossless=true）可满足 flac/hires，不满足 master
+  const losslessAtmos = inferVerifiedAudioQuality({
+    probeOk: true,
+    codec: 'MLP FBA 16-ch Atmos',
+    container: 'MP4',
+    lossless: true,
+    bitrate: 3200000,
+    sampleRate: 48000,
+  })
+  assert.equal(losslessAtmos.isLossless, true)
+  assert.equal(evaluateVerifiedQualityFloor(losslessAtmos, 'flac').meetsQualityFloor, true)
+  assert.equal(evaluateVerifiedQualityFloor(losslessAtmos, 'hires').meetsQualityFloor, true)
+  assert.equal(evaluateVerifiedQualityFloor(losslessAtmos, 'master').meetsQualityFloor, false)
+})
+
 test('CS-R3-005: 显式 durationMs 精确按毫秒换算秒，8000ms/10000ms 不误算为 8000s/10000s', () => {
   assert.equal(resolveExpectedDurationSeconds({ durationMs: 8000 }), 8)
   assert.equal(resolveExpectedDurationSeconds({ durationMs: 10000 }), 10)
@@ -319,24 +364,37 @@ test('CS-R3-005: 显式 durationMs 精确按毫秒换算秒，8000ms/10000ms 不
   )
 })
 
-test('CS-R3-OPT-1: library_index 兜底粗筛支持范围优先分批复核，不被其他目录 100+ 候选挤出', () => {
+test('CS-R3-OPT-1 & CS-R4-OPT-1: library_index 元数据与文件名通道均将用户目录范围前置至 SQL WHERE', () => {
   const otherDir = path.join(tmpRoot, 'other-user-dir')
   fs.mkdirSync(otherDir, { recursive: true })
   const db = getDB()
   const ins = db.prepare(`
     INSERT OR REPLACE INTO library_index (file_path, mtime, size, meta_json, title, artist, file_base, track_id)
-    VALUES (?, ?, ?, '{}', '', '', ?, ?)
+    VALUES (?, ?, ?, '{}', ?, ?, ?, ?)
   `)
-  // 先插 110 条其他目录的匹配行（远超旧 LIMIT 80）
+  // 1) 文件名兜底通道：先插 110 条其他目录匹配行（超过旧 LIMIT 80）
   for (let i = 0; i < 110; i += 1) {
     const fp = path.join(otherDir, `周杰伦 - 七里香 (${i}).flac`)
-    ins.run(fp, Date.now(), 64, normalizeAudioFileBaseKey(fp), `opt1_other_${i}`)
+    ins.run(fp, Date.now(), 64, '', '', normalizeAudioFileBaseKey(fp), `opt1_other_${i}`)
   }
-  // 再在合法 musicDir 插入真实文件
   const realTarget = path.join(musicDir, '05. 周杰伦 - 七里香 (国语).flac')
   fs.writeFileSync(realTarget, makeFlacBuffer())
-  ins.run(realTarget, Date.now(), 64, normalizeAudioFileBaseKey(realTarget), 'opt1_real_target')
+  ins.run(realTarget, Date.now(), 64, '', '', normalizeAudioFileBaseKey(realTarget), 'opt1_real_target')
 
   const hits = findExistingSameNameFiles({ name: '七里香', singer: '周杰伦' }, { __savePath: downloadDir })
-  assert.ok(hits.includes(realTarget), '不应被其他目录超过 80 条的粗筛记录挤出')
+  assert.ok(hits.includes(realTarget), '文件名兜底通道不应被其他目录超过 80 条记录挤出')
+  assert.ok(hits.every((p) => !p.startsWith(otherDir)), '不得泄漏其他目录路径')
+
+  // 2) 元数据身份通道：先插 60 条其他目录同名同歌手行（超过单次匹配上限 50），再插合法目录行
+  for (let i = 0; i < 60; i += 1) {
+    const fp = path.join(otherDir, `meta_only_${i}.flac`)
+    ins.run(fp, Date.now(), 64, '龙卷风', '周杰伦', normalizeAudioFileBaseKey(fp), `opt1_meta_other_${i}`)
+  }
+  const realMetaTarget = path.join(musicDir, 'track_09_opaque_name.flac')
+  fs.writeFileSync(realMetaTarget, makeFlacBuffer())
+  ins.run(realMetaTarget, Date.now(), 64, '龙卷风', '周杰伦', normalizeAudioFileBaseKey(realMetaTarget), 'opt1_meta_real')
+
+  const metaHits = findExistingSameNameFiles({ name: '龙卷风', singer: '周杰伦' }, { __savePath: downloadDir })
+  assert.ok(metaHits.includes(realMetaTarget), '元数据通道 SQL 前置目录范围后不应被其他目录 60 条记录挤出 50 上限')
+  assert.ok(metaHits.every((p) => !p.startsWith(otherDir)), '元数据通道不得泄漏其他目录路径')
 })
