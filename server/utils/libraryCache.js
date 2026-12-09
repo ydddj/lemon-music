@@ -351,17 +351,38 @@ export function findIndexedExistingForDownload(task, {
       pushRows(matched)
     } catch { /* ignore */ }
 
-    // 文件名解析兜底：file_base 含歌名与歌手片段（顺序不限；原始串，兼容未入库 title）
+    // 文件名解析兜底：先用 LIKE 粗筛，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核（防短歌名/Live/Remix/衍生曲误命中）
     const titleHint = collapseDupField(wantTitle)
     const artistHint = collapseDupField(wantArtist).split(/[/／,，&＆+、]/)[0]?.trim() || ''
     if (titleHint && artistHint) {
       try {
+        const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&')
+        const probe = { name: wantTitle, singer: wantArtist }
         const rows = db.prepare(`
           SELECT file_path, file_base FROM library_index
-          WHERE file_base LIKE ? AND file_base LIKE ?
+          WHERE file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'
           LIMIT 80
-        `).all(`%${titleHint}%`, `%${artistHint}%`)
-        pushRows(rows)
+        `).all(`%${escapeLike(titleHint)}%`, `%${escapeLike(artistHint)}%`)
+        const verified = []
+        for (const row of rows || []) {
+          if (!row?.file_path) continue
+          const parsed = parseFilename(path.basename(row.file_path))
+          const matchedPrimary = parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+            probe,
+            { name: parsed.title, singer: parsed.artist },
+          )
+          const matchedSwapped = !matchedPrimary
+            && parsed?.swapped?.title
+            && parsed?.swapped?.artist
+            && isSameSongForLibraryMatch(
+              probe,
+              { name: parsed.swapped.title, singer: parsed.swapped.artist },
+            )
+          if (matchedPrimary || matchedSwapped) {
+            verified.push(row)
+          }
+        }
+        pushRows(verified)
       } catch { /* ignore */ }
     }
   }

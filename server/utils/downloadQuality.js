@@ -35,7 +35,10 @@ export function qualityLabel(q) {
  * @param {string[]} [available]
  */
 export function qualityRank(q) {
-  const idx = QUALITY_LADDER.indexOf(String(q || '').trim())
+  const key = String(q || '').trim().toLowerCase()
+  if (!key) return 999
+  if (key === '192k') return QUALITY_LADDER.indexOf('320k') + 0.5
+  const idx = QUALITY_LADDER.indexOf(key)
   return idx === -1 ? 999 : idx
 }
 

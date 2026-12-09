@@ -40,13 +40,25 @@ function sanitizeFileBase(name) {
   return String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'untitled'
 }
 
+function hasKnownAudioExt(name = '') {
+  const ext = path.extname(String(name || '')).toLowerCase()
+  return Boolean(ext && EXIST_AUDIO_EXTS.includes(ext))
+}
+
+function normalizeAudioBaseInput(name = '') {
+  const raw = String(name || '').trim()
+  if (!raw) return ''
+  // 无已知音频后缀时补虚拟后缀，避免 `01. 歌手 - 歌名` / `Mr. Lonely - Akon` 被 path.extname 误截断
+  return normalizeAudioFileBaseKey(hasKnownAudioExt(raw) ? raw : `${raw}.flac`)
+}
+
 /**
  * 是否视为同一首歌的主文件名（忽略网盘/系统同名副本后缀）
  * 例：歌名、歌名(1)、歌名 (1)、歌名（1）
  */
 export function isSameAudioBaseName(entryBase, canonicalBase) {
-  const entry = normalizeAudioFileBaseKey(entryBase)
-  const canonical = normalizeAudioFileBaseKey(canonicalBase)
+  const entry = normalizeAudioBaseInput(entryBase)
+  const canonical = normalizeAudioBaseInput(canonicalBase)
   if (!entry || !canonical) return false
   if (entry === canonical) return true
   // 歌名-歌手 vs 歌手-歌名
@@ -59,19 +71,24 @@ export function isSameAudioBaseName(entryBase, canonicalBase) {
   return false
 }
 
-function entryMatchesDownloadTask(nameOnly, task, baseName) {
-  if (isSameAudioBaseName(nameOnly, baseName)) return true
+export function entryMatchesDownloadTask(nameOnly, task, baseName) {
+  const rawName = String(nameOnly || '').trim()
+  if (!rawName) return false
+  if (baseName && isSameAudioBaseName(rawName, baseName)) return true
   const title = String(task?.name || '').trim()
-  const artist = String(task?.singer || '').trim()
+  const artist = String(task?.singer || task?.albumArtist || '').trim()
   if (!title || !artist) return false
-  const parsed = parseFilename(`${nameOnly}.flac`)
-  if (isSameSongForLibraryMatch(
-    { name: title, singer: artist },
-    { name: parsed?.title || '', singer: parsed?.artist || '' },
+  const parsed = parseFilename(`${rawName}.flac`)
+  const probe = { name: title, singer: artist }
+  if (parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+    probe,
+    { name: parsed.title, singer: parsed.artist },
   )) return true
-  // 文件名里同时出现歌名与歌手片段（原始小写包含，兜底）
-  const low = String(nameOnly || '').toLowerCase()
-  return low.includes(title.toLowerCase()) && low.includes(artist.toLowerCase().split(/[/／,，&＆+、]/)[0] || '')
+  if (parsed?.swapped?.title && parsed?.swapped?.artist && isSameSongForLibraryMatch(
+    probe,
+    { name: parsed.swapped.title, singer: parsed.swapped.artist },
+  )) return true
+  return false
 }
 
 /**
@@ -153,7 +170,7 @@ export function inferQualityFromAudioMeta(meta = {}, filePath = '') {
     return { quality: 'flac', label: 'FLAC' }
   }
 
-  if (ext === 'wav' || ext === 'aiff' || ext === 'ape') {
+  if (ext === 'wav' || ext === 'aiff' || ext === 'ape' || ext === 'dsf' || ext === 'dff') {
     const detail = [sr ? `${Math.round(sr / 1000)}kHz` : '', bits ? `${bits}bit` : ''].filter(Boolean).join('/')
     return { quality: 'hires', label: detail ? `${ext.toUpperCase()} (${detail})` : ext.toUpperCase() }
   }
@@ -212,8 +229,14 @@ export async function probeLocalFileQuality(filePath) {
       size: empty.size,
     }
   } catch {
-    const ext = path.extname(filePath).slice(1).toUpperCase()
-    return { ...empty, label: ext || '未知音质', format: ext.toLowerCase() }
+    const inferred = inferQualityFromAudioMeta({}, filePath)
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return {
+      ...empty,
+      quality: inferred.quality,
+      label: inferred.label || ext.toUpperCase() || '未知音质',
+      format: ext,
+    }
   }
 }
 
