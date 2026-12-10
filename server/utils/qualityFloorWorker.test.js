@@ -106,6 +106,7 @@ async function waitForTaskTerminal(taskId, timeoutMs = 8000) {
 const flac180Buf = makeValidFlacPayload({ durationSec: 180 })
 const flac60Buf = makeValidFlacPayload({ durationSec: 60 })
 const flacHires180Buf = makeValidFlacPayload({ sampleRate: 96000, bitsPerSample: 24, durationSec: 180 })
+const fakeLosslessMp3Buf = makeMp3Buffer(128, 80)
 const cdnHits = []
 
 const cdnSrv = http.createServer((req, res) => {
@@ -114,7 +115,11 @@ const cdnSrv = http.createServer((req, res) => {
 
   const body = reqUrl.pathname === '/short-60s.flac'
     ? flac60Buf
-    : (reqUrl.pathname === '/hires-24-96.flac' ? flacHires180Buf : flac180Buf)
+    : (reqUrl.pathname === '/hires-24-96.flac'
+      ? flacHires180Buf
+      : ((reqUrl.pathname === '/fake-lossless-mp3.flac' || reqUrl.pathname === '/race-downgrade-reject.flac')
+        ? fakeLosslessMp3Buf
+        : flac180Buf))
   const range = req.headers.range
   if (range) {
     const m = String(range).match(/^bytes=(\d+)-(\d*)$/)
@@ -162,6 +167,13 @@ test.before(async () => {
         fs.writeFileSync(raceGood, flac180Buf)
       }
     }
+    if (String(rawUrl).includes('/race-downgrade-reject.flac')) {
+      // 模拟入队时本地无旧文件，在 hires 失败降档前并发出现旧 128k MP3 与同后缀损坏假 FLAC
+      const raceOldMp3 = path.join(downloadDir, '并发降档保旧 - 周杰伦.mp3')
+      const raceOldFake = path.join(downloadDir, '并发降档保旧 - 周杰伦.flac')
+      if (!fs.existsSync(raceOldMp3)) fs.writeFileSync(raceOldMp3, makeMp3Buffer(128, 4))
+      if (!fs.existsSync(raceOldFake)) fs.writeFileSync(raceOldFake, Buffer.from('fLaC-race-before-downgrade-bytes'))
+    }
     return rawUrl
   })
   registerCapabilities('test.qfloor.worker.cap', {
@@ -175,15 +187,29 @@ test.before(async () => {
  */
 globalThis.lx.on(globalThis.lx.EVENT_NAMES.request, ({ info }) => {
   const sid = String(info?.musicInfo?.songId || '')
+  const reqType = String(info?.type || '')
   if (sid === 'race_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/race-mp3.flac')
   if (sid === 'race_good_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/race-good-flac.flac')
   if (sid === 'short_ms_song' || sid === 'short_ms_10s_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/short-60s.flac')
   if (sid === 'lying_hires_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/lying-hires-16bit.flac')
   if (sid === 'real_hires_song') return Promise.resolve('http://127.0.0.1:${cdnPort}/hires-24-96.flac')
+  if (sid === 'downgrade_mp3_song' || sid === 'downgrade_fake_flac_song') {
+    if (reqType === 'hires') return Promise.resolve('http://127.0.0.1:${cdnPort}/fake-lossless-mp3.flac')
+    return Promise.resolve('http://127.0.0.1:${cdnPort}/valid-180s.flac')
+  }
+  if (sid === 'downgrade_floor_reject_song') {
+    if (reqType === 'master') return Promise.resolve('http://127.0.0.1:${cdnPort}/lying-master-16bit.flac')
+    if (reqType === 'hires') return Promise.resolve('http://127.0.0.1:${cdnPort}/hires-24-96.flac')
+    return Promise.resolve('http://127.0.0.1:${cdnPort}/valid-180s.flac')
+  }
+  if (sid === 'race_downgrade_song') {
+    if (reqType === 'hires') return Promise.resolve('http://127.0.0.1:${cdnPort}/race-downgrade-reject.flac')
+    return Promise.resolve('http://127.0.0.1:${cdnPort}/valid-180s.flac')
+  }
   return Promise.resolve('http://127.0.0.1:${cdnPort}/valid-180s.flac')
 })
 globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
-  sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'hires'] } }
+  sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'hires', 'master'] } }
 })`
   await loadSource('qfloor_src', mockSource)
   setGlobalDefaultSourceIds(['qfloor_src'])
@@ -450,4 +476,183 @@ test('CS-R3-005: durationMs=8000 / 10000 走真实工作器不误算为 8000s/10
     assert.equal(row.status, 'completed', `${ms}ms 应解析为 ${ms / 1000}s，不得误判 60s 音频为试听片段`)
     assert.ok(fs.existsSync(row.file_path))
   }
+})
+
+test('CS-R5-P1-1: 门槛升级触发自动降档（hires→flac / master→hires）严禁删除或覆写原旧 MP3 与同后缀假 FLAC', async () => {
+  setGlobalSettings({ 'download.existFileMode': 'skip' })
+  const services = createPluginServices({
+    pluginId: 'lemon.chart-sync',
+    permissions: new Set(['library.read', 'download.enqueue']),
+  })
+
+  // 1) 已有旧 128k MP3 -> preferredQuality='hires', qualityFloor='flac' -> hires 候选被拒收 -> 自动降档 flac 达标落盘
+  const oldMp3 = path.join(downloadDir, '降档保旧MP3 - 周杰伦.mp3')
+  const oldMp3Bytes = makeMp3Buffer(128, 6)
+  fs.writeFileSync(oldMp3, oldMp3Bytes)
+
+  const enqMp3 = await services.enqueueDownload(
+    user.id,
+    {
+      songId: 'downgrade_mp3_song',
+      name: '降档保旧MP3',
+      singer: '周杰伦',
+      source: 'wy',
+      qualitys: ['128k', '320k', 'flac', 'hires'],
+    },
+    {
+      skipIfExists: true,
+      skipOnlyIfMeetsFloor: true,
+      quality: 'hires',
+      qualityFloor: 'flac',
+      qualityPolicy: 'floor',
+    },
+  )
+  assert.equal(enqMp3.ok, true)
+  assert.equal(enqMp3.existingBelowFloor, true)
+  assert.equal(enqMp3.added.length, 1)
+
+  const rowMp3 = await waitForTaskTerminal(enqMp3.added[0])
+  assert.equal(rowMp3.status, 'completed')
+  assert.equal(rowMp3.quality, 'flac')
+  const metaMp3 = JSON.parse(rowMp3.meta || '{}')
+  assert.equal(metaMp3.lastDowngrade?.from, 'hires')
+  assert.equal(metaMp3.lastDowngrade?.to, 'flac')
+  assert.ok(rowMp3.file_path && rowMp3.file_path.endsWith('.flac') && fs.existsSync(rowMp3.file_path))
+  assert.ok(fs.existsSync(oldMp3), '自动降档清理绝不得删除原有 128k MP3')
+  assert.deepEqual(fs.readFileSync(oldMp3), oldMp3Bytes, '原有 128k MP3 必须逐字节原样保留')
+  const probedMp3New = await probeLocalFileQuality(rowMp3.file_path)
+  assert.equal(probedMp3New.qualityVerified, true)
+  assert.equal(probedMp3New.verifiedQuality, 'flac')
+
+  // 2) 已有同后缀损坏假 FLAC -> preferredQuality='hires', qualityFloor='flac' -> hires 被拒收 -> 自动降档 flac 另存并存路径
+  const oldFakeFlac = path.join(downloadDir, '降档保假FLAC - 周杰伦.flac')
+  const oldFakeBytes = Buffer.from('fLaC-corrupted-original-bytes-do-not-delete')
+  fs.writeFileSync(oldFakeFlac, oldFakeBytes)
+
+  const enqFake = await services.enqueueDownload(
+    user.id,
+    {
+      songId: 'downgrade_fake_flac_song',
+      name: '降档保假FLAC',
+      singer: '周杰伦',
+      source: 'wy',
+      qualitys: ['128k', '320k', 'flac', 'hires'],
+    },
+    {
+      skipIfExists: true,
+      skipOnlyIfMeetsFloor: true,
+      quality: 'hires',
+      qualityFloor: 'flac',
+      qualityPolicy: 'floor',
+    },
+  )
+  assert.equal(enqFake.ok, true)
+  assert.equal(enqFake.existingBelowFloor, true)
+  assert.equal(enqFake.added.length, 1)
+
+  const rowFake = await waitForTaskTerminal(enqFake.added[0])
+  assert.equal(rowFake.status, 'completed')
+  assert.equal(rowFake.quality, 'flac')
+  const metaFake = JSON.parse(rowFake.meta || '{}')
+  assert.equal(metaFake.lastDowngrade?.from, 'hires')
+  assert.equal(metaFake.lastDowngrade?.to, 'flac')
+  assert.notEqual(rowFake.file_path, oldFakeFlac, '同后缀降档落盘必须走并存路径，绝不覆盖原文件')
+  assert.match(path.basename(rowFake.file_path), /\[FLAC\]\.flac$/)
+  assert.ok(fs.existsSync(rowFake.file_path))
+  assert.ok(fs.existsSync(oldFakeFlac), '自动降档清理绝不得删除原同后缀损坏假 FLAC')
+  assert.deepEqual(fs.readFileSync(oldFakeFlac), oldFakeBytes, '原同后缀损坏假 FLAC 必须逐字节原样保留')
+  const probedFakeNew = await probeLocalFileQuality(rowFake.file_path)
+  assert.equal(probedFakeNew.qualityVerified, true)
+  assert.equal(probedFakeNew.verifiedQuality, 'flac')
+
+  // 3) 已有旧 128k MP3 + 同后缀假 FLAC -> preferredQuality='master', qualityFloor='hires'
+  //    master 候选返回 16bit FLAC 命中发布前实测拒收（QUALITY_FLOOR_NOT_MET）-> 自动降档 hires -> 24bit/96kHz 达标另存
+  const dualOldMp3 = path.join(downloadDir, '降档实测拒收 - 周杰伦.mp3')
+  const dualOldFakeFlac = path.join(downloadDir, '降档实测拒收 - 周杰伦.flac')
+  const dualMp3Bytes = makeMp3Buffer(128, 5)
+  const dualFakeBytes = Buffer.from('fLaC-dual-original-placeholder-bytes')
+  fs.writeFileSync(dualOldMp3, dualMp3Bytes)
+  fs.writeFileSync(dualOldFakeFlac, dualFakeBytes)
+
+  const enqDual = await services.enqueueDownload(
+    user.id,
+    {
+      songId: 'downgrade_floor_reject_song',
+      name: '降档实测拒收',
+      singer: '周杰伦',
+      source: 'wy',
+      qualitys: ['128k', '320k', 'flac', 'hires', 'master'],
+    },
+    {
+      skipIfExists: true,
+      skipOnlyIfMeetsFloor: true,
+      quality: 'master',
+      qualityFloor: 'hires',
+      qualityPolicy: 'floor',
+    },
+  )
+  assert.equal(enqDual.ok, true)
+  assert.equal(enqDual.existingBelowFloor, true)
+  assert.equal(enqDual.added.length, 1)
+
+  const rowDual = await waitForTaskTerminal(enqDual.added[0])
+  assert.equal(rowDual.status, 'completed')
+  assert.equal(rowDual.quality, 'hires')
+  const metaDual = JSON.parse(rowDual.meta || '{}')
+  assert.equal(metaDual.lastDowngrade?.from, 'master')
+  assert.equal(metaDual.lastDowngrade?.to, 'hires')
+  assert.match(String(metaDual.lastDowngrade?.reason || ''), /实测音质未达到门槛/)
+  assert.notEqual(rowDual.file_path, dualOldFakeFlac)
+  assert.match(path.basename(rowDual.file_path), /\[Hi-Res\]\.flac$/)
+  assert.ok(fs.existsSync(rowDual.file_path))
+  assert.ok(fs.existsSync(dualOldMp3), '降档后原 128k MP3 必须保留')
+  assert.ok(fs.existsSync(dualOldFakeFlac), '降档后原同后缀假 FLAC 必须保留')
+  assert.deepEqual(fs.readFileSync(dualOldMp3), dualMp3Bytes, '原 128k MP3 字节必须完全不变')
+  assert.deepEqual(fs.readFileSync(dualOldFakeFlac), dualFakeBytes, '原同后缀假 FLAC 字节必须完全不变')
+  const probedDualNew = await probeLocalFileQuality(rowDual.file_path)
+  assert.equal(probedDualNew.qualityVerified, true)
+  assert.equal(probedDualNew.verifiedQuality, 'hires')
+  assert.equal(probedDualNew.isVerifiedLossless, true)
+
+  // 4) 入队时无旧文件，hires 降档前并发出现旧 MP3 + 同后缀假 FLAC -> 降档重跑仍不得误删或覆写并发旧文件
+  const raceOldMp3 = path.join(downloadDir, '并发降档保旧 - 周杰伦.mp3')
+  const raceOldFake = path.join(downloadDir, '并发降档保旧 - 周杰伦.flac')
+  try { fs.unlinkSync(raceOldMp3) } catch {}
+  try { fs.unlinkSync(raceOldFake) } catch {}
+
+  const enqRaceDg = await services.enqueueDownload(
+    user.id,
+    {
+      songId: 'race_downgrade_song',
+      name: '并发降档保旧',
+      singer: '周杰伦',
+      source: 'wy',
+      qualitys: ['128k', '320k', 'flac', 'hires'],
+    },
+    {
+      skipIfExists: true,
+      skipOnlyIfMeetsFloor: true,
+      quality: 'hires',
+      qualityFloor: 'flac',
+      qualityPolicy: 'floor',
+    },
+  )
+  assert.equal(enqRaceDg.ok, true)
+  assert.equal(enqRaceDg.added.length, 1)
+
+  const rowRaceDg = await waitForTaskTerminal(enqRaceDg.added[0])
+  assert.equal(rowRaceDg.status, 'completed')
+  assert.equal(rowRaceDg.quality, 'flac')
+  const metaRaceDg = JSON.parse(rowRaceDg.meta || '{}')
+  assert.equal(metaRaceDg.lastDowngrade?.from, 'hires')
+  assert.equal(metaRaceDg.lastDowngrade?.to, 'flac')
+  assert.notEqual(rowRaceDg.file_path, raceOldFake)
+  assert.match(path.basename(rowRaceDg.file_path), /\[FLAC\]\.flac$/)
+  assert.ok(fs.existsSync(raceOldMp3), '并发出现的旧 MP3 降档后必须保留')
+  assert.ok(fs.existsSync(raceOldFake), '并发出现的同后缀假 FLAC 降档后必须保留')
+  assert.deepEqual(fs.readFileSync(raceOldMp3), makeMp3Buffer(128, 4))
+  assert.deepEqual(fs.readFileSync(raceOldFake), Buffer.from('fLaC-race-before-downgrade-bytes'))
+  const probedRaceNew = await probeLocalFileQuality(rowRaceDg.file_path)
+  assert.equal(probedRaceNew.qualityVerified, true)
+  assert.equal(probedRaceNew.verifiedQuality, 'flac')
 })

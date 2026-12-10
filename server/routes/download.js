@@ -603,7 +603,7 @@ downloadRouter.post('/confirm-source/:id', (req, res) => {
     }
     delete meta.sourceFallbackOffer
 
-    cleanupTaskDownloadArtifacts(row, meta, taskSettings(row))
+    cleanupTaskDownloadArtifacts(row, meta, taskSettings(row), { onlyTracked: true })
     clearTaskStoredFilePath(row.id)
     meta.forceRedownload = true
     getDB().prepare(`
@@ -1302,9 +1302,20 @@ function applyQualityDowngrade(row, toQuality, { autoCascade = false, reason = '
     at: new Date().toISOString(),
     reason: String(reason || '').slice(0, 300),
   }
-  cleanupTaskDownloadArtifacts(row, meta, taskSettings(row))
+  // CS-R5-P1-1：降档清理仅处理本任务自身跟踪产物与暂存/半成品，严禁扫描删除下载分组目录内原有同名文件
+  cleanupTaskDownloadArtifacts(row, meta, taskSettings(row), { onlyTracked: true })
+  cleanupStagingDir(row.id)
   clearTaskStoredFilePath(row.id)
-  meta.forceRedownload = true
+  const isReplaceTask = Boolean(String(meta.replacePath || '').trim()) || meta.forceOverwrite === true
+  if (!isReplaceTask) {
+    // 非显式覆盖原文件任务：降档重跑一律保持并存保留语义，绝不删除或覆写目录内原有旧文件（异后缀/同后缀均保留）
+    meta.keepOtherFormats = true
+  }
+  if (isReplaceTask || meta.existFileConfirmed || !meta.upgradeBelowFloor) {
+    meta.forceRedownload = true
+  } else {
+    delete meta.forceRedownload
+  }
   getDB().prepare(`
     UPDATE download_tasks
     SET quality = ?, source = ?, meta = ?, status = 'waiting', error = NULL, progress = 0, downloaded_size = 0, file_path = NULL
@@ -2299,10 +2310,16 @@ function collectTaskArtifactPaths(task, meta, settings, { includeVariants = true
 }
 
 function cleanupTaskDownloadArtifacts(task, meta, settings, { exceptPath, onlyTracked = false } = {}) {
-  // 音质升级原文件（replacePath）在整次任务成功前一律保护；且禁止按扩展名扫删库内同名变体
+  // 音质升级原文件（replacePath）、并存保留（keepOtherFormats）、门槛升级（upgradeBelowFloor）或复用已有文件
+  // 均禁止按扩展名扫删下载分组目录内的非本任务同名成品
   const protectReplace = String(meta?.replacePath || '').trim()
-  const trackedOnly = onlyTracked || Boolean(protectReplace)
-  const except = new Set([exceptPath, protectReplace].filter(Boolean))
+  const protectReused = meta?.reusedExistingFile === true ? String(task?.file_path || '').trim() : ''
+  const preserveExisting = Boolean(protectReplace)
+    || meta?.keepOtherFormats === true
+    || meta?.upgradeBelowFloor === true
+    || meta?.reusedExistingFile === true
+  const trackedOnly = onlyTracked || preserveExisting
+  const except = new Set([exceptPath, protectReplace, protectReused].filter(Boolean))
   const isProtected = (filePath) => {
     if (!filePath || !except.size) return false
     if (except.has(filePath)) return true
@@ -2903,7 +2920,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         fs.mkdirSync(path.dirname(filePath), { recursive: true })
 
         const forceRedownload = meta.forceRedownload === true
-        const keepOtherFormats = meta.keepOtherFormats === true
+        const keepOtherFormats = meta.keepOtherFormats === true || meta.upgradeBelowFloor === true
         if (forceRedownload) {
           if (protectReplacePath) {
             // 音质升级：成功落盘前绝不删除/覆盖原文件（含各扩展名变体扫描）；归位场景更严禁清目标目录已有文件
@@ -2918,13 +2935,14 @@ async function downloadTask(task, settings, abortSignal = null) {
             })
             cleanupGroupDirPartFiles(task, settings, except)
           } else if (keepOtherFormats) {
-            // 并存：不删已有同扩展名文件；目标占用时后面用音质后缀另存
+            // 并存 / 门槛升级：绝不删已有同名文件（含同扩展名与异扩展名）；仅清理本任务跟踪产物与残留 .part，目标占用时在发布阶段用音质后缀另存
+            cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
             cleanupGroupDirPartFiles(task, settings, new Set([filePath]))
           } else {
             cleanupTaskDownloadArtifacts(task, meta, settings)
           }
           delete meta.forceRedownload
-          // keepOtherFormats 保留到成功落盘，避免失败重试时又按同路径覆盖
+          // keepOtherFormats 保留到成功落盘，避免失败重试或降档重跑时又按同路径覆盖
           saveTaskMeta(task.id, meta)
         }
 
