@@ -107,6 +107,7 @@ settingsRouter.put('/', (req, res) => {
   const userEntries = {}
   const denied = []
   const deniedSourceManaged = []
+  const deniedLibraryRevision = []
   const ignored = []
   const skippedSensitive = []
 
@@ -125,6 +126,13 @@ settingsRouter.put('/', (req, res) => {
       // 音源策略与激活列表必须通过专用接口维护，所有角色（含管理员）一律禁止经 PUT /api/settings 直写
       denied.push(key)
       deniedSourceManaged.push(key)
+      continue
+    }
+
+    if (key === 'library.userDataRevision') {
+      // 用户数据版本号必须通过 /api/library/user-data 专用接口维护，所有角色（含管理员）一律禁止经 PUT /api/settings 直写
+      denied.push(key)
+      deniedLibraryRevision.push(key)
       continue
     }
 
@@ -150,10 +158,13 @@ settingsRouter.put('/', (req, res) => {
 
   if (denied.length) {
     const onlySourceManaged = deniedSourceManaged.length === denied.length
+    const onlyLibraryRevision = deniedLibraryRevision.length === denied.length
     return res.status(403).json({
       error: onlySourceManaged
         ? '音源策略与激活列表请通过 /api/source/* 或 /api/auth/users/:id/source-policy 专用接口修改'
-        : '以下设置需要管理员权限',
+        : (onlyLibraryRevision
+          ? '用户数据版本号请通过 /api/library/user-data 专用接口维护'
+          : '以下设置需要管理员权限'),
       keys: denied,
       code: 'FORBIDDEN',
       ignored,

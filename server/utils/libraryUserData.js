@@ -158,21 +158,21 @@ function readStoredRevisionInfo(userId) {
   if (!db || !userId) return { revision: 0, migrated: false, pendingAck: false, corrupted: false }
   try {
     const row = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
-    // 仅缺失版本行视为初始状态 0；已存在的空串/纯空白/NULL 等均按损坏行处理
+    const pendingRow = db.prepare('SELECT 1 FROM user_settings WHERE user_id = ? AND key = ?')
+      .get(userId, KEYS.revisionMigrationPending)
+    const hasPendingAck = Boolean(pendingRow)
+    // 仅缺失版本行视为初始状态 0；已存在的空串/纯空白/NULL 等均按损坏行处理。
+    // LH15-R5-P1-1：只要迁移待确认标记行存在（Boolean(pendingRow)），即持续处于 pendingAck=true，
+    // 不再依赖标记值与当前版本号相等，杜绝任何数值失步导致跳过迁移确认的旁路。
     if (!row) {
-      return { revision: 0, migrated: false, pendingAck: false, corrupted: false }
+      return { revision: 0, migrated: false, pendingAck: hasPendingAck, corrupted: false }
     }
     const parsed = parseSafeUserDataRevision(row.value, { max: MAX_USER_DATA_REVISION })
     if (parsed !== null) {
-      const pendingRow = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
-        .get(userId, KEYS.revisionMigrationPending)
-      const pendingRev = pendingRow
-        ? parseSafeUserDataRevision(pendingRow.value, { max: MAX_USER_DATA_REVISION })
-        : null
       return {
         revision: parsed,
         migrated: false,
-        pendingAck: pendingRev !== null && pendingRev === parsed,
+        pendingAck: hasPendingAck,
         corrupted: false,
       }
     }

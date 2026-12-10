@@ -57,7 +57,7 @@ export const ADMIN_ONLY_USER_SETTING_KEYS = new Set([
   'source.policy',
 ])
 
-/** 用户个人设置 */
+/** 用户个人设置（library.userDataRevision 仅由 /api/library/user-data 专用接口维护，禁止经通用设置写入） */
 export const USER_SETTING_KEYS = new Set([
   'library.customPlaylists',
   'library.favorites',
@@ -66,7 +66,6 @@ export const USER_SETTING_KEYS = new Set([
   'library.recentPlays',
   'library.playStats',
   'library.ratings',
-  'library.userDataRevision',
   'ui.theme',
   'ui.librarySongColumns',
   'ui.lyricColorPreset',

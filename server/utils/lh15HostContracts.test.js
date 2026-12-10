@@ -40,6 +40,8 @@ const {
 } = await import('./libraryUserData.js')
 const {
   INTERNAL_SETTING_KEYS,
+  USER_SETTING_KEYS,
+  isUserSettingKey,
   getUserSettings,
   getMergedSettings,
 } = await import('./userSettings.js')
@@ -1428,4 +1430,135 @@ test('LH15-R4-P1-1 & LH15-R4-OPT-1: setItemRating 等非乐观锁写入绝不提
     undefined,
     '乐观锁携匹配 baseRevision 写入成功后必须清除待确认标记',
   )
+})
+
+test('LH15-R5-P1-1: PUT /api/settings 全角色 403 拒写版本号，且底层版本号与待确认标记失步后仍持续 409 直至匹配最新 baseRevision 确认清标', async () => {
+  const db = getDB()
+  const REV_KEY = 'library.userDataRevision'
+  const PENDING_KEY = 'library.userDataRevisionMigrationPending'
+  const personalToken = createSession(personalUser.id).token
+
+  // 0) 版本键不得留在通用用户设置写入白名单中
+  assert.equal(USER_SETTING_KEYS.has(REV_KEY), false)
+  assert.equal(isUserSettingKey(REV_KEY), false)
+
+  // 1) 构造损坏版本行与既有歌单，并触发迁移进入待确认态
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-r5-keep', name: '失步保护期必须保留的歌单', tracks: [] }],
+    revision: 12,
+  })
+  db.prepare(`
+    INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, 'corrupt-r5')
+    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+  `).run(adminUser.id, REV_KEY)
+
+  const migratedBare = await putUserData({ playlists: [] })
+  assert.equal(migratedBare.status, 409)
+  assert.equal(migratedBare.json.code, 'REVISION_CONFLICT')
+  const migratedRev = migratedBare.json.serverRevision
+  assert.ok(Number.isSafeInteger(migratedRev) && migratedRev > 0 && migratedRev < MAX_USER_DATA_REVISION)
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-r5-keep')
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY)?.value,
+    String(migratedRev),
+  )
+
+  // 2) PUT /api/settings 尝试经通用设置篡改 library.userDataRevision：管理员与普通用户一律 403 FORBIDDEN，版本号与待确认标记不变
+  for (const [roleLabel, token] of [['admin', adminToken], ['user', personalToken]]) {
+    const tamperRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        [REV_KEY]: String(migratedRev + 99),
+      }),
+    })
+    const tamperJson = await tamperRes.json()
+    assert.equal(tamperRes.status, 403, `${roleLabel} 经 PUT /api/settings 直写版本号必须返回 403`)
+    assert.equal(tamperJson.code, 'FORBIDDEN')
+    assert.deepEqual(tamperJson.keys, [REV_KEY])
+    assert.match(String(tamperJson.error || ''), /\/api\/library\/user-data/)
+  }
+
+  // 混合合法设置键与 library.userDataRevision 时也必须整请求 403 原子拒绝
+  const mixedRes = await fetch(`${baseUrl}/api/settings`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({
+      'ui.theme': 'amber-light-should-not-write',
+      [REV_KEY]: String(migratedRev + 100),
+    }),
+  })
+  const mixedJson = await mixedRes.json()
+  assert.equal(mixedRes.status, 403)
+  assert.equal(mixedJson.code, 'FORBIDDEN')
+  assert.deepEqual(mixedJson.keys, [REV_KEY])
+  assert.notEqual(getUserSettings(adminUser.id)['ui.theme'], 'amber-light-should-not-write')
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, REV_KEY)?.value,
+    String(migratedRev),
+  )
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY)?.value,
+    String(migratedRev),
+  )
+
+  // 3) 即使底层直接将 library.userDataRevision 改写为与待确认标记不同的合法版本号（人为制造数值失步），
+  //    只要待确认标记行存在，无版本 PUT / 仅带 revision 的 PUT / 旧基线 PUT 仍必须 409 拦截
+  const desyncedRev = migratedRev + 50
+  db.prepare(`
+    UPDATE user_settings SET value = ? WHERE user_id = ? AND key = ?
+  `).run(String(desyncedRev), adminUser.id, REV_KEY)
+  assert.notEqual(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY)?.value,
+    String(desyncedRev),
+    '前置断言：版本号与待确认标记已人为失步',
+  )
+
+  const bareAfterDesync = await putUserData({ playlists: [] })
+  assert.equal(bareAfterDesync.status, 409, '版本号失步后无版本 PUT 仍须被 409 拦截')
+  assert.equal(bareAfterDesync.json.code, 'REVISION_CONFLICT')
+  assert.equal(bareAfterDesync.json.serverRevision, desyncedRev)
+  assert.equal(bareAfterDesync.json.data.playlists[0].id, 'pl-r5-keep')
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-r5-keep')
+
+  const revOnlyAfterDesync = await putUserData({ playlists: [], revision: desyncedRev + 1 })
+  assert.equal(revOnlyAfterDesync.status, 409, '版本号失步后仅携带 revision（无 baseRevision）仍须被 409 拦截')
+  assert.equal(revOnlyAfterDesync.json.code, 'REVISION_CONFLICT')
+  assert.equal(revOnlyAfterDesync.json.serverRevision, desyncedRev)
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-r5-keep')
+
+  const staleBaseAfterDesync = await putUserData({
+    playlists: [{ id: 'pl-r5-stale', name: '旧基线写入', tracks: [] }],
+    baseRevision: migratedRev,
+  })
+  assert.equal(staleBaseAfterDesync.status, 409)
+  assert.equal(staleBaseAfterDesync.json.code, 'REVISION_CONFLICT')
+  assert.equal(staleBaseAfterDesync.json.serverRevision, desyncedRev)
+
+  // 4) 仅携带匹配当前最新版本的 baseRevision = desyncedRev 提交成功，推进版本并清除待确认标记
+  const ackAfterDesync = await putUserData({
+    playlists: [{ id: 'pl-r5-acked', name: '失步后携最新 baseRevision 确认成功', tracks: [] }],
+    baseRevision: desyncedRev,
+  })
+  assert.equal(ackAfterDesync.status, 200)
+  assert.equal(ackAfterDesync.json.revision, desyncedRev + 1)
+  assert.equal(ackAfterDesync.json.data.playlists[0].id, 'pl-r5-acked')
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY),
+    undefined,
+    '携带最新匹配 baseRevision 写入成功后必须清除待确认标记',
+  )
+
+  // 5) 标记清除后，常规无版本 PUT 恢复正常放行
+  const normalBareAfterAck = await putUserData({
+    playlists: [{ id: 'pl-r5-post-ack', name: '清标后正常写入', tracks: [] }],
+  })
+  assert.equal(normalBareAfterAck.status, 200)
+  assert.equal(normalBareAfterAck.json.data.playlists[0].id, 'pl-r5-post-ack')
 })
