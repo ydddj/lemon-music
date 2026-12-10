@@ -1066,3 +1066,249 @@ test('LH15-R1-P2-1: 混合 v2.3 + v2.4 ID3 块 WAV（含 >=128B PRIV 帧）写�
     (err) => err?.code === 'WAV_READ_UNVERIFIED',
   )
 })
+
+test('LH15-R3-P1-1: 仅缺失版本行视为初始 0；空串/纯空白及损坏版本行迁移后立即返 409 且绝不于同事务或裸 PUT 覆盖原歌单', async () => {
+  const db = getDB()
+
+  // 1) 真正缺失版本行：视为初始版本 0，持 baseRevision=0 正常写入推进到 1
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-missing-row', name: '缺失版本行初始歌单', tracks: [] }],
+  })
+  db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key IN (?, ?)').run(
+    adminUser.id,
+    'library.userDataRevision',
+    'library.userDataRevisionMigrationPending',
+  )
+  assert.equal(getLibraryUserData(adminUser.id).revision, 0, '缺失版本行必须视为初始版本 0')
+
+  const initWrite = await putUserData({
+    playlists: [{ id: 'pl-missing-row-v1', name: '初始推进', tracks: [] }],
+    baseRevision: 0,
+  })
+  assert.equal(initWrite.status, 200)
+  assert.equal(initWrite.json.revision, 1)
+
+  // 2) 已存在的空字符串 / 纯空白版本行：视为损坏行，拒收 baseRevision=0 与裸 PUT，先返回新非零基线，携匹配 baseRevision 后才受理
+  for (const blankVal of ['', ' ', '   \t\n  ']) {
+    const keepId = `pl-keep-blank-${blankVal.length}`
+    setLibraryUserData(adminUser.id, {
+      playlists: [{ id: keepId, name: '待保护歌单（空串/空白行）', tracks: [] }],
+      revision: 3,
+    })
+    db.prepare(`
+      INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', ?)
+      ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+    `).run(adminUser.id, blankVal)
+
+    // 2a) 旧客户端持 baseRevision=0 试图覆盖 -> 必须 409 并迁移到非零安全基线，原歌单毫发无损
+    const staleZero = await putUserData({
+      playlists: [{ id: 'pl-blank-overwrite-zero', name: '非法0覆盖', tracks: [] }],
+      baseRevision: 0,
+    })
+    assert.equal(staleZero.status, 409, `空/空白版本行 ${JSON.stringify(blankVal)} 绝不可接受 baseRevision=0`)
+    assert.equal(staleZero.json.code, 'REVISION_CONFLICT')
+    const migratedRev = staleZero.json.serverRevision
+    assert.ok(
+      Number.isSafeInteger(migratedRev) && migratedRev > 0 && migratedRev < MAX_USER_DATA_REVISION,
+      `迁移基线必须为非零安全整数，实际=${migratedRev}`,
+    )
+    assert.equal(staleZero.json.data.playlists[0].id, keepId, '409 响应应返回完好原歌单')
+    assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, keepId, '数据库原歌单不得被覆盖')
+
+    // 2b) 迁移后在尚未携匹配 baseRevision 确认前，后续裸 PUT（无 baseRevision）仍必须 409 拒收
+    const bareAfterMigrate = await putUserData({
+      playlists: [{ id: 'pl-blank-overwrite-bare', name: '迁移后裸PUT覆盖', tracks: [] }],
+    })
+    assert.equal(bareAfterMigrate.status, 409, '迁移待确认期间裸 PUT 绝不可静默覆盖')
+    assert.equal(bareAfterMigrate.json.code, 'REVISION_CONFLICT')
+    assert.equal(bareAfterMigrate.json.serverRevision, migratedRev)
+    assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, keepId)
+
+    // 2c) 携带匹配的新 baseRevision 重试 -> 正常受理推进至 migratedRev + 1 并清除待确认标记
+    const ackWrite = await putUserData({
+      playlists: [{ id: `pl-blank-acked-${blankVal.length}`, name: '确认新基线后写入', tracks: [] }],
+      baseRevision: migratedRev,
+    })
+    assert.equal(ackWrite.status, 200)
+    assert.equal(ackWrite.json.revision, migratedRev + 1)
+    assert.equal(ackWrite.json.data.playlists[0].id, `pl-blank-acked-${blankVal.length}`)
+    const pendingLeft = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+      .get(adminUser.id, 'library.userDataRevisionMigrationPending')
+    assert.equal(pendingLeft, undefined, '确认新基线写入成功后应清除待确认标记')
+  }
+
+  // 3) 非空损坏行与空串行在“首次直接裸 PUT（不带 baseRevision/revision）”时：
+  //    必须在同一事务内仅完成 CAS 迁移并立即返 409，绝不覆盖原歌单
+  for (const poisonedVal of ['', '  ', 'corrupted-rev', String(2 ** 53), '-42']) {
+    const keepId = `pl-keep-bare-${poisonedVal || 'empty'}`
+    setLibraryUserData(adminUser.id, {
+      playlists: [{ id: keepId, name: '防首次裸PUT覆盖歌单', tracks: [] }],
+      revision: 5,
+    })
+    db.prepare(`
+      INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', ?)
+      ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+    `).run(adminUser.id, poisonedVal)
+
+    // 首次直接发不带 baseRevision/revision 的裸 PUT -> 必须 409 并返回迁移后非零基线，绝不覆盖原歌单
+    const firstBarePut = await putUserData({
+      playlists: [{ id: 'pl-bare-overwrite', name: '首次裸PUT试图覆盖', tracks: [] }],
+    })
+    assert.equal(firstBarePut.status, 409, `损坏行 ${JSON.stringify(poisonedVal)} 遇首次裸 PUT 必返 409`)
+    assert.equal(firstBarePut.json.code, 'REVISION_CONFLICT')
+    const migratedRev = firstBarePut.json.serverRevision
+    assert.ok(Number.isSafeInteger(migratedRev) && migratedRev > 0 && migratedRev < MAX_USER_DATA_REVISION)
+    assert.equal(firstBarePut.json.data.playlists[0].id, keepId)
+    assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, keepId, '原歌单绝不可在迁移事务内被覆写')
+    assert.equal(getLibraryUserData(adminUser.id).revision, migratedRev, 'SQLite 已原子持久化新基线')
+
+    // 仅带新 revision 但不带 baseRevision 的 PUT 在待确认阶段同样拒收
+    const revOnlyPut = await putUserData({
+      playlists: [{ id: 'pl-rev-only-overwrite', name: '仅带revision覆盖', tracks: [] }],
+      revision: migratedRev + 10,
+    })
+    assert.equal(revOnlyPut.status, 409)
+    assert.equal(revOnlyPut.json.serverRevision, migratedRev)
+    assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, keepId)
+
+    // 携带匹配 baseRevision=migratedRev 重试 -> 成功推进
+    const retryOk = await putUserData({
+      playlists: [{ id: `pl-bare-recovered-${poisonedVal || 'empty'}`, name: '重试写入成功', tracks: [] }],
+      baseRevision: migratedRev,
+    })
+    assert.equal(retryOk.status, 200)
+    assert.equal(retryOk.json.revision, migratedRev + 1)
+    assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, `pl-bare-recovered-${poisonedVal || 'empty'}`)
+  }
+
+  // 4) 先 GET 触发损坏行迁移，随后另一旧客户端发裸 PUT -> 仍必须 409 拒收，直到携匹配 baseRevision 写入
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-keep-after-get', name: 'GET迁移后待保护歌单', tracks: [] }],
+    revision: 7,
+  })
+  db.prepare(`
+    INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', 'bad-after-get')
+    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+  `).run(adminUser.id)
+  const getAfterCorrupt = await fetch(`${baseUrl}/api/library/user-data`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  })
+  const getAfterCorruptJson = await getAfterCorrupt.json()
+  assert.equal(getAfterCorrupt.status, 200)
+  const migratedByGet = getAfterCorruptJson.data.revision
+  assert.ok(Number.isSafeInteger(migratedByGet) && migratedByGet > 0)
+
+  const bareAfterGet = await putUserData({
+    playlists: [{ id: 'pl-overwrite-after-get', name: 'GET后裸PUT覆盖', tracks: [] }],
+  })
+  assert.equal(bareAfterGet.status, 409, 'GET 迁移损坏行后，旧客户端裸 PUT 仍须返 409 防静默覆盖')
+  assert.equal(bareAfterGet.json.serverRevision, migratedByGet)
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-keep-after-get')
+
+  const ackAfterGet = await putUserData({
+    playlists: [{ id: 'pl-acked-after-get', name: 'GET迁移后显式确认写入', tracks: [] }],
+    baseRevision: migratedByGet,
+  })
+  assert.equal(ackAfterGet.status, 200)
+  assert.equal(ackAfterGet.json.revision, migratedByGet + 1)
+})
+
+test('LH15-R3-P2-1: 强制走流式回退分支探测 fd 绝不关闭调用方句柄（无 EBADF），且 probeAudioFile 返回前身份复核正常工作', async () => {
+  // 1) WAV 强制流式回退：打开 fd 后立即删除磁盘路径，仍准确解析音频且调用方 fd 保持打开可 fstatSync
+  const fallbackWavPath = path.join(musicDir, 'probe-fallback-stream.wav')
+  const wavBuf = makeWavFileBuffer({ sampleRate: 8000, bitsPerSample: 16, durationSec: 1 })
+  fs.writeFileSync(fallbackWavPath, wavBuf)
+  const wavFd = fs.openSync(fallbackWavPath, fs.constants.O_RDONLY)
+  try {
+    const preWavStat = fs.fstatSync(wavFd, { bigint: true })
+    fs.unlinkSync(fallbackWavPath)
+    const fmt = await probeAudioFormatFromFd(wavFd, fallbackWavPath, {
+      size: Number(preWavStat.size),
+      forceStreamFallback: true,
+    })
+    assert.equal(fmt.probeOk, true, '流式回退分支应准确解析 WAV')
+    assert.equal(fmt.sampleRate, 8000)
+    assert.equal(fmt.bitsPerSample, 16)
+    assert.ok(fmt.duration >= 0.8 && fmt.duration <= 1.2)
+
+    // 关键断言：流销毁后外部 fd 绝未被关闭，fstatSync 不得抛 EBADF
+    const postWavStat = fs.fstatSync(wavFd, { bigint: true })
+    assert.equal(postWavStat.ino, preWavStat.ino)
+    assert.equal(postWavStat.size, preWavStat.size)
+  } finally {
+    fs.closeSync(wavFd)
+  }
+
+  // 2) FLAC 强制流式回退：打开 fd 后替换原路径，仍读原 fd 字节且 fd 保持打开
+  const fallbackFlacPath = path.join(musicDir, 'probe-fallback-stream.flac')
+  fs.writeFileSync(fallbackFlacPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 195 }))
+  const flacFd = fs.openSync(fallbackFlacPath, fs.constants.O_RDONLY)
+  try {
+    const preFlacStat = fs.fstatSync(flacFd, { bigint: true })
+    fs.unlinkSync(fallbackFlacPath)
+    fs.writeFileSync(fallbackFlacPath, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 30 }))
+    const probed = await probeLocalFileQualityFromFd(flacFd, fallbackFlacPath, {
+      size: Number(preFlacStat.size),
+      forceStreamFallback: true,
+    })
+    assert.equal(probed.probeOk, true)
+    assert.equal(probed.sampleRate, 96000, '流式回退分支必须仅消费原 fd 字节，绝不按路径重开')
+    assert.equal(probed.bitsPerSample, 24)
+    assert.equal(probed.verifiedQuality, 'hires')
+
+    const postFlacStat = fs.fstatSync(flacFd, { bigint: true })
+    assert.equal(postFlacStat.ino, preFlacStat.ino)
+    assert.equal(postFlacStat.size, preFlacStat.size)
+  } finally {
+    fs.closeSync(flacFd)
+  }
+
+  // 3) 端到端通过 pluginServices.probeAudioFile 强制进入流式回退分支：
+  //    验证 pluginServices.js 返回前 postFstat = fs.fstatSync(fd) 正常通过（无 EBADF）
+  const e2eWavPath = path.join(musicDir, 'probe-fallback-e2e.wav')
+  fs.writeFileSync(e2eWavPath, makeWavFileBuffer({ sampleRate: 48000, bitsPerSample: 24, durationSec: 2 }))
+  let fallbackInvoked = false
+  const fallbackSvc = createPluginServices({
+    pluginId: 'test.probe.fallback',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (ctx) => {
+      fallbackInvoked = true
+      const res = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, {
+        size: ctx.size,
+        forceStreamFallback: true,
+      })
+      // 回退流已销毁后，在返回给 probeAudioFile 前立即验证 fd 仍打开
+      assert.equal(fs.fstatSync(ctx.fd, { bigint: true }).size, BigInt(ctx.size))
+      return res
+    },
+  })
+  const e2eRes = await fallbackSvc.probeAudioFile(adminUser.id, e2eWavPath)
+  assert.equal(fallbackInvoked, true)
+  assert.equal(e2eRes.probeOk, true)
+  assert.equal(e2eRes.sampleRate, 48000)
+  assert.equal(e2eRes.bitsPerSample, 24)
+  assert.equal(e2eRes.isVerifiedLossless, true)
+  assert.equal(e2eRes.verifiedQuality, 'hires')
+
+  // 4) 流式回退分支期间路径被并发替换 -> 返回前身份复核仍正常触发 FILE_CHANGED_TOCTOU（而非 EBADF）
+  const e2eToctouPath = path.join(musicDir, 'probe-fallback-toctou.flac')
+  fs.writeFileSync(e2eToctouPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 180 }))
+  const fallbackToctouSvc = createPluginServices({
+    pluginId: 'test.probe.fallback.toctou',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (ctx) => {
+      const res = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, {
+        size: ctx.size,
+        forceStreamFallback: true,
+      })
+      const swapTmp = path.join(musicDir, 'probe-fallback-swap.tmp')
+      fs.writeFileSync(swapTmp, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 60 }))
+      fs.renameSync(swapTmp, e2eToctouPath)
+      return res
+    },
+  })
+  await assert.rejects(
+    () => fallbackToctouSvc.probeAudioFile(adminUser.id, e2eToctouPath),
+    (err) => err?.code === 'FILE_CHANGED_TOCTOU',
+  )
+})

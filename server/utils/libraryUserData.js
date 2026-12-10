@@ -113,6 +113,8 @@ const KEYS = {
   /** Subsonic setRating：[{ id, rating, ratedAt }]，rating 1–5；0 表示清除 */
   ratings: 'library.ratings',
   revision: 'library.userDataRevision',
+  /** 历史损坏/空值 revision 迁移后待客户端显式携带 baseRevision 确认的内部标记（不暴露给 settings API） */
+  revisionMigrationPending: 'library.userDataRevisionMigrationPending',
 }
 
 /** 安全非负整数版本上限（严格小于 Number.MAX_SAFE_INTEGER，避免 2^53 处 serverRev + 1 === serverRev） */
@@ -145,41 +147,60 @@ export function parseSafeUserDataRevision(raw, { max = MAX_USER_DATA_REVISION } 
 
 /**
  * 读取已持久化 revision（读写统一闭区间 [0, MAX_USER_DATA_REVISION]）：
+ * - 仅缺失版本行视为初始版本 0；
  * - 合法安全整数 [0, MAX_USER_DATA_REVISION]（含恰好达上限 MAX_USER_DATA_REVISION）：原样返回，绝不重置为 0；
- * - 历史真正越界/损坏值（> MAX_USER_DATA_REVISION、负数、浮点、非法文本等）：
- *   通过 CAS 条件更新原子落盘为全新非零安全基线（[1e15 + 1, 1e15 + 1e9]），使新旧版本严格可区分，
- *   绝不允许旧客户端持 baseRevision=0 静默覆盖。
+ * - 任何已存在但非法的版本行（空字符串、纯空白、NULL、> MAX_USER_DATA_REVISION、负数、浮点、脏文本等）：
+ *   通过原子 CAS 迁移至全新非零安全基线（[1e15 + 1, 1e15 + 1e9]）并记录待确认标记，
+ *   绝不允许旧客户端持 baseRevision=0 或不带 baseRevision 的裸 PUT 静默覆盖。
  */
 function readStoredRevisionInfo(userId) {
   const db = getDB()
-  if (!db || !userId) return { revision: 0, migrated: false, corrupted: false }
+  if (!db || !userId) return { revision: 0, migrated: false, pendingAck: false, corrupted: false }
   try {
     const row = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
-    if (!row || row.value === null || row.value === undefined || String(row.value).trim() === '') {
-      return { revision: 0, migrated: false, corrupted: false }
+    // 仅缺失版本行视为初始状态 0；已存在的空串/纯空白/NULL 等均按损坏行处理
+    if (!row) {
+      return { revision: 0, migrated: false, pendingAck: false, corrupted: false }
     }
     const parsed = parseSafeUserDataRevision(row.value, { max: MAX_USER_DATA_REVISION })
     if (parsed !== null) {
-      return { revision: parsed, migrated: false, corrupted: false }
+      const pendingRow = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+        .get(userId, KEYS.revisionMigrationPending)
+      const pendingRev = pendingRow
+        ? parseSafeUserDataRevision(pendingRow.value, { max: MAX_USER_DATA_REVISION })
+        : null
+      return {
+        revision: parsed,
+        migrated: false,
+        pendingAck: pendingRev !== null && pendingRev === parsed,
+        corrupted: false,
+      }
     }
 
-    // 历史损坏/真正越界值：原子 CAS 迁移至独立非零安全基线，与旧 baseRevision=0 彻底隔离
+    // 已存在的空串/空白/越界/损坏行：原子 CAS 迁移至独立非零安全基线，并登记待客户端 baseRevision 确认
     const candidate = CORRUPTED_REVISION_MIGRATION_BASE + crypto.randomInt(1, CORRUPTED_REVISION_MIGRATION_SPAN)
-    const res = db.prepare(
-      'UPDATE user_settings SET value = ? WHERE user_id = ? AND key = ? AND value = ?',
-    ).run(String(candidate), userId, KEYS.revision, row.value)
-    if (res.changes === 1) {
-      return { revision: candidate, migrated: true, corrupted: false }
-    }
-    // 并发场景下另一请求已抢先完成迁移，回读其合法基线
-    const after = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
-    const parsedAfter = after ? parseSafeUserDataRevision(after.value, { max: MAX_USER_DATA_REVISION }) : null
-    if (parsedAfter !== null) {
-      return { revision: parsedAfter, migrated: false, corrupted: false }
-    }
-    return { revision: null, migrated: false, corrupted: true }
+    const migrateTx = db.transaction(() => {
+      const res = db.prepare(
+        'UPDATE user_settings SET value = ? WHERE user_id = ? AND key = ? AND value IS ?',
+      ).run(String(candidate), userId, KEYS.revision, row.value)
+      if (res.changes === 1) {
+        db.prepare(`
+          INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
+          ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+        `).run(userId, KEYS.revisionMigrationPending, String(candidate))
+        return { revision: candidate, migrated: true, pendingAck: true, corrupted: false }
+      }
+      // 并发场景下另一请求已抢先完成迁移，回读其合法基线并仍按本次观测到损坏行处理
+      const after = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
+      const parsedAfter = after ? parseSafeUserDataRevision(after.value, { max: MAX_USER_DATA_REVISION }) : null
+      if (parsedAfter !== null) {
+        return { revision: parsedAfter, migrated: true, pendingAck: true, corrupted: false }
+      }
+      return { revision: null, migrated: false, pendingAck: false, corrupted: true }
+    })
+    return migrateTx()
   } catch {
-    return { revision: null, migrated: false, corrupted: true }
+    return { revision: null, migrated: false, pendingAck: false, corrupted: true }
   }
 }
 
@@ -196,6 +217,8 @@ function writeRevision(userId, value) {
     INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
     ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
   `).run(userId, KEYS.revision, String(parsed))
+  db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key = ?')
+    .run(userId, KEYS.revisionMigrationPending)
 }
 
 function readArray(userId, key) {
@@ -399,6 +422,22 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
     let parsedClientRev = null
     let base = null
 
+    // LH15-R3-P1-1：凡本次触发损坏行迁移，或迁移后尚待客户端显式携带匹配 baseRevision 确认，
+    // 一律 fail-closed 返回 409 与新基线，绝不在同一事务内覆盖既有歌单/用户数据。
+    if (revInfo.migrated || (revInfo.pendingAck && !hasBase)) {
+      const parsedBase = hasBase ? parseSafeUserDataRevision(baseRevision, { max: MAX_USER_DATA_REVISION }) : null
+      return {
+        ok: false,
+        status: 409,
+        code: 'REVISION_CONFLICT',
+        error: '检测到损坏的 user-data revision，已迁移至新安全基线，请携带最新 baseRevision 重试',
+        serverRevision: serverRev,
+        ...(hasBase ? { baseRevision: parsedBase !== null ? parsedBase : baseRevision } : {}),
+        ...(hasRev ? { clientRevision: revision } : {}),
+        data: current,
+      }
+    }
+
     if (hasBase) {
       base = parseSafeUserDataRevision(baseRevision, { max: MAX_USER_DATA_REVISION })
       if (base === null || base !== serverRev) {
@@ -476,7 +515,7 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
         : serverRev + 1)
       : (hasRev
         ? parsedClientRev
-        : (revInfo.migrated ? serverRev + 1 : undefined))
+        : undefined)
 
     if (nextRevision !== undefined) {
       if (

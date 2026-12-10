@@ -354,7 +354,7 @@ function buildEmptyProbeResult(filePath = '', size = 0) {
  * - 全程仅消费调用方传入的 fd，绝不按路径重新打开文件，也不关闭外部 fd；
  * - filePath 仅用作扩展名提示与展示文件名。
  */
-export async function probeLocalFileQualityFromFd(fd, filePath = '', { size } = {}) {
+export async function probeLocalFileQualityFromFd(fd, filePath = '', { size, forceStreamFallback = false } = {}) {
   const safePath = String(filePath || '')
   let effectiveSize = Number(size)
   if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
@@ -368,7 +368,7 @@ export async function probeLocalFileQualityFromFd(fd, filePath = '', { size } = 
   if (typeof fd !== 'number' || fd < 0) return empty
 
   try {
-    const meta = await probeAudioFormatFromFd(fd, safePath, { size: effectiveSize })
+    const meta = await probeAudioFormatFromFd(fd, safePath, { size: effectiveSize, forceStreamFallback })
     const inferred = inferQualityFromAudioMeta(meta, safePath)
     const verified = inferVerifiedAudioQuality(meta)
     const ext = path.extname(safePath).slice(1).toLowerCase()

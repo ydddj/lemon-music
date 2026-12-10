@@ -1,6 +1,7 @@
 import NodeID3 from 'node-id3'
 import fs from 'fs'
 import path from 'path'
+import { Readable } from 'stream'
 import { detectImageMime } from './utils/fetchPic.js'
 import { prepareFlacEmbedCover } from './utils/subsonicCoverJpeg.js'
 import { normalizeLyricText, pickBestLyricText } from './utils/lyric.js'
@@ -1265,22 +1266,79 @@ function readFdExactAsync(fd, uint8Array, offset, length, position) {
   })
 }
 
-async function parseFromFdOnce(fd, filePath, options = {}, { size } = {}) {
+/**
+ * 基于已打开 fd 构造只读 Readable 流（LH15-R3-P2-1）：
+ * - 通过显式 position 参数的 fs.read() 读取字节，绝不修改偏移且绝不关闭调用方 fd；
+ * - 即使提前 stream.destroy() 也不会触发 fs.close(fd)，并等待在途 fs.read 收尾防 close 竞态。
+ */
+function createNonClosingFdReadStream(fd, { start = 0, chunkSize = 64 * 1024 } = {}) {
+  let position = Number.isSafeInteger(start) && start >= 0 ? start : 0
+  let reading = false
+  let closed = false
+  let pendingDestroy = null
+
+  const flushDestroy = () => {
+    if (!reading && pendingDestroy) {
+      const { err, cb } = pendingDestroy
+      pendingDestroy = null
+      cb(err)
+    }
+  }
+
+  return new Readable({
+    highWaterMark: chunkSize,
+    read(size) {
+      if (closed || reading) return
+      reading = true
+      const toRead = Math.max(1, Math.min(Number(size) || chunkSize, chunkSize))
+      const buf = Buffer.allocUnsafe(toRead)
+      fs.read(fd, buf, 0, toRead, position, (err, bytesRead) => {
+        reading = false
+        if (closed) {
+          flushDestroy()
+          return
+        }
+        if (err) {
+          this.destroy(err)
+          return
+        }
+        if (bytesRead <= 0) {
+          this.push(null)
+          return
+        }
+        position += bytesRead
+        this.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead))
+      })
+    },
+    destroy(err, cb) {
+      closed = true
+      if (reading) {
+        pendingDestroy = { err, cb }
+      } else {
+        cb(err)
+      }
+    },
+  })
+}
+
+async function parseFromFdOnce(fd, filePath, options = {}, { size, forceStreamFallback = false } = {}) {
   const fileInfo = {
     path: String(filePath || ''),
     ...(Number.isFinite(Number(size)) && Number(size) >= 0 ? { size: Number(size) } : {}),
   }
   const mm = await import('music-metadata')
   let FileTokenizer = null
-  try {
-    const strtok = await import('strtok3')
-    FileTokenizer = strtok.FileTokenizer || null
-  } catch {
-    FileTokenizer = null
+  if (!forceStreamFallback) {
+    try {
+      const strtok = await import('strtok3')
+      FileTokenizer = strtok.FileTokenizer || null
+    } catch {
+      FileTokenizer = null
+    }
   }
 
   // 优先基于已打开 fd 构造支持随机访问的只读 Tokenizer（不关闭调用方 fd，全程零按路径重开）
-  if (typeof FileTokenizer === 'function' && typeof mm.parseFromTokenizer === 'function') {
+  if (!forceStreamFallback && typeof FileTokenizer === 'function' && typeof mm.parseFromTokenizer === 'function') {
     const nonClosingFdHandle = {
       read(uint8Array, offset, length, position) {
         return readFdExactAsync(fd, uint8Array, offset, length, position)
@@ -1297,20 +1355,32 @@ async function parseFromFdOnce(fd, filePath, options = {}, { size } = {}) {
     }
   }
 
-  // 兜底：基于同一 fd 创建 autoClose: false 读取流交由 parseStream（仍绝不按路径重开）
-  const stream = fs.createReadStream(null, { fd, autoClose: false, start: 0 })
+  // 兜底：基于同一 fd 构造绝不关闭调用方 fd 的自定义只读 Readable 流交由 parseStream（仍绝不按路径重开）
+  const stream = createNonClosingFdReadStream(fd, { start: 0 })
   try {
     return await mm.parseStream(stream, fileInfo, options)
   } finally {
-    try { stream.destroy() } catch {}
+    await new Promise((resolve) => {
+      if (stream.closed) {
+        resolve()
+        return
+      }
+      stream.on('error', () => {})
+      stream.once('close', resolve)
+      try {
+        stream.destroy()
+      } catch {
+        resolve()
+      }
+    })
   }
 }
 
-async function parseFromFdWithRetry(fd, filePath, options = {}, { size, retries = 2 } = {}) {
+async function parseFromFdWithRetry(fd, filePath, options = {}, { size, retries = 2, forceStreamFallback = false } = {}) {
   let lastErr = null
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      return await parseFromFdOnce(fd, filePath, options, { size })
+      return await parseFromFdOnce(fd, filePath, options, { size, forceStreamFallback })
     } catch (e) {
       lastErr = e
       if (attempt < retries) {
@@ -1322,12 +1392,13 @@ async function parseFromFdWithRetry(fd, filePath, options = {}, { size, retries 
 }
 
 /**
- * 基于已打开的只读文件句柄 fd 探测音频编码、采样率、位深、码率与时长（LH15-R2-P1-2）：
+ * 基于已打开的只读文件句柄 fd 探测音频编码、采样率、位深、码率与时长（LH15-R2-P1-2 / LH15-R3-P2-1）：
  * - 全程仅读取调用方提供的 fd 字节，绝不按 filePath 重新打开文件，也不读取 .lrc / 封面 / 原生文本标签；
  * - filePath 仅用作扩展名提示与 format 兜底名称；
- * - 对 WAV 复用同一 fd 执行严格结构校验，防止截断/损坏 WAV 误报 probeOk: true。
+ * - 对 WAV 复用同一 fd 执行严格结构校验，防止截断/损坏 WAV 误报 probeOk: true；
+ * - 无论走 FileTokenizer 还是流式回退分支，均绝不关闭调用方持有的 fd。
  */
-export async function probeAudioFormatFromFd(fd, filePath = '', { size } = {}) {
+export async function probeAudioFormatFromFd(fd, filePath = '', { size, forceStreamFallback = false } = {}) {
   const safePath = String(filePath || '')
   const ext = safePath.match(/\.[^.]+$/)?.[0]?.toLowerCase() || ''
   let effectiveSize = Number(size)
@@ -1352,7 +1423,7 @@ export async function probeAudioFormatFromFd(fd, filePath = '', { size } = {}) {
     metadata = await parseFromFdWithRetry(fd, safePath, {
       skipCovers: true,
       duration: true,
-    }, { size: effectiveSize })
+    }, { size: effectiveSize, forceStreamFallback })
     if (metadata?.format) {
       base.duration = Number(metadata.format.duration) || 0
       base.bitrate = Number(metadata.format.bitrate) || 0
