@@ -35,9 +35,16 @@ const {
 const {
   getLibraryUserData,
   setLibraryUserData,
+  setItemRating,
   MAX_USER_DATA_REVISION,
 } = await import('./libraryUserData.js')
+const {
+  INTERNAL_SETTING_KEYS,
+  getUserSettings,
+  getMergedSettings,
+} = await import('./userSettings.js')
 const { libraryRouter } = await import('../routes/library.js')
+const { settingsRouter, sanitizeSettings } = await import('../routes/settings.js')
 const { requireAuth } = await import('../middleware/auth.js')
 const {
   readMeta,
@@ -70,10 +77,11 @@ setPathsAccessPolicy(personalUser.id, 'personal')
 addPersonalMusicPath(personalUser.id, personalDir)
 removePersonalMusicPath(personalUser.id, musicDir)
 
-// 启动最小 HTTP 服务测真实 PUT /api/library/user-data 路由
+// 启动最小 HTTP 服务测真实 PUT /api/library/user-data 与 /api/settings 路由
 const app = express()
 app.use(express.json({ limit: '4mb' }))
 app.use('/api/library', requireAuth, libraryRouter)
+app.use('/api/settings', requireAuth, settingsRouter)
 const srv = http.createServer(app)
 let baseUrl = ''
 
@@ -1310,5 +1318,114 @@ test('LH15-R3-P2-1: 强制走流式回退分支探测 fd 绝不关闭调用方�
   await assert.rejects(
     () => fallbackToctouSvc.probeAudioFile(adminUser.id, e2eToctouPath),
     (err) => err?.code === 'FILE_CHANGED_TOCTOU',
+  )
+})
+
+test('LH15-R4-P1-1 & LH15-R4-OPT-1: setItemRating 等非乐观锁写入绝不提前清除迁移待确认标记，且内部标记从设置读取面完全隐藏', async () => {
+  const db = getDB()
+  const PENDING_KEY = 'library.userDataRevisionMigrationPending'
+
+  // 1) 构造损坏版本行与既有歌单
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-rating-keep', name: '评分推进期必须保留的歌单', tracks: [] }],
+    revision: 9,
+  })
+  db.prepare(`
+    INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', 'corrupt-before-rating')
+    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+  `).run(adminUser.id)
+
+  // 2) 首次无版本 PUT -> 触发 CAS 迁移至非零基线并立即返 409，原歌单完好
+  const firstBare = await putUserData({
+    playlists: [],
+  })
+  assert.equal(firstBare.status, 409)
+  assert.equal(firstBare.json.code, 'REVISION_CONFLICT')
+  const migratedRev = firstBare.json.serverRevision
+  assert.ok(Number.isSafeInteger(migratedRev) && migratedRev > 0 && migratedRev < MAX_USER_DATA_REVISION)
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-rating-keep')
+
+  // 3) 验证 LH15-R4-OPT-1：内部待确认标记已登记进 INTERNAL_SETTING_KEYS，
+  //    getUserSettings / getMergedSettings / sanitizeSettings / GET /api/settings 均不泄露，PUT /api/settings 拒绝篡改
+  assert.equal(INTERNAL_SETTING_KEYS.has(PENDING_KEY), true)
+  const rawPendingRow = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+    .get(adminUser.id, PENDING_KEY)
+  assert.equal(rawPendingRow?.value, String(migratedRev), 'SQLite 中确实存在内部待确认标记')
+
+  assert.equal(Object.prototype.hasOwnProperty.call(getUserSettings(adminUser.id), PENDING_KEY), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(getMergedSettings(adminUser.id), PENDING_KEY), false)
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(sanitizeSettings({ [PENDING_KEY]: String(migratedRev) }), PENDING_KEY),
+    false,
+  )
+
+  const getSettingsRes = await fetch(`${baseUrl}/api/settings`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  })
+  const getSettingsJson = await getSettingsRes.json()
+  assert.equal(getSettingsRes.status, 200)
+  assert.equal(Object.prototype.hasOwnProperty.call(getSettingsJson, PENDING_KEY), false, 'GET /api/settings 不得泄露内部待确认键')
+
+  const putSettingsRes = await fetch(`${baseUrl}/api/settings`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ [PENDING_KEY]: '' }),
+  })
+  const putSettingsJson = await putSettingsRes.json()
+  assert.equal(putSettingsRes.status, 403, 'PUT /api/settings 必须 403 拒收内部待确认键')
+  assert.equal(putSettingsJson.code, 'FORBIDDEN')
+  assert.ok(Array.isArray(putSettingsJson.keys) && putSettingsJson.keys.includes(PENDING_KEY))
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY)?.value,
+    String(migratedRev),
+    '内部待确认键不得被 PUT /api/settings 篡改',
+  )
+
+  // 4) 核心复现场景（LH15-R4-P1-1）：在客户端尚未携带 baseRevision 确认前，setItemRating() 更新评分并推进版本
+  setItemRating(adminUser.id, 'track-rating-1', 5)
+  const afterRating = getLibraryUserData(adminUser.id)
+  assert.equal(afterRating.revision, migratedRev + 1, 'setItemRating 正常推进版本 +1')
+  assert.equal(afterRating.playlists[0].id, 'pl-rating-keep')
+  assert.equal(afterRating.ratings[0]?.id, 'track-rating-1')
+  assert.equal(afterRating.ratings[0]?.rating, 5)
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY)?.value,
+    String(migratedRev + 1),
+    'setItemRating 推进版本时必须同步保留待确认标记，绝不可提前清除',
+  )
+
+  // 5) 再次无版本 PUT（试图清空歌单）-> 仍必须返 409 REVISION_CONFLICT，原歌单毫发无损
+  const bareAfterRating = await putUserData({
+    playlists: [],
+  })
+  assert.equal(bareAfterRating.status, 409, '评分推进版本后无版本 PUT 仍须被 409 拦截')
+  assert.equal(bareAfterRating.json.code, 'REVISION_CONFLICT')
+  assert.equal(bareAfterRating.json.serverRevision, migratedRev + 1)
+  assert.equal(bareAfterRating.json.data.playlists[0].id, 'pl-rating-keep')
+  assert.equal(getLibraryUserData(adminUser.id).playlists[0].id, 'pl-rating-keep', '原歌单不得被无版本 PUT 清空')
+
+  // 6) 携带过期的旧迁移基线 migratedRev -> 仍返 409 并告知最新 serverRevision = migratedRev + 1
+  const staleMigratedBase = await putUserData({
+    playlists: [{ id: 'pl-stale-base', name: '旧基线写入', tracks: [] }],
+    baseRevision: migratedRev,
+  })
+  assert.equal(staleMigratedBase.status, 409)
+  assert.equal(staleMigratedBase.json.serverRevision, migratedRev + 1)
+
+  // 7) 携带匹配的最新 baseRevision = migratedRev + 1 提交 -> 确认成功推进至 migratedRev + 2 并清除待确认标记
+  const ackAfterRating = await putUserData({
+    playlists: [{ id: 'pl-rating-acked', name: '显式确认后更新歌单', tracks: [] }],
+    baseRevision: migratedRev + 1,
+  })
+  assert.equal(ackAfterRating.status, 200)
+  assert.equal(ackAfterRating.json.revision, migratedRev + 2)
+  assert.equal(ackAfterRating.json.data.playlists[0].id, 'pl-rating-acked')
+  assert.equal(
+    db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(adminUser.id, PENDING_KEY),
+    undefined,
+    '乐观锁携匹配 baseRevision 写入成功后必须清除待确认标记',
   )
 })

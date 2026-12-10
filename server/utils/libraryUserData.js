@@ -204,7 +204,7 @@ function readStoredRevisionInfo(userId) {
   }
 }
 
-function writeRevision(userId, value) {
+function writeRevision(userId, value, { clearPendingAck = false } = {}) {
   const db = getDB()
   if (!db || !userId) return
   const parsed = parseSafeUserDataRevision(value, { max: MAX_USER_DATA_REVISION })
@@ -217,8 +217,15 @@ function writeRevision(userId, value) {
     INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)
     ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
   `).run(userId, KEYS.revision, String(parsed))
-  db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key = ?')
-    .run(userId, KEYS.revisionMigrationPending)
+  if (clearPendingAck) {
+    db.prepare('DELETE FROM user_settings WHERE user_id = ? AND key = ?')
+      .run(userId, KEYS.revisionMigrationPending)
+  } else {
+    // 非乐观锁显式确认写入（如 setItemRating / Subsonic 写入）推进版本时，若仍处于迁移待确认态则同步推进标记，
+    // 绝不提前清除，防止后续无版本 PUT 绕过迁移确认静默覆盖歌单。
+    db.prepare('UPDATE user_settings SET value = ? WHERE user_id = ? AND key = ?')
+      .run(String(parsed), userId, KEYS.revisionMigrationPending)
+  }
 }
 
 function readArray(userId, key) {
@@ -293,7 +300,7 @@ function writeUserDataFields(userId, {
   playStats,
   ratings,
   revision,
-} = {}) {
+} = {}, { clearPendingAck = false } = {}) {
   if (playlists !== undefined) writeArray(userId, KEYS.playlists, playlists)
   // 跨平台同曲归并，保证 Web / App 写入口径一致
   const nextFavorites = favorites !== undefined ? dedupeSameSongs(favorites) : null
@@ -303,7 +310,7 @@ function writeUserDataFields(userId, {
   if (recentPlays !== undefined) writeArray(userId, KEYS.recentPlays, dedupeSameSongs(recentPlays))
   if (playStats !== undefined) writeArray(userId, KEYS.playStats, dedupeSameSongs(playStats))
   if (ratings !== undefined) writeArray(userId, KEYS.ratings, normalizeRatings(ratings))
-  if (revision !== undefined) writeRevision(userId, revision)
+  if (revision !== undefined) writeRevision(userId, revision, { clearPendingAck })
   return { nextFavorites }
 }
 
@@ -541,6 +548,8 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
       playStats,
       ratings,
       revision: nextRevision,
+    }, {
+      clearPendingAck: hasBase,
     })
 
     const saved = getLibraryUserData(userId)
