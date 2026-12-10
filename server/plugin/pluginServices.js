@@ -36,7 +36,7 @@ import { sanitizePathSegment } from '../utils/downloadPath.js'
 import { hasActiveSource } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from '../utils/activeSources.js'
 import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
-import { captureFileIdentity, writeMeta } from '../meta.js'
+import { assertWriteTargetBinding, captureFileIdentity, writeMeta } from '../meta.js'
 
 function permissionError(permission) {
   return Object.assign(new Error(`缺少权限：${permission}`), {
@@ -267,6 +267,10 @@ function pathForbiddenError(message = '无权访问该路径或文件不可用')
   return Object.assign(new Error(message), { code: 'PATH_FORBIDDEN' })
 }
 
+function fileChangedToctouError(message = '目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）') {
+  return Object.assign(new Error(message), { code: 'FILE_CHANGED_TOCTOU' })
+}
+
 function resolveAuthorizedFileForUser(userId, rawFilePath, { allowedRoots } = {}) {
   const input = typeof rawFilePath === 'string' ? rawFilePath.trim() : ''
   if (!input || input.includes('\0')) {
@@ -332,13 +336,16 @@ function resolveAuthorizedFileForUser(userId, rawFilePath, { allowedRoots } = {}
 
 /**
  * 构建绑定了权限集的受控服务对象，挂载于 activate(api) 的 api.services。
- * @param {{ pluginId: string, permissions: Set<string>|string[], enqueueImpl?: Function }} params
+ * @param {{ pluginId: string, permissions: Set<string>|string[], enqueueImpl?: Function, probeFileImpl?: Function }} params
  */
-export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}) {
+export function createPluginServices({ pluginId, permissions, enqueueImpl, probeFileImpl } = {}) {
   const id = String(pluginId || '').trim()
   const permSet = permissions instanceof Set
     ? permissions
     : new Set(Array.isArray(permissions) ? permissions.map(String) : [])
+  const runProbeFile = typeof probeFileImpl === 'function'
+    ? probeFileImpl
+    : (fp) => probeLocalFileQuality(fp, { throwOnChange: true })
 
   async function checkTrackExistsInLibrary(userId, query = {}) {
     if (!permSet.has('library.read')) {
@@ -349,55 +356,116 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
   }
 
   /**
-   * 受控音频实测音质与时长探测（LS-R1-P1-5）：
+   * 受控音频实测音质与时长探测（LS-R1-P1-5 / LH15-R1-P1-2）：
    * - 要求 library.read 权限；
-   * - 严格复核 isAllowedMediaPath 与用户/管理员授权根目录，绝不泄露越界路径。
+   * - 严格复核 isAllowedMediaPath 与用户/管理员授权根目录，绝不泄露越界路径；
+   * - 探测全程绑定只读文件句柄防 inode 复用，并在返回前再次复核 allowedRoots、非软链 lstat 与完整文件身份，
+   *   文件若在探测期间变更则 fail-closed 抛 FILE_CHANGED_TOCTOU（软链或逃逸抛 PATH_FORBIDDEN）。
    */
-  async function probeAudioFile(userId, filePath) {
+  async function probeAudioFile(userId, filePath, opts = {}) {
     if (!permSet.has('library.read')) {
       throw permissionError('library.read')
     }
     const user = requireValidUser(userId)
-    const { targetPath } = resolveAuthorizedFileForUser(user.id, filePath)
+    const { targetPath, effectiveRoots } = resolveAuthorizedFileForUser(user.id, filePath, {
+      allowedRoots: opts?.allowedRoots,
+    })
 
-    let lst
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    let fd = null
     try {
-      lst = fs.lstatSync(targetPath)
-    } catch {
-      throw pathForbiddenError()
-    }
-    const isSymlink = lst.isSymbolicLink()
-    const identity = (!isSymlink && lst.isFile())
-      ? {
-        dev: Number(lst.dev),
-        ino: Number(lst.ino),
-        size: Number(lst.size),
-        mtimeMs: Number(lst.mtimeMs),
+      try {
+        fd = fs.openSync(targetPath, openFlags)
+      } catch {
+        throw pathForbiddenError()
       }
-      : null
 
-    const probed = await probeLocalFileQuality(targetPath)
-    return {
-      filePath: probed.filePath,
-      fileName: probed.fileName,
-      codec: probed.codec,
-      container: probed.container,
-      format: probed.format,
-      sampleRate: probed.sampleRate,
-      bitsPerSample: probed.bitsPerSample,
-      bitrate: probed.bitrate,
-      duration: probed.duration,
-      lossless: probed.lossless,
-      isVerifiedLossless: Boolean(probed.isVerifiedLossless),
-      isLossless: Boolean(probed.isVerifiedLossless),
-      qualityVerified: Boolean(probed.qualityVerified),
-      verifiedQuality: probed.verifiedQuality,
-      quality: probed.quality,
-      label: probed.label,
-      probeOk: Boolean(probed.probeOk),
-      size: probed.size,
-      isSymlink,
-      identity,
+      const preBinding = assertWriteTargetBinding(targetPath, {
+        allowedRoots: effectiveRoots,
+        rejectSymlink: true,
+      })
+      const preLstat = fs.lstatSync(targetPath, { bigint: true })
+      const preFstat = fs.fstatSync(fd, { bigint: true })
+      if (preLstat.isSymbolicLink() || !preLstat.isFile() || !preFstat.isFile()) {
+        throw pathForbiddenError('拒绝探测符号链接或非普通文件')
+      }
+      if (
+        preLstat.dev !== preFstat.dev
+        || preLstat.ino !== preFstat.ino
+        || preLstat.size !== preFstat.size
+        || preLstat.mtimeNs !== preFstat.mtimeNs
+        || preLstat.ctimeNs !== preFstat.ctimeNs
+      ) {
+        throw fileChangedToctouError()
+      }
+
+      const identity = {
+        dev: Number(preFstat.dev),
+        ino: Number(preFstat.ino),
+        size: Number(preFstat.size),
+        mtimeMs: Number(preBinding.mtimeMs),
+      }
+
+      const probed = await runProbeFile(preBinding.realTarget)
+
+      // 探测完成后、返回结果前强复核：根目录 / 非软链 / 真实路径 / 句柄与路径纳秒级身份完全一致
+      const postBinding = assertWriteTargetBinding(targetPath, {
+        allowedRoots: effectiveRoots,
+        expectedIdentity: identity,
+        rejectSymlink: true,
+      })
+      if (
+        postBinding.realParent !== preBinding.realParent
+        || postBinding.realTarget !== preBinding.realTarget
+      ) {
+        throw fileChangedToctouError()
+      }
+      const postLstat = fs.lstatSync(targetPath, { bigint: true })
+      const postFstat = fs.fstatSync(fd, { bigint: true })
+      if (
+        postLstat.isSymbolicLink()
+        || !postLstat.isFile()
+        || postLstat.dev !== preFstat.dev
+        || postLstat.ino !== preFstat.ino
+        || postLstat.size !== preFstat.size
+        || postLstat.mtimeNs !== preFstat.mtimeNs
+        || postLstat.ctimeNs !== preFstat.ctimeNs
+        || postFstat.size !== preFstat.size
+        || postFstat.mtimeNs !== preFstat.mtimeNs
+        || postFstat.ctimeNs !== preFstat.ctimeNs
+      ) {
+        throw fileChangedToctouError()
+      }
+      if (Number.isFinite(Number(probed?.size)) && Number(probed.size) > 0 && Number(probed.size) !== identity.size) {
+        throw fileChangedToctouError()
+      }
+
+      return {
+        filePath: targetPath,
+        fileName: path.basename(targetPath),
+        codec: probed.codec,
+        container: probed.container,
+        format: probed.format,
+        sampleRate: probed.sampleRate,
+        bitsPerSample: probed.bitsPerSample,
+        bitrate: probed.bitrate,
+        duration: probed.duration,
+        lossless: probed.lossless,
+        isVerifiedLossless: Boolean(probed.isVerifiedLossless),
+        isLossless: Boolean(probed.isVerifiedLossless),
+        qualityVerified: Boolean(probed.qualityVerified),
+        verifiedQuality: probed.verifiedQuality,
+        quality: probed.quality,
+        label: probed.label,
+        probeOk: Boolean(probed.probeOk),
+        size: identity.size,
+        isSymlink: false,
+        identity,
+      }
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd) } catch {}
+      }
     }
   }
 

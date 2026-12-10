@@ -327,7 +327,7 @@ export function evaluateVerifiedQualityFloor(probedFile, floor = '') {
   }
 }
 
-export async function probeLocalFileQuality(filePath) {
+export async function probeLocalFileQuality(filePath, { throwOnChange = false } = {}) {
   const empty = {
     filePath,
     fileName: path.basename(filePath || ''),
@@ -348,15 +348,36 @@ export async function probeLocalFileQuality(filePath) {
     size: 0,
   }
   if (!filePath) return empty
+  let preStat
   try {
-    const st = fs.statSync(filePath)
-    empty.size = st.size || 0
+    preStat = fs.statSync(filePath, { bigint: true })
+    empty.size = Number(preStat.size) || 0
   } catch {
     return empty
   }
 
   try {
     const meta = await readMetaLite(filePath)
+    let postStat = null
+    try {
+      postStat = fs.statSync(filePath, { bigint: true })
+    } catch {
+      postStat = null
+    }
+    const changed = !postStat
+      || postStat.dev !== preStat.dev
+      || postStat.ino !== preStat.ino
+      || postStat.size !== preStat.size
+      || postStat.mtimeNs !== preStat.mtimeNs
+      || postStat.ctimeNs !== preStat.ctimeNs
+    if (changed) {
+      if (throwOnChange) {
+        throw Object.assign(new Error('目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）'), {
+          code: 'FILE_CHANGED_TOCTOU',
+        })
+      }
+      return empty
+    }
     const inferred = inferQualityFromAudioMeta(meta, filePath)
     const verified = inferVerifiedAudioQuality(meta)
     const ext = path.extname(filePath).slice(1).toLowerCase()
@@ -379,7 +400,10 @@ export async function probeLocalFileQuality(filePath) {
       isVerifiedLossless: verified.isLossless,
       size: empty.size,
     }
-  } catch {
+  } catch (err) {
+    if (throwOnChange && err?.code === 'FILE_CHANGED_TOCTOU') {
+      throw err
+    }
     const ext = path.extname(filePath).slice(1).toLowerCase()
     return {
       ...empty,

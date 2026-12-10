@@ -41,7 +41,8 @@ const {
   writeMeta,
   captureFileIdentity,
 } = await import('../meta.js')
-const { parseId3v2RawFrames, validateWavStructure } = await import('./wavTag.js')
+const { parseId3v2RawFrames, validateWavStructure, convertId3v2FrameVersion } = await import('./wavTag.js')
+const { writeM4aMeta } = await import('./m4aTag.js')
 const { probeLocalFileQuality } = await import('./downloadExist.js')
 const { createPluginServices } = await import('../plugin/pluginServices.js')
 
@@ -618,5 +619,310 @@ test('LS-R1-P1-5: probeLocalFileQuality 补齐实测 duration，pluginServices.p
   await assert.rejects(
     () => readSvc.probeAudioFile(personalUser.id, hiresPath),
     (err) => err?.code === 'PATH_FORBIDDEN',
+  )
+})
+
+test('LH15-R1-P1-1: 受保护写标（通用 + M4A）renameSync 失败直接 fail-closed 终止并清理临时文件，严禁回退 copyFileSync', async () => {
+  // 1) 通用受保护写标（MP3 + expectedIdentity/allowedRoots）：renameSync 失败时报错且不覆盖原文件、不遗留 .tmp
+  const mp3Path = path.join(musicDir, 'strict-atomic-fail.mp3')
+  const origMp3 = makeMp3Buffer(128, 25)
+  fs.writeFileSync(mp3Path, origMp3)
+  const id0 = captureFileIdentity(mp3Path)
+
+  let renameCalls = 0
+  let capturedSrcDir = ''
+  let capturedDstDir = ''
+  await assert.rejects(
+    () => writeMeta(mp3Path, { title: '不应落盘' }, {
+      expectedIdentity: id0,
+      allowedRoots: [musicDir],
+      writeExternalLrc: false,
+      renameSyncImpl(src, dst) {
+        renameCalls += 1
+        capturedSrcDir = path.dirname(src)
+        capturedDstDir = path.dirname(dst)
+        throw Object.assign(new Error('simulated EXDEV'), { code: 'EXDEV' })
+      },
+    }),
+    (err) => err?.code === 'ATOMIC_REPLACE_FAILED' && err?.originalCode === 'EXDEV',
+  )
+  assert.equal(renameCalls, 1)
+  assert.equal(capturedSrcDir, fs.realpathSync(musicDir))
+  assert.equal(capturedDstDir, fs.realpathSync(musicDir))
+  assert.deepEqual(fs.readFileSync(mp3Path), origMp3, 'renameSync 失败后原文件不得被 copyFileSync 覆写')
+  const leftoversMp3 = fs.readdirSync(musicDir).filter((f) => f.includes('strict-atomic-fail.mp3.lemon-tag'))
+  assert.deepEqual(leftoversMp3, [], '失败后必须彻底清理暂存临时文件')
+
+  // 2) M4A 受保护写标（strictAtomic: true）：renameSync 失败时 fail-closed 终止，不生成 .bak、不回退 copyFileSync
+  const m4aPath = path.join(musicDir, 'strict-atomic-fail.m4a')
+  const origM4a = Buffer.from('FAKE-M4A-ORIGINAL-BYTES-1234567890')
+  fs.writeFileSync(m4aPath, origM4a)
+  const realMusicDir = fs.realpathSync(musicDir)
+  const realM4aPath = fs.realpathSync(m4aPath)
+  let m4aSrcDir = ''
+  let m4aDstDir = ''
+
+  await assert.rejects(
+    () => writeM4aMeta(m4aPath, { title: 'M4A新标题' }, {
+      ffmpegBin: 'mock-ffmpeg',
+      runFfmpegImpl: async (_bin, args) => {
+        const outPath = args[args.length - 1]
+        fs.writeFileSync(outPath, Buffer.from('FAKE-M4A-MODIFIED-BYTES-999999'))
+      },
+      strictAtomic: true,
+      verifiedDir: realMusicDir,
+      verifiedTarget: realM4aPath,
+      renameSyncImpl(src, dst) {
+        m4aSrcDir = path.dirname(src)
+        m4aDstDir = path.dirname(dst)
+        throw Object.assign(new Error('simulated EPERM'), { code: 'EPERM' })
+      },
+    }),
+    (err) => err?.code === 'ATOMIC_REPLACE_FAILED' && err?.originalCode === 'EPERM',
+  )
+  assert.equal(m4aSrcDir, realMusicDir)
+  assert.equal(m4aDstDir, realMusicDir)
+  assert.deepEqual(fs.readFileSync(m4aPath), origM4a, 'M4A 受保护写入 renameSync 失败后不得被 copyFileSync 覆写')
+  const leftoversM4a = fs.readdirSync(musicDir).filter((f) => f.includes('strict-atomic-fail.m4a.lemon-m4a'))
+  assert.deepEqual(leftoversM4a, [], 'M4A 失败后不得遗留暂存文件或 .bak')
+})
+
+test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地改写、删除或换为软链时均 fail-closed 拒返回', async () => {
+  // 1) 探测期间路径被原子替换为另一文件（inode 变化）-> FILE_CHANGED_TOCTOU
+  const replacePath = path.join(musicDir, 'probe-toctou-replace.flac')
+  fs.writeFileSync(replacePath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 200 }))
+  const swapSvc = createPluginServices({
+    pluginId: 'test.probe.toctou',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (fp) => {
+      const res = await probeLocalFileQuality(fp)
+      const tmp = path.join(musicDir, 'probe-swap-new.tmp')
+      fs.writeFileSync(tmp, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 60 }))
+      fs.renameSync(tmp, replacePath)
+      return res
+    },
+  })
+  await assert.rejects(
+    () => swapSvc.probeAudioFile(adminUser.id, replacePath),
+    (err) => err?.code === 'FILE_CHANGED_TOCTOU',
+  )
+
+  // 2) 探测期间文件被原地覆盖改写（同 inode，内容/大小/时间变更）-> FILE_CHANGED_TOCTOU
+  const modifyPath = path.join(musicDir, 'probe-toctou-modify.flac')
+  fs.writeFileSync(modifyPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 180, totalBytes: 64 * 1024 }))
+  const modSvc = createPluginServices({
+    pluginId: 'test.probe.mod',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (fp) => {
+      const res = await probeLocalFileQuality(fp)
+      fs.writeFileSync(modifyPath, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 90, totalBytes: 65 * 1024 }))
+      return res
+    },
+  })
+  await assert.rejects(
+    () => modSvc.probeAudioFile(adminUser.id, modifyPath),
+    (err) => err?.code === 'FILE_CHANGED_TOCTOU',
+  )
+
+  // 3) 探测期间目标被替换为指向库外的符号链接 -> PATH_FORBIDDEN 且零路径泄露
+  const symSwapPath = path.join(musicDir, 'probe-toctou-symlink.flac')
+  fs.writeFileSync(symSwapPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 150 }))
+  const outsideSecret = path.join(outsideDir, 'probe-secret-target.flac')
+  fs.writeFileSync(outsideSecret, makeValidFlacBuffer())
+  const symSvc = createPluginServices({
+    pluginId: 'test.probe.sym',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (fp) => {
+      const res = await probeLocalFileQuality(fp)
+      fs.unlinkSync(symSwapPath)
+      fs.symlinkSync(outsideSecret, symSwapPath)
+      return res
+    },
+  })
+  await assert.rejects(
+    () => symSvc.probeAudioFile(adminUser.id, symSwapPath),
+    (err) => err?.code === 'PATH_FORBIDDEN' && !String(err.message).includes(outsideDir),
+  )
+
+  // 4) 库内软链直接调用 probeAudioFile -> fail-closed 抛 PATH_FORBIDDEN
+  const normalTarget = path.join(musicDir, 'probe-normal-target.flac')
+  fs.writeFileSync(normalTarget, makeValidFlacBuffer())
+  const inRootLink = path.join(musicDir, 'probe-inroot-link.flac')
+  fs.symlinkSync(normalTarget, inRootLink)
+  const stdSvc = createPluginServices({ pluginId: 'test.probe.std', permissions: new Set(['library.read']) })
+  await assert.rejects(
+    () => stdSvc.probeAudioFile(adminUser.id, inRootLink),
+    (err) => err?.code === 'PATH_FORBIDDEN',
+  )
+})
+
+test('LH15-R1-P1-3: user-data 乐观锁拒收 2^53/MAX_SAFE_INTEGER 越界版本，并确定性恢复历史越界库值', async () => {
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-safe', name: '安全基线歌单', tracks: [] }],
+    revision: 12,
+  })
+
+  // 1) 拒收越界/非法客户端 revision 与 baseRevision
+  for (const badPayload of [
+    { playlists: [], baseRevision: 12, revision: Number.MAX_SAFE_INTEGER },
+    { playlists: [], baseRevision: 12, revision: 2 ** 53 },
+    { playlists: [], baseRevision: 12, revision: 1e30 },
+    { playlists: [], baseRevision: 12, revision: -1 },
+    { playlists: [], baseRevision: 12, revision: 12.5 },
+    { playlists: [], baseRevision: 12, revision: '9007199254740992' },
+    { playlists: [], revision: 2 ** 53 },
+    { playlists: [], revision: Number.MAX_SAFE_INTEGER },
+    { playlists: [], baseRevision: 2 ** 53 },
+    { playlists: [], baseRevision: Number.MAX_SAFE_INTEGER },
+    { playlists: [], baseRevision: -5 },
+  ]) {
+    const res = await putUserData(badPayload)
+    assert.equal(res.status, 409, `越界入参应被拒收: ${JSON.stringify(badPayload)}`)
+    assert.equal(res.json.code, 'REVISION_CONFLICT')
+    assert.equal(res.json.serverRevision, 12)
+  }
+  assert.equal(getLibraryUserData(adminUser.id).revision, 12, '越界请求不得篡改服务端 revision')
+
+  // 2) 模拟数据库已存历史越界值（2^53 / MAX_SAFE_INTEGER / 触顶值 / 脏文本）-> 确定性收敛至 0 并在下次写入自愈递增
+  const db = getDB()
+  for (const poisonedValue of [
+    String(2 ** 53),
+    String(Number.MAX_SAFE_INTEGER),
+    String(Number.MAX_SAFE_INTEGER - 1),
+    '1e+30',
+    '-99',
+    'corrupted-rev',
+  ]) {
+    db.prepare(`
+      INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', ?)
+      ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
+    `).run(adminUser.id, poisonedValue)
+
+    const getRes = await fetch(`${baseUrl}/api/library/user-data`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+    const getJson = await getRes.json()
+    assert.equal(getRes.status, 200)
+    assert.equal(getJson.data.revision, 0, `脏库值 ${poisonedValue} 应确定性收敛为安全基线 0`)
+
+    // 旧客户端若携带越界 baseRevision 提交 -> 409 并返回安全基线 0
+    const staleOutOfRange = await putUserData({
+      playlists: [{ id: 'pl-stale', name: '越界基线', tracks: [] }],
+      baseRevision: 2 ** 53,
+    })
+    assert.equal(staleOutOfRange.status, 409)
+    assert.equal(staleOutOfRange.json.serverRevision, 0)
+
+    // 双客户端基于收敛基线 baseRevision=0 并发提交 -> 1 成功推进至 1，1 冲突 409
+    const [r1, r2] = await Promise.all([
+      putUserData({ playlists: [{ id: 'pl-heal-1', name: '恢复写1', tracks: [] }], baseRevision: 0 }),
+      putUserData({ playlists: [{ id: 'pl-heal-2', name: '恢复写2', tracks: [] }], baseRevision: 0 }),
+    ])
+    const okList = [r1, r2].filter((r) => r.status === 200)
+    const conflictList = [r1, r2].filter((r) => r.status === 409)
+    assert.equal(okList.length, 1, `脏库值 ${poisonedValue} 恢复并发应仅成功 1 笔`)
+    assert.equal(conflictList.length, 1, `脏库值 ${poisonedValue} 恢复并发后到者必得 409`)
+    assert.equal(okList[0].json.revision, 1)
+    assert.equal(conflictList[0].json.serverRevision, 1)
+
+    // 确认 SQLite 已被永久自愈为 '1'，且继续严格递增到 2
+    const rawRow = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
+      .get(adminUser.id, 'library.userDataRevision')
+    assert.equal(rawRow.value, '1')
+
+    const nextWrite = await putUserData({
+      playlists: [{ id: 'pl-heal-next', name: '继续推进', tracks: [] }],
+      baseRevision: 1,
+    })
+    assert.equal(nextWrite.status, 200)
+    assert.equal(nextWrite.json.revision, 2)
+  }
+})
+
+test('LH15-R1-P2-1: 混合 v2.3 + v2.4 ID3 块 WAV（含 >=128B PRIV 帧）写标统一编码并通过重建校验，不可转换帧 fail-closed 拒写', async () => {
+  // 1) 构造先 v2.3（TIT2 + 带 v2.3 status flag 0x80 的 TRCK）后 v2.4（200B PRIV + RVA2）的混合合法 WAV
+  const v23Tit2 = makeId3v2Frame('TIT2', Buffer.concat([Buffer.from([0x00]), Buffer.from('OldMixedTitle', 'latin1')]), { major: 3 })
+  const v23Trck = makeId3v2Frame('TRCK', Buffer.concat([Buffer.from([0x00]), Buffer.from('2/10', 'latin1')]), { major: 3 })
+  v23Trck[8] = 0x80 // v2.3 tag alter preservation -> 转为 v2.4 应映射为 0x40
+  const v23ChunkBody = makeId3v2Tag([v23Tit2, v23Trck], { major: 3 })
+
+  // 200 字节 PRIV 负载（>= 128B，syncsafe [0,0,1,0x48] 与 UInt32BE [0,0,0,0xC8] 完全不同）
+  const privPayload = Buffer.concat([
+    Buffer.from('com.lemon.mixed.test\0', 'latin1'),
+    Buffer.alloc(179, 0x5a),
+  ])
+  assert.equal(privPayload.length, 200)
+  const v24Priv = makeId3v2Frame('PRIV', privPayload, { major: 4 })
+  const rva2Payload = Buffer.from('album\0\x00\x10\x08\x01', 'latin1')
+  const v24Rva2 = makeId3v2Frame('RVA2', rva2Payload, { major: 4 })
+  const v24ChunkBody = makeId3v2Tag([v24Priv, v24Rva2], { major: 4 })
+
+  const mixedWavPath = path.join(musicDir, 'mixed-v23-v24-priv.wav')
+  const mixedWavBuf = makeWavFileBuffer({
+    extraChunks: [makeRiffChunk('id3 ', v23ChunkBody)],
+    id3Buf: v24ChunkBody,
+  })
+  fs.writeFileSync(mixedWavPath, mixedWavBuf)
+  assert.equal(validateWavStructure(mixedWavPath).ok, true, '输入混合 v2.3/v2.4 WAV 必须通过严格结构校验')
+
+  await writeMeta(mixedWavPath, { title: 'UnifiedNewTitle' }, {
+    requireVerifiedWavRead: true,
+    writeExternalLrc: false,
+  })
+
+  // 输出必须继续通过严格 WAV/ID3 结构校验，且所有帧统一为 ID3v2.4，PRIV 逐字节无损
+  assert.equal(validateWavStructure(mixedWavPath).ok, true, '写标后的混合 WAV 必须通过严格结构校验')
+  const afterBuf = fs.readFileSync(mixedWavPath)
+  const id3Idx = afterBuf.indexOf(Buffer.from('id3 ', 'ascii'))
+  assert.ok(id3Idx > 0)
+  const id3Size = afterBuf.readUInt32LE(id3Idx + 4)
+  const parsedAfter = parseId3v2RawFrames(afterBuf.subarray(id3Idx + 8, id3Idx + 8 + id3Size))
+  assert.equal(parsedAfter.ok, true)
+  assert.equal(parsedAfter.major, 4, '混合 v2.3/v2.4 合并应统一输出 ID3v2.4')
+
+  const keptPriv = parsedAfter.frames.find((f) => f.id === 'PRIV')
+  assert.ok(keptPriv, '200B PRIV 帧必须保留')
+  assert.equal(keptPriv.size, 200)
+  assert.deepEqual(keptPriv.raw.subarray(10), privPayload, 'PRIV 负载必须逐字节保留')
+
+  const keptRva2 = parsedAfter.frames.find((f) => f.id === 'RVA2')
+  assert.ok(keptRva2, 'v2.4 RVA2 帧必须保留')
+  assert.deepEqual(keptRva2.raw.subarray(10), rva2Payload)
+
+  const keptTrck = parsedAfter.frames.find((f) => f.id === 'TRCK')
+  assert.ok(keptTrck, 'v2.3 TRCK 帧必须转换保留')
+  assert.equal(keptTrck.raw[8], 0x40, 'v2.3 状态标志位 0x80 应映射为 v2.4 的 0x40')
+  assert.equal(keptTrck.raw[9], 0x00)
+
+  const readBack = await readMeta(mixedWavPath)
+  assert.equal(readBack.probeOk, true)
+  assert.equal(readBack.title, 'UnifiedNewTitle')
+
+  // 2) 含不可无损转换帧（v2.3 格式标志位压缩/加密 flag1 != 0 或 v2.3 独有 EQUA）的混合 WAV -> fail-closed 拒写
+  const badFlagFrame = makeId3v2Frame('TXXX', Buffer.concat([Buffer.from([0x00]), Buffer.from('k\0v', 'latin1')]), { major: 3 })
+  badFlagFrame[9] = 0x80 // v2.3 compression flag
+  const unconvertibleWavPath = path.join(musicDir, 'mixed-unconvertible.wav')
+  const unconvertibleBuf = makeWavFileBuffer({
+    extraChunks: [makeRiffChunk('id3 ', makeId3v2Tag([v23Tit2, badFlagFrame], { major: 3 }))],
+    id3Buf: v24ChunkBody,
+  })
+  fs.writeFileSync(unconvertibleWavPath, unconvertibleBuf)
+
+  await assert.rejects(
+    () => writeMeta(unconvertibleWavPath, { title: '不应写入' }, {
+      requireVerifiedWavRead: true,
+      writeExternalLrc: false,
+    }),
+    (err) => err?.code === 'WAV_READ_UNVERIFIED',
+  )
+  assert.deepEqual(fs.readFileSync(unconvertibleWavPath), unconvertibleBuf, '不可无损转换拒写后原文件不得被改动')
+
+  // 3) convertId3v2FrameVersion 直接验证 v2.4 -> v2.3 遇 UTF-8 帧或 RVA2 fail-closed 拒转
+  const parsedV24 = parseId3v2RawFrames(v24ChunkBody)
+  assert.equal(parsedV24.ok, true)
+  const rva2Frame = parsedV24.frames.find((f) => f.id === 'RVA2')
+  assert.throws(
+    () => convertId3v2FrameVersion(rva2Frame, 4, 3),
+    (err) => err?.code === 'WAV_READ_UNVERIFIED',
   )
 })

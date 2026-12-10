@@ -105,6 +105,7 @@ export function parseId3v2RawFrames(buf) {
       id,
       size: frameSize,
       raw,
+      major,
     })
     offset += 10 + frameSize
   }
@@ -126,9 +127,26 @@ export function parseId3v2RawFrames(buf) {
   }
 }
 
+const MAX_SYNCSAFE_UINT32 = 0x0fffffff
+const V23_INCOMPATIBLE_WITH_V24_IDS = new Set([
+  'EQUA', 'RVAD', 'IPLS', 'TDAT', 'TIME', 'TRDA', 'TORY', 'TSIZ',
+])
+const V24_ONLY_FRAME_IDS = new Set([
+  'RVA2', 'EQU2', 'SEEK', 'SIGN', 'ASPI',
+  'TDRC', 'TDOR', 'TDEN', 'TDRL', 'TDTG',
+  'TIPL', 'TMCL', 'TMOO', 'TPRO',
+  'TSOA', 'TSOP', 'TSOT', 'TSST',
+])
+const ID3_ENCODED_TEXT_PREFIX_IDS = new Set([
+  'WXXX', 'USLT', 'COMM', 'APIC', 'SYLT', 'USER', 'OWNE', 'COMR', 'GEOB',
+])
+
 function buildId3v2BufferFromRawFrames(frames, major = 3) {
   if (!frames.length) return null
   const body = Buffer.concat(frames.map((f) => f.raw))
+  if (body.length > MAX_SYNCSAFE_UINT32) {
+    throw wavUnverifiedError('ID3v2 标签总长度超出 syncsafe 上限，已取消写入')
+  }
   const header = Buffer.alloc(10)
   header.write('ID3', 0, 3, 'ascii')
   header[3] = major === 4 ? 4 : 3
@@ -138,18 +156,100 @@ function buildId3v2BufferFromRawFrames(frames, major = 3) {
   return Buffer.concat([header, body])
 }
 
-function convertV23FrameToV24(frame) {
-  const raw = Buffer.from(frame.raw)
-  if (frame.id === 'TYER') {
-    raw.write('TDRC', 0, 4, 'ascii')
+/**
+ * 在 ID3v2.3 / ID3v2.4 之间统一转换帧头（长度编码 + 标志位 + 兼容帧 ID）。
+ * 遇无法无损转换的标志位、编码或帧类型时直接 fail-closed 抛 WAV_READ_UNVERIFIED（LH15-R1-P2-1）。
+ */
+export function convertId3v2FrameVersion(frame, fromMajor, toMajor) {
+  if (!frame || !Buffer.isBuffer(frame.raw) || frame.raw.length <= 10) {
+    throw wavUnverifiedError('ID3v2 帧结构无效，无法转换')
   }
-  const payloadSize = raw.length - 10
-  writeSyncsafeUint32(payloadSize, raw, 4)
-  return {
-    id: frame.id === 'TYER' ? 'TDRC' : frame.id,
-    size: payloadSize,
-    raw,
+  const id = String(frame.id || frame.raw.slice(0, 4).toString('ascii'))
+  if (!VALID_ID3_FRAME_ID_RE.test(id)) {
+    throw wavUnverifiedError(`非法 ID3v2 帧标识：${id}`)
   }
+  const payloadSize = frame.raw.length - 10
+  if (payloadSize <= 0) {
+    throw wavUnverifiedError(`ID3v2 帧 ${id} 负载为空`)
+  }
+  const flag0 = frame.raw[8]
+  const flag1 = frame.raw[9]
+
+  if (fromMajor === toMajor) {
+    const encodedSize = toMajor === 4
+      ? readSyncsafeUint32(frame.raw, 4)
+      : frame.raw.readUInt32BE(4)
+    if (encodedSize !== payloadSize) {
+      throw wavUnverifiedError(`ID3v2.${toMajor} 帧 ${id} 长度编码与实际负载不一致`)
+    }
+    return {
+      id,
+      size: payloadSize,
+      raw: Buffer.from(frame.raw),
+      major: toMajor,
+    }
+  }
+
+  if (fromMajor === 3 && toMajor === 4) {
+    if ((flag0 & 0x1f) !== 0) {
+      throw wavUnverifiedError(`ID3v2.3 帧 ${id} 含未定义状态标志位，无法无损转换至 v2.4`)
+    }
+    if (flag1 !== 0) {
+      throw wavUnverifiedError(`ID3v2.3 帧 ${id} 含压缩/加密/分组格式标志位，无法无损转换至 v2.4`)
+    }
+    if (V23_INCOMPATIBLE_WITH_V24_IDS.has(id)) {
+      throw wavUnverifiedError(`ID3v2.3 帧 ${id} 在 v2.4 中不兼容，无法无损转换`)
+    }
+    if (payloadSize > MAX_SYNCSAFE_UINT32) {
+      throw wavUnverifiedError(`ID3v2.3 帧 ${id} 长度超出 v2.4 syncsafe 上限`)
+    }
+    const raw = Buffer.from(frame.raw)
+    const nextId = id === 'TYER' ? 'TDRC' : id
+    if (nextId !== id) {
+      raw.write(nextId, 0, 4, 'ascii')
+    }
+    writeSyncsafeUint32(payloadSize, raw, 4)
+    // v2.3 status flags bits 7/6/5 -> v2.4 status flags bits 6/5/4
+    raw[8] = (flag0 & 0xe0) >>> 1
+    raw[9] = 0
+    return {
+      id: nextId,
+      size: payloadSize,
+      raw,
+      major: 4,
+    }
+  }
+
+  if (fromMajor === 4 && toMajor === 3) {
+    if ((flag0 & 0x8f) !== 0) {
+      throw wavUnverifiedError(`ID3v2.4 帧 ${id} 含未定义状态标志位，无法无损转换至 v2.3`)
+    }
+    if (flag1 !== 0) {
+      throw wavUnverifiedError(`ID3v2.4 帧 ${id} 含格式标志位（压缩/加密/分组/反同步/DLI），无法无损转换至 v2.3`)
+    }
+    if (V24_ONLY_FRAME_IDS.has(id)) {
+      throw wavUnverifiedError(`ID3v2.4 专用帧 ${id} 无法无损降级至 v2.3`)
+    }
+    if (id.startsWith('T') || ID3_ENCODED_TEXT_PREFIX_IDS.has(id)) {
+      const encodingByte = frame.raw[10]
+      if (encodingByte !== 0x00 && encodingByte !== 0x01) {
+        throw wavUnverifiedError(`ID3v2.4 帧 ${id} 使用 v2.3 不支持的文本编码 0x${encodingByte.toString(16)}`)
+      }
+    }
+    const raw = Buffer.from(frame.raw)
+    raw.writeUInt32BE(payloadSize, 4)
+    // v2.4 status flags bits 6/5/4 -> v2.3 status flags bits 7/6/5
+    raw[8] = (flag0 & 0x70) << 1
+    raw[9] = 0
+    return {
+      id,
+      size: payloadSize,
+      raw,
+      major: 3,
+    }
+  }
+
+  throw wavUnverifiedError(`不支持的 ID3v2 版本转换：v2.${fromMajor} -> v2.${toMajor}`)
 }
 
 function inspectInfoListBody(body) {
@@ -375,9 +475,9 @@ export function writeWavMeta(filePath, meta = {}, {
   const existingId3Chunks = keepChunks.filter((c) => c.id === 'id3 ' || c.id === 'ID3 ')
   const withoutId3 = keepChunks.filter((c) => c.id !== 'id3 ' && c.id !== 'ID3 ')
 
-  // 解析既有 id3 块，增量保留全部未知/未修改帧
-  let existingMajor = 3
-  let existingFrames = []
+  // 解析既有 id3 块，增量保留全部未知/未修改帧；若存在混合 v2.3/v2.4 块，统一升格至 v2.4 以无损兼容全部帧与编码
+  let targetMajor = 3
+  const existingFrames = []
   let hasValidExistingId3 = false
   for (const id3c of existingId3Chunks) {
     const parsedId3 = parseId3v2RawFrames(id3c.body)
@@ -387,16 +487,15 @@ export function writeWavMeta(filePath, meta = {}, {
       }
       continue
     }
-    if (!hasValidExistingId3) {
-      existingMajor = parsedId3.major
-      hasValidExistingId3 = true
+    hasValidExistingId3 = true
+    if (parsedId3.major === 4) {
+      targetMajor = 4
     }
     for (const frame of parsedId3.frames) {
-      if (parsedId3.major === 3 && existingMajor === 4) {
-        existingFrames.push(convertV23FrameToV24(frame))
-      } else {
-        existingFrames.push(frame)
-      }
+      existingFrames.push({
+        ...frame,
+        major: parsedId3.major,
+      })
     }
   }
 
@@ -418,7 +517,7 @@ export function writeWavMeta(filePath, meta = {}, {
   if (wantId3) {
     id3Chunk = buildMergedWavId3Chunk(meta, picBuf, clearPic, {
       existingFrames,
-      major: existingMajor,
+      major: targetMajor,
     })
   }
 
@@ -436,11 +535,22 @@ export function writeWavMeta(filePath, meta = {}, {
   if (id3Chunk) ordered.push(id3Chunk)
 
   const rebuilt = rebuildRiffWave(ordered)
+  // 写回前对完整重建的 WAV/ID3 缓冲区执行严格结构校验，杜绝写出非法帧或损坏容器（LH15-R1-P2-1）
+  const rebuiltCheck = validateWavStructure(rebuilt)
+  if (!rebuiltCheck.ok) {
+    throw wavUnverifiedError(`重建后的 WAV/ID3 结构校验失败，已取消写入：${rebuiltCheck.error}`)
+  }
+
   if (atomicReplaceFile) atomicReplaceFile(filePath, rebuilt)
   else {
     const tmp = `${filePath}.lemon-wav-tmp`
-    fs.writeFileSync(tmp, rebuilt)
-    fs.renameSync(tmp, filePath)
+    try {
+      fs.writeFileSync(tmp, rebuilt)
+      fs.renameSync(tmp, filePath)
+    } catch (e) {
+      try { fs.unlinkSync(tmp) } catch {}
+      throw e
+    }
   }
 }
 
@@ -585,24 +695,37 @@ function buildMergedWavId3Chunk(meta, picBuf, clearPic, { existingFrames = [], m
     replacedIds.add('APIC')
   }
 
-  const preservedFrames = existingFrames.filter((f) => !replacedIds.has(f.id))
+  const rawPreservedFrames = existingFrames.filter((f) => !replacedIds.has(f.id))
+  if (major === 4) {
+    const hasTyer = rawPreservedFrames.some((f) => f.id === 'TYER')
+    const hasTdrc = rawPreservedFrames.some((f) => f.id === 'TDRC')
+    if (hasTyer && hasTdrc) {
+      throw wavUnverifiedError('混合 ID3 块同时存在 TYER 与 TDRC 年份帧，无法无损合并，已取消写入')
+    }
+  }
+  const preservedFrames = rawPreservedFrames.map((f) => convertId3v2FrameVersion(f, f.major || major, major))
 
   let newFrames = []
   if (Object.keys(patchTags).length > 0) {
     const created = NodeID3.create(patchTags)
-    if (Buffer.isBuffer(created) && created.length > 10) {
-      const parsedNew = parseId3v2RawFrames(created)
-      if (parsedNew.ok) {
-        newFrames = major === 4
-          ? parsedNew.frames.map(convertV23FrameToV24)
-          : parsedNew.frames
-      }
+    if (!Buffer.isBuffer(created) || created.length <= 10) {
+      throw wavUnverifiedError('生成新 ID3v2 标签块失败，已取消写入')
     }
+    const parsedNew = parseId3v2RawFrames(created)
+    if (!parsedNew.ok) {
+      throw wavUnverifiedError(`生成的新 ID3v2 标签块校验失败：${parsedNew.error}`)
+    }
+    newFrames = parsedNew.frames.map((f) => convertId3v2FrameVersion(f, parsedNew.major, major))
   }
 
   const mergedFrames = [...preservedFrames, ...newFrames]
   const id3 = buildId3v2BufferFromRawFrames(mergedFrames, major)
   if (!id3?.length) return null
+
+  const verifiedId3 = parseId3v2RawFrames(id3)
+  if (!verifiedId3.ok || verifiedId3.major !== major || verifiedId3.frames.length !== mergedFrames.length) {
+    throw wavUnverifiedError(`重建 ID3v2.${major} 标签自检失败：${verifiedId3.error || '帧数量不一致'}`)
+  }
 
   const header = Buffer.alloc(8)
   header.write('id3 ', 0, 4, 'ascii')

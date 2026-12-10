@@ -152,15 +152,46 @@ export function buildM4aFfmpegArgs({
 /**
  * @param {string} filePath
  * @param {object} meta
- * @param {{ decodePicInput?: Function, runFfmpegImpl?: Function, ffmpegBin?: string, beforeCommit?: Function }} [helpers]
+ * @param {{
+ *   decodePicInput?: Function,
+ *   runFfmpegImpl?: Function,
+ *   ffmpegBin?: string,
+ *   beforeCommit?: Function,
+ *   strictAtomic?: boolean,
+ *   verifiedDir?: string,
+ *   verifiedTarget?: string,
+ *   renameSyncImpl?: Function,
+ * }} [helpers]
  */
-export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegImpl, ffmpegBin, beforeCommit } = {}) {
+export async function writeM4aMeta(filePath, meta, {
+  decodePicInput,
+  runFfmpegImpl,
+  ffmpegBin,
+  beforeCommit,
+  strictAtomic = false,
+  verifiedDir = '',
+  verifiedTarget = '',
+  renameSyncImpl = fs.renameSync,
+} = {}) {
   const ffmpeg = ffmpegBin || await assertFfmpegFeatureReady('写入 M4A/MP4 标签')
   const execFfmpeg = runFfmpegImpl || runFfmpeg
   const resolved = path.resolve(filePath)
-  if (!fs.existsSync(resolved)) throw new Error('文件不存在')
+  let targetDir = path.dirname(resolved)
+  let commitTarget = resolved
+  if (strictAtomic) {
+    try {
+      targetDir = verifiedDir || fs.realpathSync(path.dirname(resolved))
+      commitTarget = verifiedTarget || path.join(targetDir, path.basename(resolved))
+    } catch {
+      throw Object.assign(new Error('无法解析受保护 M4A 写入目标真实目录'), { code: 'PATH_FORBIDDEN' })
+    }
+    if (path.dirname(commitTarget) !== targetDir) {
+      throw Object.assign(new Error('M4A 目标真实目录与已核验目录不一致，已取消写入'), { code: 'FILE_CHANGED_TOCTOU' })
+    }
+  }
+  if (!fs.existsSync(commitTarget)) throw new Error('文件不存在')
 
-  const existing = await readExistingCommon(resolved)
+  const existing = await readExistingCommon(commitTarget)
   const merged = {
     title: mergeField(meta.title, existing.title),
     artist: meta.artist !== undefined
@@ -194,7 +225,7 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
       coverFile = path.join(tmpDir, `cover${coverExtFromMime(coverMime)}`)
       fs.writeFileSync(coverFile, picBuf)
       const argsWithCover = buildM4aFfmpegArgs({
-        inputPath: resolved,
+        inputPath: commitTarget,
         metaFile,
         outFile,
         coverFile,
@@ -206,7 +237,7 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
         console.warn(`[M4A标签] 嵌入封面失败（${coverMime || 'unknown'}），先尝试保留原封面仅更新文字标签: ${coverErr?.message || coverErr}`)
         try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile) } catch {}
         const preserveArgs = buildM4aFfmpegArgs({
-          inputPath: resolved,
+          inputPath: commitTarget,
           metaFile,
           outFile,
           clearPic: false,
@@ -217,7 +248,7 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
           console.warn(`[M4A标签] 保留原流写标签仍失败，降级仅保留音轨写文字标签: ${preserveErr?.message || preserveErr}`)
           try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile) } catch {}
           const textOnlyArgs = buildM4aFfmpegArgs({
-            inputPath: resolved,
+            inputPath: commitTarget,
             metaFile,
             outFile,
             clearPic: true,
@@ -227,7 +258,7 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
       }
     } else {
       const args = buildM4aFfmpegArgs({
-        inputPath: resolved,
+        inputPath: commitTarget,
         metaFile,
         outFile,
         clearPic,
@@ -238,32 +269,49 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
     const st = fs.statSync(outFile)
     if (!st.size) throw new Error('写入结果为空，已取消替换以免损坏文件')
 
-    const dir = path.dirname(resolved)
-    const base = path.basename(resolved)
+    const base = path.basename(commitTarget)
     const stagedSameDir = path.join(
-      dir,
+      targetDir,
       `.${base}.lemon-m4a-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`,
     )
+    const doRename = typeof renameSyncImpl === 'function' ? renameSyncImpl : fs.renameSync
     try {
       fs.copyFileSync(outFile, stagedSameDir)
-      if (typeof beforeCommit === 'function') {
-        beforeCommit()
+      const commitBinding = typeof beforeCommit === 'function' ? beforeCommit() : null
+      if (strictAtomic && commitBinding) {
+        if (commitBinding.realParent && commitBinding.realParent !== targetDir) {
+          throw Object.assign(new Error('M4A 目标目录在提交前已变更，已取消写入'), { code: 'FILE_CHANGED_TOCTOU' })
+        }
+        if (commitBinding.realTarget && commitBinding.realTarget !== commitTarget) {
+          throw Object.assign(new Error('M4A 目标文件真实路径在提交前已变更，已取消写入'), { code: 'FILE_CHANGED_TOCTOU' })
+        }
       }
-      try {
-        fs.renameSync(stagedSameDir, resolved)
-      } catch {
-        const bak = `${resolved}.lemon-m4a-bak`
-        try { fs.copyFileSync(resolved, bak) } catch {}
+      if (strictAtomic) {
         try {
-          fs.copyFileSync(stagedSameDir, resolved)
-          try { fs.unlinkSync(bak) } catch {}
-        } catch (e) {
+          doRename(stagedSameDir, commitTarget)
+        } catch (renameErr) {
+          throw Object.assign(
+            new Error(`受保护 M4A 写标原子替换失败（已禁止非原子回退）：${renameErr?.message || renameErr}`),
+            { code: 'ATOMIC_REPLACE_FAILED', cause: renameErr, originalCode: renameErr?.code },
+          )
+        }
+      } else {
+        try {
+          doRename(stagedSameDir, commitTarget)
+        } catch {
+          const bak = `${commitTarget}.lemon-m4a-bak`
+          try { fs.copyFileSync(commitTarget, bak) } catch {}
           try {
-            if (fs.existsSync(bak)) fs.copyFileSync(bak, resolved)
-          } catch {}
-          throw e
-        } finally {
-          try { fs.unlinkSync(stagedSameDir) } catch {}
+            fs.copyFileSync(stagedSameDir, commitTarget)
+            try { fs.unlinkSync(bak) } catch {}
+          } catch (e) {
+            try {
+              if (fs.existsSync(bak)) fs.copyFileSync(bak, commitTarget)
+            } catch {}
+            throw e
+          } finally {
+            try { fs.unlinkSync(stagedSameDir) } catch {}
+          }
         }
       }
     } catch (e) {

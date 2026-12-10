@@ -18,6 +18,13 @@ function fileChangedToctouError(message = '目标文件在写入期间已变更�
   return Object.assign(new Error(message), { code: 'FILE_CHANGED_TOCTOU' })
 }
 
+function atomicReplaceFailedError(message, cause) {
+  return Object.assign(new Error(message || '受保护原子替换失败，已终止写入'), {
+    code: 'ATOMIC_REPLACE_FAILED',
+    ...(cause ? { cause, originalCode: cause.code } : {}),
+  })
+}
+
 function isRealPathWithinRoot(realTarget, realRoot) {
   if (!realTarget || !realRoot) return false
   if (process.platform === 'win32') {
@@ -106,18 +113,19 @@ export function assertWriteTargetBinding(filePath, options = {}) {
     throw pathForbiddenError('拒绝写入符号链接或非普通文件')
   }
 
+  let realTarget = ''
+  let realParent = ''
+  try {
+    realTarget = fs.realpathSync(filePath)
+    realParent = fs.realpathSync(path.dirname(filePath))
+  } catch {
+    throw pathForbiddenError('无法解析目标文件真实路径')
+  }
+
   if (hasAllowedRoots) {
     const roots = resolveRealRoots(options.allowedRoots)
     if (!roots.length) {
       throw pathForbiddenError('缺少有效的允许根目录配置')
-    }
-    let realTarget = ''
-    let realParent = ''
-    try {
-      realTarget = fs.realpathSync(filePath)
-      realParent = fs.realpathSync(path.dirname(filePath))
-    } catch {
-      throw pathForbiddenError('无法解析目标文件真实路径')
     }
     const insideAllowed = roots.some(
       (root) => isRealPathWithinRoot(realTarget, root) && isRealPathWithinRoot(realParent, root),
@@ -163,6 +171,8 @@ export function assertWriteTargetBinding(filePath, options = {}) {
     ino: Number(lst.ino),
     size: Number(lst.size),
     mtimeMs: Number(lst.mtimeMs),
+    realParent,
+    realTarget,
   }
 }
 
@@ -203,15 +213,17 @@ export async function writeMeta(filePath, extOrMeta, metaOrOptions = {}, maybeOp
     || options.allowedRoots !== undefined
     || options.rejectSymlink === true,
   )
-  const runGuard = () => {
-    if (hasGuard) assertWriteTargetBinding(filePath, options)
-  }
+  const runGuard = () => (hasGuard ? assertWriteTargetBinding(filePath, options) : null)
 
-  // 写入前首检（非符号链接 / 允许根目录 / 预期文件身份）
-  runGuard()
+  // 写入前首检（非符号链接 / 允许根目录 / 预期文件身份），并锁定已核验真实目录与真实目标路径
+  const initialBinding = runGuard()
 
   const guardedReplace = (targetPath, buffer) => atomicReplaceFile(targetPath, buffer, {
     beforeCommit: runGuard,
+    strictAtomic: hasGuard,
+    verifiedDir: initialBinding?.realParent,
+    verifiedTarget: initialBinding?.realTarget,
+    renameSyncImpl: options.renameSyncImpl,
   })
 
   if (ext === '.mp3') {
@@ -234,6 +246,10 @@ export async function writeMeta(filePath, extOrMeta, metaOrOptions = {}, maybeOp
     await writeM4aMeta(filePath, meta, {
       decodePicInput,
       beforeCommit: runGuard,
+      strictAtomic: hasGuard,
+      verifiedDir: initialBinding?.realParent,
+      verifiedTarget: initialBinding?.realTarget,
+      renameSyncImpl: options.renameSyncImpl,
     })
   } else {
     throw new Error(`暂不支持 ${ext} 格式写入标签`)
@@ -418,23 +434,63 @@ function vorbisTagsToComments(tags) {
   return comments
 }
 
-/** 先写临时文件再替换，避免写入中断导致音频损坏；支持提交点 beforeCommit 强复核；跨盘时回退为 copy */
-function atomicReplaceFile(filePath, buffer, { beforeCommit } = {}) {
-  const dir = path.dirname(filePath)
-  const base = path.basename(filePath)
+/**
+ * 先写临时文件再替换，避免写入中断导致音频损坏；支持提交点 beforeCommit 强复核。
+ * - strictAtomic === true（受保护写入）：暂存与最终替换严格绑定同一已核验真实目录，
+ *   renameSync 失败时直接 fail-closed 报错并清理临时文件，严禁回退 copyFileSync 原地覆盖（LH15-R1-P1-1）。
+ */
+function atomicReplaceFile(filePath, buffer, {
+  beforeCommit,
+  strictAtomic = false,
+  verifiedDir = '',
+  verifiedTarget = '',
+  renameSyncImpl = fs.renameSync,
+} = {}) {
+  let targetDir = path.dirname(filePath)
+  let commitTarget = filePath
+  if (strictAtomic) {
+    try {
+      targetDir = verifiedDir || fs.realpathSync(path.dirname(filePath))
+      commitTarget = verifiedTarget || path.join(targetDir, path.basename(filePath))
+    } catch {
+      throw pathForbiddenError('无法解析受保护写入目标真实目录')
+    }
+    if (path.dirname(commitTarget) !== targetDir) {
+      throw fileChangedToctouError('目标文件真实目录与已核验目录不一致，已取消写入')
+    }
+  }
+  const base = path.basename(commitTarget)
   const tmp = path.join(
-    dir,
+    targetDir,
     `.${base}.lemon-tag-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`,
   )
+  const doRename = typeof renameSyncImpl === 'function' ? renameSyncImpl : fs.renameSync
   try {
     fs.writeFileSync(tmp, buffer)
-    if (typeof beforeCommit === 'function') {
-      beforeCommit()
+    const commitBinding = typeof beforeCommit === 'function' ? beforeCommit() : null
+    if (strictAtomic && commitBinding) {
+      if (commitBinding.realParent && commitBinding.realParent !== targetDir) {
+        throw fileChangedToctouError('目标目录在提交前已变更，已取消写入')
+      }
+      if (commitBinding.realTarget && commitBinding.realTarget !== commitTarget) {
+        throw fileChangedToctouError('目标文件真实路径在提交前已变更，已取消写入')
+      }
+    }
+    if (strictAtomic) {
+      try {
+        doRename(tmp, commitTarget)
+      } catch (renameErr) {
+        throw atomicReplaceFailedError(
+          `受保护写标原子替换失败（已禁止非原子回退）：${renameErr?.message || renameErr}`,
+          renameErr,
+        )
+      }
+      return
     }
     try {
-      fs.renameSync(tmp, filePath)
+      doRename(tmp, commitTarget)
     } catch {
-      fs.copyFileSync(tmp, filePath)
+      fs.copyFileSync(tmp, commitTarget)
       try { fs.unlinkSync(tmp) } catch {}
     }
   } catch (e) {
@@ -909,28 +965,45 @@ function writeExternalLrc(filePath, lyric, options = {}) {
   const text = normalizeLyricText(lyric)
   if (!text) return
   const hasAllowedRoots = options?.allowedRoots !== undefined && options?.allowedRoots !== null
-  if (hasAllowedRoots || options?.rejectSymlink === true) {
+  const guarded = hasAllowedRoots || options?.rejectSymlink === true || options?.expectedIdentity !== undefined
+  if (guarded) {
+    let realParent = ''
     try {
-      const lst = fs.lstatSync(lrcPath)
-      if (lst.isSymbolicLink() || !lst.isFile()) {
-        throw pathForbiddenError('拒绝写入符号链接 .lrc 文件')
-      }
-    } catch (e) {
-      if (e?.code !== 'ENOENT') throw e
+      realParent = fs.realpathSync(path.dirname(lrcPath))
+    } catch {
+      throw pathForbiddenError('无法解析 .lrc 目录真实路径')
     }
     if (hasAllowedRoots) {
       const roots = resolveRealRoots(options.allowedRoots)
       if (!roots.length) throw pathForbiddenError('缺少有效的允许根目录配置')
-      let realParent = ''
-      try {
-        realParent = fs.realpathSync(path.dirname(lrcPath))
-      } catch {
-        throw pathForbiddenError('无法解析 .lrc 目录真实路径')
-      }
       if (!roots.some((root) => isRealPathWithinRoot(realParent, root))) {
         throw pathForbiddenError('.lrc 目标目录超出允许根目录范围')
       }
     }
+    const checkLrcTarget = () => {
+      try {
+        const lst = fs.lstatSync(lrcPath)
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          throw pathForbiddenError('拒绝写入符号链接 .lrc 文件')
+        }
+      } catch (e) {
+        if (e?.code !== 'ENOENT') throw e
+      }
+      const curParent = fs.realpathSync(path.dirname(lrcPath))
+      if (curParent !== realParent) {
+        throw fileChangedToctouError('.lrc 目标目录在写入前已变更')
+      }
+      return { realParent: curParent, realTarget: path.join(curParent, path.basename(lrcPath)) }
+    }
+    checkLrcTarget()
+    atomicReplaceFile(lrcPath, Buffer.from(`${text}\n`, 'utf-8'), {
+      beforeCommit: checkLrcTarget,
+      strictAtomic: true,
+      verifiedDir: realParent,
+      verifiedTarget: path.join(realParent, path.basename(lrcPath)),
+      renameSyncImpl: options?.renameSyncImpl,
+    })
+    return
   }
   fs.writeFileSync(lrcPath, `${text}\n`, 'utf-8')
 }
