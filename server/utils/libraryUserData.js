@@ -187,7 +187,7 @@ export function getLibraryUserData(userId) {
   }
 }
 
-export function setLibraryUserData(userId, {
+function writeUserDataFields(userId, {
   playlists,
   favorites,
   favoriteAlbums,
@@ -196,28 +196,33 @@ export function setLibraryUserData(userId, {
   playStats,
   ratings,
   revision,
-} = {}, { origin = 'user' } = {}) {
-  const shouldEmitFavorites = favorites !== undefined
-    && Boolean(userId)
-    && hasPluginEventListeners('library.favorites.changed')
-  const prevFavorites = shouldEmitFavorites ? readArray(userId, KEYS.favorites) : null
-
+} = {}) {
   if (playlists !== undefined) writeArray(userId, KEYS.playlists, playlists)
   // 跨平台同曲归并，保证 Web / App 写入口径一致
   const nextFavorites = favorites !== undefined ? dedupeSameSongs(favorites) : null
   if (nextFavorites !== null) writeArray(userId, KEYS.favorites, nextFavorites)
   if (favoriteAlbums !== undefined) writeArray(userId, KEYS.favoriteAlbums, favoriteAlbums)
+  if (favoriteArtists !== undefined) writeArray(userId, KEYS.favoriteArtists, favoriteArtists)
+  if (recentPlays !== undefined) writeArray(userId, KEYS.recentPlays, dedupeSameSongs(recentPlays))
+  if (playStats !== undefined) writeArray(userId, KEYS.playStats, dedupeSameSongs(playStats))
+  if (ratings !== undefined) writeArray(userId, KEYS.ratings, normalizeRatings(ratings))
+  if (revision !== undefined) writeNumber(userId, KEYS.revision, revision)
+  return { nextFavorites }
+}
+
+function triggerPostWriteSideEffects(userId, {
+  favoriteArtists,
+  shouldEmitFavorites,
+  prevFavorites,
+  nextFavorites,
+  origin = 'user',
+} = {}) {
   if (favoriteArtists !== undefined) {
-    writeArray(userId, KEYS.favoriteArtists, favoriteArtists)
     // 收藏艺人后后台补专辑数索引（不阻塞写库）
     void import('./artistMetaIndex.js')
       .then((m) => m.enqueueFavoriteArtistsMeta?.(userId, favoriteArtists))
       .catch(() => {})
   }
-  if (recentPlays !== undefined) writeArray(userId, KEYS.recentPlays, dedupeSameSongs(recentPlays))
-  if (playStats !== undefined) writeArray(userId, KEYS.playStats, dedupeSameSongs(playStats))
-  if (ratings !== undefined) writeArray(userId, KEYS.ratings, normalizeRatings(ratings))
-  if (revision !== undefined) writeNumber(userId, KEYS.revision, revision)
 
   if (shouldEmitFavorites && nextFavorites !== null) {
     const { added, removed } = computeFavoritesDiff(prevFavorites || [], nextFavorites)
@@ -231,6 +236,168 @@ export function setLibraryUserData(userId, {
         timestamp: Date.now(),
       })
     }
+  }
+}
+
+export function setLibraryUserData(userId, {
+  playlists,
+  favorites,
+  favoriteAlbums,
+  favoriteArtists,
+  recentPlays,
+  playStats,
+  ratings,
+  revision,
+} = {}, { origin = 'user' } = {}) {
+  const db = getDB()
+  if (!db || !userId) return
+  const shouldEmitFavorites = favorites !== undefined
+    && Boolean(userId)
+    && hasPluginEventListeners('library.favorites.changed')
+
+  const runTx = db.transaction(() => {
+    const prevFavorites = shouldEmitFavorites ? readArray(userId, KEYS.favorites) : null
+    const { nextFavorites } = writeUserDataFields(userId, {
+      playlists,
+      favorites,
+      favoriteAlbums,
+      favoriteArtists,
+      recentPlays,
+      playStats,
+      ratings,
+      revision,
+    })
+    return { prevFavorites, nextFavorites }
+  })
+
+  const { prevFavorites, nextFavorites } = runTx()
+  triggerPostWriteSideEffects(userId, {
+    favoriteArtists,
+    shouldEmitFavorites,
+    prevFavorites,
+    nextFavorites,
+    origin,
+  })
+}
+
+/**
+ * 在同步 SQLite 事务内原子执行 user-data 乐观锁校验、版本推进与写回（LS-R1-P1-6）。
+ * - 携带 baseRevision 且通过 base === serverRev 时，强制推进版本 > serverRev，绝不回写 <= serverRev；
+ * - 若同时附带 revision 且非有限数或 < serverRev，返回 409 REVISION_CONFLICT；
+ * - 仅携带 revision（无 baseRevision）时要求严格大于 serverRev。
+ */
+export function updateLibraryUserDataWithOptimisticLock(userId, {
+  playlists,
+  favorites,
+  favoriteAlbums,
+  favoriteArtists,
+  recentPlays,
+  playStats,
+  ratings,
+  baseRevision,
+  revision,
+} = {}, { origin = 'user' } = {}) {
+  const db = getDB()
+  if (!db || !userId) {
+    throw new Error('无效的数据库或用户上下文')
+  }
+
+  const shouldEmitFavorites = favorites !== undefined
+    && Boolean(userId)
+    && hasPluginEventListeners('library.favorites.changed')
+
+  const runTx = db.transaction(() => {
+    const current = getLibraryUserData(userId)
+    const serverRev = Number(current.revision) || 0
+    const hasBase = baseRevision !== undefined && baseRevision !== null && baseRevision !== ''
+    const hasRev = revision !== undefined && revision !== null && revision !== ''
+
+    if (hasBase) {
+      const base = Number(baseRevision)
+      if (!Number.isFinite(base) || base !== serverRev) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REVISION_CONFLICT',
+          error: 'user-data revision 冲突',
+          serverRevision: serverRev,
+          baseRevision: Number.isFinite(base) ? base : baseRevision,
+          data: current,
+        }
+      }
+      if (hasRev) {
+        const revNum = Number(revision)
+        if (!Number.isFinite(revNum) || revNum < serverRev) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'REVISION_CONFLICT',
+            error: 'user-data revision 冲突（携带的 revision 低于服务端当前 revision）',
+            serverRevision: serverRev,
+            baseRevision: base,
+            clientRevision: Number.isFinite(revNum) ? revNum : revision,
+            data: current,
+          }
+        }
+      }
+    } else if (hasRev) {
+      const nextRev = Number(revision)
+      if (!Number.isFinite(nextRev) || nextRev <= serverRev) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'REVISION_CONFLICT',
+          error: 'user-data revision 冲突（需大于服务端当前 revision）',
+          serverRevision: serverRev,
+          clientRevision: Number.isFinite(nextRev) ? nextRev : revision,
+          data: current,
+        }
+      }
+    }
+
+    const nextRevision = hasBase
+      ? ((hasRev && Number.isFinite(Number(revision)) && Number(revision) > serverRev)
+        ? Number(revision)
+        : serverRev + 1)
+      : (hasRev ? Number(revision) : undefined)
+
+    const prevFavorites = shouldEmitFavorites ? current.favorites : null
+    const { nextFavorites } = writeUserDataFields(userId, {
+      playlists,
+      favorites,
+      favoriteAlbums,
+      favoriteArtists,
+      recentPlays,
+      playStats,
+      ratings,
+      revision: nextRevision,
+    })
+
+    const saved = getLibraryUserData(userId)
+    return {
+      ok: true,
+      revision: saved.revision,
+      data: saved,
+      prevFavorites,
+      nextFavorites,
+    }
+  })
+
+  const outcome = runTx()
+  if (!outcome.ok) return outcome
+
+  triggerPostWriteSideEffects(userId, {
+    favoriteArtists,
+    shouldEmitFavorites,
+    prevFavorites: outcome.prevFavorites,
+    nextFavorites: outcome.nextFavorites,
+    origin,
+  })
+
+  return {
+    ok: true,
+    revision: outcome.revision,
+    data: outcome.data,
   }
 }
 

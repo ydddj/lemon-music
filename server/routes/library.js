@@ -77,6 +77,7 @@ import {
   setCustomPlaylists,
   getLibraryUserData,
   setLibraryUserData,
+  updateLibraryUserDataWithOptimisticLock,
 } from '../utils/libraryUserData.js'
 import {
   getArtistMetaFromIndex,
@@ -1143,53 +1144,31 @@ libraryRouter.put('/user-data', (req, res) => {
       return res.status(400).json({ error: 'playStats 必须是数组' })
     }
 
-    const current = getLibraryUserData(req.user.id)
-    const serverRev = Number(current.revision) || 0
-    const hasBase = baseRevision !== undefined && baseRevision !== null && baseRevision !== ''
-    const hasRev = revision !== undefined && revision !== null && revision !== ''
-
-    if (hasBase) {
-      const base = Number(baseRevision)
-      if (!Number.isFinite(base) || base !== serverRev) {
-        return res.status(409).json({
-          ok: false,
-          error: 'user-data revision 冲突',
-          code: 'REVISION_CONFLICT',
-          serverRevision: serverRev,
-          baseRevision: Number.isFinite(base) ? base : baseRevision,
-          data: current,
-        })
-      }
-    } else if (hasRev) {
-      const nextRev = Number(revision)
-      if (!Number.isFinite(nextRev) || nextRev <= serverRev) {
-        return res.status(409).json({
-          ok: false,
-          error: 'user-data revision 冲突（需大于服务端当前 revision）',
-          code: 'REVISION_CONFLICT',
-          serverRevision: serverRev,
-          clientRevision: Number.isFinite(nextRev) ? nextRev : revision,
-          data: current,
-        })
-      }
-    }
-
-    const nextRevision = hasRev
-      ? Number(revision)
-      : (hasBase ? serverRev + 1 : serverRev)
-
-    setLibraryUserData(req.user.id, {
+    const outcome = updateLibraryUserDataWithOptimisticLock(req.user.id, {
       playlists,
       favorites,
       favoriteAlbums,
       favoriteArtists,
       recentPlays,
       playStats,
-      revision: (hasRev || hasBase) ? nextRevision : undefined,
+      baseRevision,
+      revision,
     }, { origin: 'user' })
-    notifyLibraryUserDataChanged(req.user.id, { revision: (hasRev || hasBase) ? nextRevision : serverRev })
-    const saved = getLibraryUserData(req.user.id)
-    res.json({ ok: true, revision: saved.revision, data: saved })
+
+    if (!outcome.ok) {
+      return res.status(outcome.status || 409).json({
+        ok: false,
+        error: outcome.error,
+        code: outcome.code || 'REVISION_CONFLICT',
+        serverRevision: outcome.serverRevision,
+        ...(outcome.baseRevision !== undefined ? { baseRevision: outcome.baseRevision } : {}),
+        ...(outcome.clientRevision !== undefined ? { clientRevision: outcome.clientRevision } : {}),
+        data: outcome.data,
+      })
+    }
+
+    notifyLibraryUserDataChanged(req.user.id, { revision: outcome.revision })
+    res.json({ ok: true, revision: outcome.revision, data: outcome.data })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }

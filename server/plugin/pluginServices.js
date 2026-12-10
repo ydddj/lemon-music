@@ -3,9 +3,12 @@
  *
  * 权限门控：
  * - library.read     -> checkTrackExistsInLibrary(userId, { name, singer, album })
+ * - library.read     -> probeAudioFile(userId, filePath)
+ * - library.write    -> writeAudioTags(userId, filePath, meta, opts)
  * - download.enqueue -> enqueueDownload(userId, track, opts)
  */
 
+import fs from 'fs'
 import path from 'path'
 import { hasCapability } from './capabilityRegistry.js'
 import { findUserById } from '../utils/auth.js'
@@ -15,6 +18,7 @@ import {
   findExistingSameNameFiles,
   normalizeQualityFloor,
   pickBestExistingFile,
+  probeLocalFileQuality,
 } from '../utils/downloadExist.js'
 import {
   isDownloadAllowedForUser,
@@ -22,6 +26,7 @@ import {
 } from '../utils/downloadPermission.js'
 import {
   getDownloadSavePath,
+  getUserAccessibleRoots,
   isAllowedMediaPath,
   mapToContainerPath,
   resolveDownloadSavePath,
@@ -31,6 +36,7 @@ import { sanitizePathSegment } from '../utils/downloadPath.js'
 import { hasActiveSource } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from '../utils/activeSources.js'
 import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
+import { captureFileIdentity, writeMeta } from '../meta.js'
 
 function permissionError(permission) {
   return Object.assign(new Error(`缺少权限：${permission}`), {
@@ -257,6 +263,73 @@ async function checkExistsForUser(userId, query = {}) {
   }
 }
 
+function pathForbiddenError(message = '无权访问该路径或文件不可用') {
+  return Object.assign(new Error(message), { code: 'PATH_FORBIDDEN' })
+}
+
+function resolveAuthorizedFileForUser(userId, rawFilePath, { allowedRoots } = {}) {
+  const input = typeof rawFilePath === 'string' ? rawFilePath.trim() : ''
+  if (!input || input.includes('\0')) {
+    throw pathForbiddenError()
+  }
+
+  const mapped = mapToContainerPath(input) || input
+  const allowedMapped = isAllowedMediaPath(mapped, { userId })
+  const allowedRaw = allowedMapped ? false : isAllowedMediaPath(input, { userId })
+  if (!allowedMapped && !allowedRaw) {
+    throw pathForbiddenError()
+  }
+
+  const candidate = allowedMapped ? path.resolve(mapped) : path.resolve(input)
+  let realTarget = ''
+  try {
+    realTarget = fs.realpathSync(candidate)
+  } catch {
+    throw pathForbiddenError()
+  }
+
+  const userRoots = getUserAccessibleRoots(userId)
+    .map((r) => {
+      try { return fs.realpathSync(mapToContainerPath(r) || r) } catch { return '' }
+    })
+    .filter(Boolean)
+  if (!userRoots.length || !userRoots.some((root) => isPathInsideDir(realTarget, root))) {
+    throw pathForbiddenError()
+  }
+
+  let effectiveRoots = userRoots
+  if (allowedRoots !== undefined && allowedRoots !== null) {
+    if (!Array.isArray(allowedRoots) || !allowedRoots.length) {
+      throw pathForbiddenError()
+    }
+    const narrowed = []
+    for (const rawRoot of allowedRoots) {
+      const s = typeof rawRoot === 'string' ? rawRoot.trim() : ''
+      if (!s || s.includes('\0')) throw pathForbiddenError()
+      let realRoot = ''
+      try {
+        realRoot = fs.realpathSync(mapToContainerPath(s) || s)
+      } catch {
+        throw pathForbiddenError()
+      }
+      // 插件传入的 allowedRoots 只允许在用户授权根目录之内收窄，严禁越权放宽
+      if (!userRoots.some((ur) => isPathInsideDir(realRoot, ur))) {
+        throw pathForbiddenError()
+      }
+      narrowed.push(realRoot)
+    }
+    if (!narrowed.length || !narrowed.some((root) => isPathInsideDir(realTarget, root))) {
+      throw pathForbiddenError()
+    }
+    effectiveRoots = narrowed
+  }
+
+  return {
+    targetPath: candidate,
+    effectiveRoots,
+  }
+}
+
 /**
  * 构建绑定了权限集的受控服务对象，挂载于 activate(api) 的 api.services。
  * @param {{ pluginId: string, permissions: Set<string>|string[], enqueueImpl?: Function }} params
@@ -273,6 +346,103 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
     }
     const user = requireValidUser(userId)
     return checkExistsForUser(user.id, query)
+  }
+
+  /**
+   * 受控音频实测音质与时长探测（LS-R1-P1-5）：
+   * - 要求 library.read 权限；
+   * - 严格复核 isAllowedMediaPath 与用户/管理员授权根目录，绝不泄露越界路径。
+   */
+  async function probeAudioFile(userId, filePath) {
+    if (!permSet.has('library.read')) {
+      throw permissionError('library.read')
+    }
+    const user = requireValidUser(userId)
+    const { targetPath } = resolveAuthorizedFileForUser(user.id, filePath)
+
+    let lst
+    try {
+      lst = fs.lstatSync(targetPath)
+    } catch {
+      throw pathForbiddenError()
+    }
+    const isSymlink = lst.isSymbolicLink()
+    const identity = (!isSymlink && lst.isFile())
+      ? {
+        dev: Number(lst.dev),
+        ino: Number(lst.ino),
+        size: Number(lst.size),
+        mtimeMs: Number(lst.mtimeMs),
+      }
+      : null
+
+    const probed = await probeLocalFileQuality(targetPath)
+    return {
+      filePath: probed.filePath,
+      fileName: probed.fileName,
+      codec: probed.codec,
+      container: probed.container,
+      format: probed.format,
+      sampleRate: probed.sampleRate,
+      bitsPerSample: probed.bitsPerSample,
+      bitrate: probed.bitrate,
+      duration: probed.duration,
+      lossless: probed.lossless,
+      isVerifiedLossless: Boolean(probed.isVerifiedLossless),
+      isLossless: Boolean(probed.isVerifiedLossless),
+      qualityVerified: Boolean(probed.qualityVerified),
+      verifiedQuality: probed.verifiedQuality,
+      quality: probed.quality,
+      label: probed.label,
+      probeOk: Boolean(probed.probeOk),
+      size: probed.size,
+      isSymlink,
+      identity,
+    }
+  }
+
+  /**
+   * 受控音频内嵌标签写入（LS-R1-P1-3 / LS-R1-P2-4）：
+   * - 要求 library.write 权限；
+   * - 写入前与原子替换提交点双复核：非符号链接、realpath 落于有效允许根目录、文件身份与 expectedIdentity 一致；
+   * - WAV 写入默认 requireVerifiedWavRead: true（损坏/残缺 WAV 拒写），且增量保留未知 ID3 帧。
+   */
+  async function writeAudioTags(userId, filePath, meta, opts = {}) {
+    if (!permSet.has('library.write')) {
+      throw permissionError('library.write')
+    }
+    const user = requireValidUser(userId)
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      throw Object.assign(new Error('缺少有效的标签对象'), { code: 'INVALID_META' })
+    }
+    const { targetPath, effectiveRoots } = resolveAuthorizedFileForUser(user.id, filePath, {
+      allowedRoots: opts?.allowedRoots,
+    })
+
+    let lst
+    try {
+      lst = fs.lstatSync(targetPath)
+    } catch {
+      throw pathForbiddenError()
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw pathForbiddenError('拒绝写入符号链接或非普通文件')
+    }
+
+    const ext = path.extname(targetPath).toLowerCase()
+    await writeMeta(targetPath, ext, meta, {
+      writeExternalLrc: opts?.writeExternalLrc === true,
+      expectedIdentity: opts?.expectedIdentity,
+      allowedRoots: effectiveRoots,
+      requireVerifiedWavRead: opts?.requireVerifiedWavRead !== false,
+      rejectSymlink: true,
+    })
+
+    return {
+      ok: true,
+      filePath: targetPath,
+      identity: captureFileIdentity(targetPath),
+    }
   }
 
   async function enqueueDownload(userId, track, opts = {}) {
@@ -443,6 +613,8 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
 
   return Object.freeze({
     checkTrackExistsInLibrary,
+    probeAudioFile,
+    writeAudioTags,
     enqueueDownload,
   })
 }

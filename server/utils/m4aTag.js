@@ -152,9 +152,9 @@ export function buildM4aFfmpegArgs({
 /**
  * @param {string} filePath
  * @param {object} meta
- * @param {{ decodePicInput?: Function, runFfmpegImpl?: Function, ffmpegBin?: string }} [helpers]
+ * @param {{ decodePicInput?: Function, runFfmpegImpl?: Function, ffmpegBin?: string, beforeCommit?: Function }} [helpers]
  */
-export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegImpl, ffmpegBin } = {}) {
+export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegImpl, ffmpegBin, beforeCommit } = {}) {
   const ffmpeg = ffmpegBin || await assertFfmpegFeatureReady('写入 M4A/MP4 标签')
   const execFfmpeg = runFfmpegImpl || runFfmpeg
   const resolved = path.resolve(filePath)
@@ -238,17 +238,36 @@ export async function writeM4aMeta(filePath, meta, { decodePicInput, runFfmpegIm
     const st = fs.statSync(outFile)
     if (!st.size) throw new Error('写入结果为空，已取消替换以免损坏文件')
 
-    const bak = `${resolved}.lemon-m4a-bak`
+    const dir = path.dirname(resolved)
+    const base = path.basename(resolved)
+    const stagedSameDir = path.join(
+      dir,
+      `.${base}.lemon-m4a-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`,
+    )
     try {
-      fs.copyFileSync(resolved, bak)
-    } catch {}
-    try {
-      fs.copyFileSync(outFile, resolved)
-      try { fs.unlinkSync(bak) } catch {}
-    } catch (e) {
+      fs.copyFileSync(outFile, stagedSameDir)
+      if (typeof beforeCommit === 'function') {
+        beforeCommit()
+      }
       try {
-        if (fs.existsSync(bak)) fs.copyFileSync(bak, resolved)
-      } catch {}
+        fs.renameSync(stagedSameDir, resolved)
+      } catch {
+        const bak = `${resolved}.lemon-m4a-bak`
+        try { fs.copyFileSync(resolved, bak) } catch {}
+        try {
+          fs.copyFileSync(stagedSameDir, resolved)
+          try { fs.unlinkSync(bak) } catch {}
+        } catch (e) {
+          try {
+            if (fs.existsSync(bak)) fs.copyFileSync(bak, resolved)
+          } catch {}
+          throw e
+        } finally {
+          try { fs.unlinkSync(stagedSameDir) } catch {}
+        }
+      }
+    } catch (e) {
+      try { fs.unlinkSync(stagedSameDir) } catch {}
       throw e
     }
   } finally {

@@ -4,36 +4,243 @@ import path from 'path'
 import { detectImageMime } from './utils/fetchPic.js'
 import { prepareFlacEmbedCover } from './utils/subsonicCoverJpeg.js'
 import { normalizeLyricText, pickBestLyricText } from './utils/lyric.js'
-import { writeWavMeta } from './utils/wavTag.js'
+import { writeWavMeta, validateWavStructure } from './utils/wavTag.js'
 import { writeApeMeta } from './utils/apeTag.js'
 import { writeM4aMeta, canWriteM4aExt } from './utils/m4aTag.js'
 import { writeDsfMeta, writeDffMeta } from './utils/dsdTag.js'
 import { joinArtists, normalizeArtistForWrite } from './utils/artistTag.js'
 
+function pathForbiddenError(message = '目标路径无权访问或为不允许的符号链接') {
+  return Object.assign(new Error(message), { code: 'PATH_FORBIDDEN' })
+}
+
+function fileChangedToctouError(message = '目标文件在写入期间已变更，已取消写入') {
+  return Object.assign(new Error(message), { code: 'FILE_CHANGED_TOCTOU' })
+}
+
+function isRealPathWithinRoot(realTarget, realRoot) {
+  if (!realTarget || !realRoot) return false
+  if (process.platform === 'win32') {
+    const tLow = realTarget.toLowerCase()
+    const rLow = realRoot.toLowerCase()
+    if (tLow === rLow) return true
+    const prefix = rLow.endsWith(path.sep) ? rLow : `${rLow}${path.sep}`
+    return tLow.startsWith(prefix)
+  }
+  if (realTarget === realRoot) return true
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`
+  return realTarget.startsWith(prefix)
+}
+
+function resolveRealRoots(allowedRoots) {
+  if (!Array.isArray(allowedRoots) || !allowedRoots.length) return []
+  const out = []
+  const seen = new Set()
+  for (const raw of allowedRoots) {
+    const s = String(raw || '').trim()
+    if (!s || s.includes('\0')) continue
+    let realRoot = ''
+    try {
+      realRoot = fs.realpathSync(s)
+    } catch {
+      continue
+    }
+    if (realRoot && !seen.has(realRoot)) {
+      seen.add(realRoot)
+      out.push(realRoot)
+    }
+  }
+  return out
+}
+
 /**
- * @param {{ writeExternalLrc?: boolean }} [options]
- * writeExternalLrc 默认 true：内嵌歌词同时写同名 .lrc（标签编辑备用）。
- * 下载流程应传 false，改由 isDownloadLrc 单独控制是否落盘 .lrc。
+ * 采集普通文件稳定身份（lstat，不跟随符号链接），供写标提交点 TOCTOU 复核使用（LS-R1-P1-3）。
  */
-export async function writeMeta(filePath, ext, meta, options = {}) {
-  if (ext === '.mp3') await Promise.resolve(writeMp3Meta(filePath, meta))
-  else if (ext === '.flac') await writeFlacMeta(filePath, meta)
-  else if (ext === '.wav') {
-    await writeWavMeta(filePath, meta, { decodePicInput, atomicReplaceFile })
+export function captureFileIdentity(filePath) {
+  if (!filePath || typeof filePath !== 'string' || filePath.includes('\0')) {
+    throw pathForbiddenError('无效的文件路径')
+  }
+  let lst
+  try {
+    lst = fs.lstatSync(filePath)
+  } catch (e) {
+    if (e?.code === 'ENOENT') throw fileChangedToctouError('目标文件不存在')
+    throw pathForbiddenError('无法读取目标文件状态')
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw pathForbiddenError('拒绝操作符号链接或非普通文件')
+  }
+  return {
+    dev: Number(lst.dev),
+    ino: Number(lst.ino),
+    size: Number(lst.size),
+    mtimeMs: Number(lst.mtimeMs),
+  }
+}
+
+/**
+ * 写入前与原子替换提交点复核目标文件绑定（LS-R1-P1-3）：
+ * - 非符号链接（lstat）且为普通文件；
+ * - 若传入 allowedRoots，realpath（文件本身与父目录）必须落于允许根目录之内；
+ * - 若传入 expectedIdentity，dev/ino/size/mtimeMs 必须与实测一致，否则抛 FILE_CHANGED_TOCTOU。
+ */
+export function assertWriteTargetBinding(filePath, options = {}) {
+  if (!filePath || typeof filePath !== 'string' || filePath.includes('\0')) {
+    throw pathForbiddenError('无效的文件路径')
+  }
+  const hasExpectedIdentity = options.expectedIdentity !== undefined && options.expectedIdentity !== null
+  const hasAllowedRoots = options.allowedRoots !== undefined && options.allowedRoots !== null
+  const rejectSymlink = options.rejectSymlink === true || hasExpectedIdentity || hasAllowedRoots
+  if (!rejectSymlink) return null
+
+  let lst
+  try {
+    lst = fs.lstatSync(filePath)
+  } catch (e) {
+    if (hasExpectedIdentity && e?.code === 'ENOENT') {
+      throw fileChangedToctouError('目标文件在写入期间已移除')
+    }
+    throw pathForbiddenError('目标文件不可访问')
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw pathForbiddenError('拒绝写入符号链接或非普通文件')
+  }
+
+  if (hasAllowedRoots) {
+    const roots = resolveRealRoots(options.allowedRoots)
+    if (!roots.length) {
+      throw pathForbiddenError('缺少有效的允许根目录配置')
+    }
+    let realTarget = ''
+    let realParent = ''
+    try {
+      realTarget = fs.realpathSync(filePath)
+      realParent = fs.realpathSync(path.dirname(filePath))
+    } catch {
+      throw pathForbiddenError('无法解析目标文件真实路径')
+    }
+    const insideAllowed = roots.some(
+      (root) => isRealPathWithinRoot(realTarget, root) && isRealPathWithinRoot(realParent, root),
+    )
+    if (!insideAllowed) {
+      throw pathForbiddenError('目标文件超出允许根目录范围')
+    }
+  }
+
+  if (hasExpectedIdentity) {
+    const exp = options.expectedIdentity
+    if (!exp || typeof exp !== 'object') {
+      throw fileChangedToctouError('无效的 expectedIdentity 绑定参数')
+    }
+    const checks = []
+    if (exp.dev !== undefined && exp.dev !== null) {
+      const n = Number(exp.dev)
+      if (!Number.isFinite(n)) throw fileChangedToctouError('expectedIdentity.dev 无效')
+      checks.push(Number(lst.dev) === n)
+    }
+    if (exp.ino !== undefined && exp.ino !== null) {
+      const n = Number(exp.ino)
+      if (!Number.isFinite(n)) throw fileChangedToctouError('expectedIdentity.ino 无效')
+      checks.push(Number(lst.ino) === n)
+    }
+    if (exp.size !== undefined && exp.size !== null) {
+      const n = Number(exp.size)
+      if (!Number.isFinite(n)) throw fileChangedToctouError('expectedIdentity.size 无效')
+      checks.push(Number(lst.size) === n)
+    }
+    if (exp.mtimeMs !== undefined && exp.mtimeMs !== null) {
+      const n = Number(exp.mtimeMs)
+      if (!Number.isFinite(n)) throw fileChangedToctouError('expectedIdentity.mtimeMs 无效')
+      checks.push(Math.abs(Number(lst.mtimeMs) - n) <= 1)
+    }
+    if (!checks.length || checks.some((ok) => !ok)) {
+      throw fileChangedToctouError('目标文件身份与预期不一致（FILE_CHANGED_TOCTOU）')
+    }
+  }
+
+  return {
+    dev: Number(lst.dev),
+    ino: Number(lst.ino),
+    size: Number(lst.size),
+    mtimeMs: Number(lst.mtimeMs),
+  }
+}
+
+/**
+ * 写入音频内嵌标签，兼容两种签名：
+ * - writeMeta(filePath, ext, meta, options)
+ * - writeMeta(filePath, meta, options)
+ *
+ * @param {string} filePath
+ * @param {string|object} extOrMeta
+ * @param {object} [metaOrOptions]
+ * @param {{
+ *   writeExternalLrc?: boolean,
+ *   expectedIdentity?: { dev?: number, ino?: number, size?: number, mtimeMs?: number },
+ *   allowedRoots?: string[],
+ *   requireVerifiedWavRead?: boolean,
+ *   rejectSymlink?: boolean,
+ * }} [maybeOptions]
+ */
+export async function writeMeta(filePath, extOrMeta, metaOrOptions = {}, maybeOptions = {}) {
+  let ext = ''
+  let meta = {}
+  let options = {}
+  if (typeof extOrMeta === 'string') {
+    ext = extOrMeta.trim().toLowerCase()
+    meta = metaOrOptions || {}
+    options = maybeOptions || {}
+  } else {
+    ext = path.extname(String(filePath || '')).toLowerCase()
+    meta = extOrMeta || {}
+    options = metaOrOptions || {}
+  }
+  if (!ext) ext = path.extname(String(filePath || '')).toLowerCase()
+  if (ext && !ext.startsWith('.')) ext = `.${ext}`
+
+  const hasGuard = Boolean(
+    options.expectedIdentity !== undefined
+    || options.allowedRoots !== undefined
+    || options.rejectSymlink === true,
+  )
+  const runGuard = () => {
+    if (hasGuard) assertWriteTargetBinding(filePath, options)
+  }
+
+  // 写入前首检（非符号链接 / 允许根目录 / 预期文件身份）
+  runGuard()
+
+  const guardedReplace = (targetPath, buffer) => atomicReplaceFile(targetPath, buffer, {
+    beforeCommit: runGuard,
+  })
+
+  if (ext === '.mp3') {
+    await Promise.resolve(writeMp3Meta(filePath, meta, { atomicReplace: guardedReplace }))
+  } else if (ext === '.flac') {
+    await writeFlacMeta(filePath, meta, { atomicReplace: guardedReplace })
+  } else if (ext === '.wav') {
+    await writeWavMeta(filePath, meta, {
+      decodePicInput,
+      atomicReplaceFile: guardedReplace,
+      requireVerifiedWavRead: options.requireVerifiedWavRead === true,
+    })
   } else if (ext === '.ape') {
-    await writeApeMeta(filePath, meta, { decodePicInput, atomicReplaceFile })
+    await writeApeMeta(filePath, meta, { decodePicInput, atomicReplaceFile: guardedReplace })
   } else if (ext === '.dsf') {
-    await writeDsfMeta(filePath, meta, { decodePicInput, atomicReplaceFile })
+    await writeDsfMeta(filePath, meta, { decodePicInput, atomicReplaceFile: guardedReplace })
   } else if (ext === '.dff') {
-    await writeDffMeta(filePath, meta, { decodePicInput, atomicReplaceFile })
+    await writeDffMeta(filePath, meta, { decodePicInput, atomicReplaceFile: guardedReplace })
   } else if (canWriteM4aExt(ext)) {
-    await writeM4aMeta(filePath, meta, { decodePicInput })
+    await writeM4aMeta(filePath, meta, {
+      decodePicInput,
+      beforeCommit: runGuard,
+    })
   } else {
     throw new Error(`暂不支持 ${ext} 格式写入标签`)
   }
   // 各格式内嵌歌词可能被截断；同名 .lrc 作为可靠旁路（可关闭）
   if (options.writeExternalLrc !== false && meta?.lyric != null) {
-    writeExternalLrc(filePath, meta.lyric)
+    writeExternalLrc(filePath, meta.lyric, options)
   }
 }
 
@@ -73,11 +280,11 @@ function pickPreservedMp3Tags(prev = {}) {
   return out
 }
 
-function writeMp3Meta(filePath, meta) {
-  // 先读旧标签再整表重写：NodeID3.write 遇重复帧时易追加，导致 TIT2/TPE1 双份
-  // （NodeID3 读到第一帧正确值，music-metadata 读到最后一帧乱码）
+function writeMp3Meta(filePath, meta, { atomicReplace = atomicReplaceFile } = {}) {
+  // 先读旧标签再在内存整表重写后原子替换：避免原地 removeTags/write 竞争且支持提交点 TOCTOU 复核
+  const rawBuf = fs.readFileSync(filePath)
   let prev = {}
-  try { prev = NodeID3.read(filePath) || {} } catch { prev = {} }
+  try { prev = NodeID3.read(rawBuf) || {} } catch { prev = {} }
   const tags = pickPreservedMp3Tags(prev)
 
   if (meta.title != null) tags.title = meta.title
@@ -114,12 +321,16 @@ function writeMp3Meta(filePath, meta) {
     }
   }
 
-  try { NodeID3.removeTags(filePath) } catch {}
-  const ok = NodeID3.write(tags, filePath)
-  if (!ok) throw new Error(typeof ok === 'object' ? JSON.stringify(ok) : 'MP3 标签写入失败')
+  const cleanBuf = NodeID3.removeTagsFromBuffer(rawBuf)
+  const audioBody = Buffer.isBuffer(cleanBuf) ? cleanBuf : rawBuf
+  const nextBuf = NodeID3.write(tags, audioBody)
+  if (!Buffer.isBuffer(nextBuf)) {
+    throw new Error(typeof nextBuf === 'object' ? JSON.stringify(nextBuf) : 'MP3 标签写入失败')
+  }
+  atomicReplace(filePath, nextBuf)
 }
 
-async function writeFlacMeta(filePath, meta) {
+async function writeFlacMeta(filePath, meta, { atomicReplace = atomicReplaceFile } = {}) {
   const data = fs.readFileSync(filePath)
   if (data.slice(0, 4).toString() !== 'fLaC') throw new Error('不是有效的 FLAC 文件')
 
@@ -187,7 +398,7 @@ async function writeFlacMeta(filePath, meta) {
   }
 
   const newFile = rebuildFlacBlocks(parsed, comments, picEmbed, { clearPic })
-  atomicReplaceFile(filePath, newFile)
+  atomicReplace(filePath, newFile)
 }
 
 /** Vorbis 注释：多值字段展开为多条 KEY=value */
@@ -207,13 +418,19 @@ function vorbisTagsToComments(tags) {
   return comments
 }
 
-/** 先写临时文件再替换，避免写入中断导致 FLAC 损坏；跨盘时回退为 copy */
-function atomicReplaceFile(filePath, buffer) {
+/** 先写临时文件再替换，避免写入中断导致音频损坏；支持提交点 beforeCommit 强复核；跨盘时回退为 copy */
+function atomicReplaceFile(filePath, buffer, { beforeCommit } = {}) {
   const dir = path.dirname(filePath)
   const base = path.basename(filePath)
-  const tmp = path.join(dir, `.${base}.lemon-tag-${process.pid}-${Date.now()}.tmp`)
+  const tmp = path.join(
+    dir,
+    `.${base}.lemon-tag-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`,
+  )
   try {
     fs.writeFileSync(tmp, buffer)
+    if (typeof beforeCommit === 'function') {
+      beforeCommit()
+    }
     try {
       fs.renameSync(tmp, filePath)
     } catch {
@@ -686,11 +903,35 @@ function readExternalLrc(filePath) {
 }
 
 /** 写入同名 .lrc，避免 ID3 USLT 容量/编码截断导致歌词残缺 */
-function writeExternalLrc(filePath, lyric) {
+function writeExternalLrc(filePath, lyric, options = {}) {
   const lrcPath = externalLrcPath(filePath)
   if (!lrcPath) return
   const text = normalizeLyricText(lyric)
   if (!text) return
+  const hasAllowedRoots = options?.allowedRoots !== undefined && options?.allowedRoots !== null
+  if (hasAllowedRoots || options?.rejectSymlink === true) {
+    try {
+      const lst = fs.lstatSync(lrcPath)
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw pathForbiddenError('拒绝写入符号链接 .lrc 文件')
+      }
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw e
+    }
+    if (hasAllowedRoots) {
+      const roots = resolveRealRoots(options.allowedRoots)
+      if (!roots.length) throw pathForbiddenError('缺少有效的允许根目录配置')
+      let realParent = ''
+      try {
+        realParent = fs.realpathSync(path.dirname(lrcPath))
+      } catch {
+        throw pathForbiddenError('无法解析 .lrc 目录真实路径')
+      }
+      if (!roots.some((root) => isRealPathWithinRoot(realParent, root))) {
+        throw pathForbiddenError('.lrc 目标目录超出允许根目录范围')
+      }
+    }
+  }
   fs.writeFileSync(lrcPath, `${text}\n`, 'utf-8')
 }
 
@@ -1015,6 +1256,12 @@ async function readMetaCore(filePath, { lite = false } = {}) {
   if (ext === '.mp3' || ext === '.flac') {
     native = readNativeTags(filePath)
     base = mergeNativeMeta(base, native, { lite })
+  } else if (ext === '.wav') {
+    // LS-R1-P2-4：WAV 读取/结构校验失败时稳定返回 probeOk: false（避免仅凭 container='WAVE' 误报可读）
+    const wavCheck = validateWavStructure(filePath)
+    if (!wavCheck.ok || !metadata || (Number(base.sampleRate) <= 0 && Number(base.bitrate) <= 0 && !base.codec)) {
+      base.probeOk = false
+    }
   }
 
   await resolveEmbeddedAssets(base, filePath, metadata, { lite })
