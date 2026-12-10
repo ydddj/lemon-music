@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { readMetaLite } from '../meta.js'
+import { probeAudioFormatFromFd } from '../meta.js'
 import { QUALITY_LADDER, qualityLabel, qualityRank } from './downloadQuality.js'
 import { resolveDownloadGroupDir } from './downloadPath.js'
 import { getDownloadSavePath, getUserAccessibleRoots } from './filePaths.js'
@@ -327,8 +327,8 @@ export function evaluateVerifiedQualityFloor(probedFile, floor = '') {
   }
 }
 
-export async function probeLocalFileQuality(filePath, { throwOnChange = false } = {}) {
-  const empty = {
+function buildEmptyProbeResult(filePath = '', size = 0) {
+  return {
     filePath,
     fileName: path.basename(filePath || ''),
     quality: '',
@@ -345,45 +345,36 @@ export async function probeLocalFileQuality(filePath, { throwOnChange = false } 
     qualityVerified: false,
     verifiedQuality: '',
     isVerifiedLossless: false,
-    size: 0,
+    size,
   }
-  if (!filePath) return empty
-  let preStat
-  try {
-    preStat = fs.statSync(filePath, { bigint: true })
-    empty.size = Number(preStat.size) || 0
-  } catch {
-    return empty
+}
+
+/**
+ * 基于已打开的只读文件句柄 fd 探测音频音质与时长（LH15-R2-P1-2）：
+ * - 全程仅消费调用方传入的 fd，绝不按路径重新打开文件，也不关闭外部 fd；
+ * - filePath 仅用作扩展名提示与展示文件名。
+ */
+export async function probeLocalFileQualityFromFd(fd, filePath = '', { size } = {}) {
+  const safePath = String(filePath || '')
+  let effectiveSize = Number(size)
+  if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
+    try {
+      effectiveSize = Number(fs.fstatSync(fd).size) || 0
+    } catch {
+      return buildEmptyProbeResult(safePath, 0)
+    }
   }
+  const empty = buildEmptyProbeResult(safePath, effectiveSize)
+  if (typeof fd !== 'number' || fd < 0) return empty
 
   try {
-    const meta = await readMetaLite(filePath)
-    let postStat = null
-    try {
-      postStat = fs.statSync(filePath, { bigint: true })
-    } catch {
-      postStat = null
-    }
-    const changed = !postStat
-      || postStat.dev !== preStat.dev
-      || postStat.ino !== preStat.ino
-      || postStat.size !== preStat.size
-      || postStat.mtimeNs !== preStat.mtimeNs
-      || postStat.ctimeNs !== preStat.ctimeNs
-    if (changed) {
-      if (throwOnChange) {
-        throw Object.assign(new Error('目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）'), {
-          code: 'FILE_CHANGED_TOCTOU',
-        })
-      }
-      return empty
-    }
-    const inferred = inferQualityFromAudioMeta(meta, filePath)
+    const meta = await probeAudioFormatFromFd(fd, safePath, { size: effectiveSize })
+    const inferred = inferQualityFromAudioMeta(meta, safePath)
     const verified = inferVerifiedAudioQuality(meta)
-    const ext = path.extname(filePath).slice(1).toLowerCase()
+    const ext = path.extname(safePath).slice(1).toLowerCase()
     return {
-      filePath,
-      fileName: path.basename(filePath),
+      filePath: safePath,
+      fileName: path.basename(safePath),
       quality: meta?.probeOk === true ? inferred.quality : '',
       label: inferred.label || qualityLabel(inferred.quality) || (ext ? ext.toUpperCase() : '未知音质'),
       bitrate: meta.bitrate || 0,
@@ -398,8 +389,64 @@ export async function probeLocalFileQuality(filePath, { throwOnChange = false } 
       qualityVerified: verified.qualityVerified,
       verifiedQuality: verified.verifiedQuality,
       isVerifiedLossless: verified.isLossless,
-      size: empty.size,
+      size: effectiveSize,
     }
+  } catch {
+    const ext = path.extname(safePath).slice(1).toLowerCase()
+    return {
+      ...empty,
+      label: ext ? ext.toUpperCase() : '未知音质',
+      format: ext,
+    }
+  }
+}
+
+export async function probeLocalFileQuality(filePath, { throwOnChange = false } = {}) {
+  const empty = buildEmptyProbeResult(filePath, 0)
+  if (!filePath) return empty
+  let fd = null
+  let preStat = null
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY)
+    preStat = fs.fstatSync(fd, { bigint: true })
+    empty.size = Number(preStat.size) || 0
+  } catch {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
+    }
+    return empty
+  }
+
+  try {
+    const result = await probeLocalFileQualityFromFd(fd, filePath, { size: empty.size })
+    let postStat = null
+    let postFstat = null
+    try {
+      postStat = fs.statSync(filePath, { bigint: true })
+      postFstat = fs.fstatSync(fd, { bigint: true })
+    } catch {
+      postStat = null
+      postFstat = null
+    }
+    const changed = !postStat
+      || !postFstat
+      || postStat.dev !== preStat.dev
+      || postStat.ino !== preStat.ino
+      || postStat.size !== preStat.size
+      || postStat.mtimeNs !== preStat.mtimeNs
+      || postStat.ctimeNs !== preStat.ctimeNs
+      || postFstat.size !== preStat.size
+      || postFstat.mtimeNs !== preStat.mtimeNs
+      || postFstat.ctimeNs !== preStat.ctimeNs
+    if (changed) {
+      if (throwOnChange) {
+        throw Object.assign(new Error('目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）'), {
+          code: 'FILE_CHANGED_TOCTOU',
+        })
+      }
+      return empty
+    }
+    return result
   } catch (err) {
     if (throwOnChange && err?.code === 'FILE_CHANGED_TOCTOU') {
       throw err
@@ -409,6 +456,10 @@ export async function probeLocalFileQuality(filePath, { throwOnChange = false } 
       ...empty,
       label: ext ? ext.toUpperCase() : '未知音质',
       format: ext,
+    }
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
     }
   }
 }

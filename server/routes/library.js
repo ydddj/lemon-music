@@ -76,6 +76,7 @@ import {
   getCustomPlaylists,
   setCustomPlaylists,
   getLibraryUserData,
+  parseSafeUserDataRevision,
   setLibraryUserData,
   updateLibraryUserDataWithOptimisticLock,
 } from '../utils/libraryUserData.js'
@@ -1094,9 +1095,9 @@ libraryRouter.get('/user-data', (req, res) => {
     res.setHeader('Cache-Control', 'private, no-cache')
 
     const sinceRaw = req.query.sinceRevision
-    const since = sinceRaw !== undefined && sinceRaw !== '' ? Number(sinceRaw) : NaN
+    const since = sinceRaw !== undefined && sinceRaw !== '' ? parseSafeUserDataRevision(sinceRaw) : null
     const inm = String(req.headers['if-none-match'] || '').trim()
-    if ((Number.isFinite(since) && since === rev) || (inm && inm === etag)) {
+    if ((since !== null && since === rev) || (inm && inm === etag)) {
       if (inm && inm === etag) return res.status(304).end()
       return res.json({ ok: true, unchanged: true, revision: rev })
     }

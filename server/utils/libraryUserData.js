@@ -1,3 +1,4 @@
+import crypto from 'crypto'
 import { getDB } from '../db.js'
 import { dedupeSameSongs, songDupKey } from './sameSong.js'
 import {
@@ -116,8 +117,11 @@ const KEYS = {
 
 /** 安全非负整数版本上限（严格小于 Number.MAX_SAFE_INTEGER，避免 2^53 处 serverRev + 1 === serverRev） */
 export const MAX_USER_DATA_REVISION = Number.MAX_SAFE_INTEGER - 1
-/** 客户端显式提交 revision 允许上限（保留安全递增余量，防止单次跳变耗尽版本空间） */
+/** 客户端显式单次跳变 revision 允许上限（保留安全递增余量，防止单次跳变耗尽版本空间） */
 const MAX_CLIENT_USER_DATA_REVISION = MAX_USER_DATA_REVISION - 1024
+/** 历史越界/损坏库值迁移的新非零安全基线范围（严格与旧 baseRevision=0 及常见低版本区分，且留足递增空间） */
+const CORRUPTED_REVISION_MIGRATION_BASE = 1_000_000_000_000_000
+const CORRUPTED_REVISION_MIGRATION_SPAN = 1_000_000_000
 
 /**
  * 严格解析安全非负整数 revision（拒收越界/浮点/负数/非数字/布尔等脏输入）。
@@ -140,25 +144,42 @@ export function parseSafeUserDataRevision(raw, { max = MAX_USER_DATA_REVISION } 
 }
 
 /**
- * 读取已持久化 revision，并为历史越界/触顶脏值提供确定性安全收敛路径：
- * - 合法可递增区间：[0, MAX_USER_DATA_REVISION - 1]（确保 serverRev + 1 <= MAX_USER_DATA_REVISION < MAX_SAFE_INTEGER）；
- * - 越界/损坏/触顶历史值：确定性收敛为 0（outOfRange: true），使 GET/PUT 均获得一致安全基线并在下次写入时永久修复。
+ * 读取已持久化 revision（读写统一闭区间 [0, MAX_USER_DATA_REVISION]）：
+ * - 合法安全整数 [0, MAX_USER_DATA_REVISION]（含恰好达上限 MAX_USER_DATA_REVISION）：原样返回，绝不重置为 0；
+ * - 历史真正越界/损坏值（> MAX_USER_DATA_REVISION、负数、浮点、非法文本等）：
+ *   通过 CAS 条件更新原子落盘为全新非零安全基线（[1e15 + 1, 1e15 + 1e9]），使新旧版本严格可区分，
+ *   绝不允许旧客户端持 baseRevision=0 静默覆盖。
  */
 function readStoredRevisionInfo(userId) {
   const db = getDB()
-  if (!db || !userId) return { revision: 0, outOfRange: false }
+  if (!db || !userId) return { revision: 0, migrated: false, corrupted: false }
   try {
     const row = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
     if (!row || row.value === null || row.value === undefined || String(row.value).trim() === '') {
-      return { revision: 0, outOfRange: false }
+      return { revision: 0, migrated: false, corrupted: false }
     }
-    const parsed = parseSafeUserDataRevision(row.value, { max: MAX_USER_DATA_REVISION - 1 })
-    if (parsed === null) {
-      return { revision: 0, outOfRange: true }
+    const parsed = parseSafeUserDataRevision(row.value, { max: MAX_USER_DATA_REVISION })
+    if (parsed !== null) {
+      return { revision: parsed, migrated: false, corrupted: false }
     }
-    return { revision: parsed, outOfRange: false }
+
+    // 历史损坏/真正越界值：原子 CAS 迁移至独立非零安全基线，与旧 baseRevision=0 彻底隔离
+    const candidate = CORRUPTED_REVISION_MIGRATION_BASE + crypto.randomInt(1, CORRUPTED_REVISION_MIGRATION_SPAN)
+    const res = db.prepare(
+      'UPDATE user_settings SET value = ? WHERE user_id = ? AND key = ? AND value = ?',
+    ).run(String(candidate), userId, KEYS.revision, row.value)
+    if (res.changes === 1) {
+      return { revision: candidate, migrated: true, corrupted: false }
+    }
+    // 并发场景下另一请求已抢先完成迁移，回读其合法基线
+    const after = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?').get(userId, KEYS.revision)
+    const parsedAfter = after ? parseSafeUserDataRevision(after.value, { max: MAX_USER_DATA_REVISION }) : null
+    if (parsedAfter !== null) {
+      return { revision: parsedAfter, migrated: false, corrupted: false }
+    }
+    return { revision: null, migrated: false, corrupted: true }
   } catch {
-    return { revision: 0, outOfRange: false }
+    return { revision: null, migrated: false, corrupted: true }
   }
 }
 
@@ -217,7 +238,7 @@ function normalizeRatings(list = []) {
   return out
 }
 
-export function getLibraryUserData(userId) {
+function readUserDataFields(userId, revision) {
   return {
     playlists: readArray(userId, KEYS.playlists),
     favorites: readArray(userId, KEYS.favorites),
@@ -226,8 +247,18 @@ export function getLibraryUserData(userId) {
     recentPlays: readArray(userId, KEYS.recentPlays),
     playStats: readArray(userId, KEYS.playStats),
     ratings: normalizeRatings(readArray(userId, KEYS.ratings)),
-    revision: readStoredRevisionInfo(userId).revision,
+    revision,
   }
+}
+
+export function getLibraryUserData(userId) {
+  const revInfo = readStoredRevisionInfo(userId)
+  if (revInfo.corrupted || revInfo.revision === null) {
+    throw Object.assign(new Error('user-data revision 状态损坏且无法迁移'), {
+      code: 'REVISION_CORRUPTED',
+    })
+  }
+  return readUserDataFields(userId, revInfo.revision)
 }
 
 function writeUserDataFields(userId, {
@@ -351,17 +382,25 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
 
   const runTx = db.transaction(() => {
     const revInfo = readStoredRevisionInfo(userId)
-    const serverRev = revInfo.revision
-    const current = {
-      ...getLibraryUserData(userId),
-      revision: serverRev,
+    if (revInfo.corrupted || revInfo.revision === null) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'REVISION_CORRUPTED',
+        error: 'user-data revision 状态异常，已拒绝覆盖',
+        serverRevision: null,
+        data: readUserDataFields(userId, null),
+      }
     }
+    const serverRev = revInfo.revision
+    const current = readUserDataFields(userId, serverRev)
     const hasBase = baseRevision !== undefined && baseRevision !== null && baseRevision !== ''
     const hasRev = revision !== undefined && revision !== null && revision !== ''
     let parsedClientRev = null
+    let base = null
 
     if (hasBase) {
-      const base = parseSafeUserDataRevision(baseRevision, { max: MAX_USER_DATA_REVISION - 1 })
+      base = parseSafeUserDataRevision(baseRevision, { max: MAX_USER_DATA_REVISION })
       if (base === null || base !== serverRev) {
         return {
           ok: false,
@@ -375,22 +414,44 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
           data: current,
         }
       }
+    }
+
+    // 读写统一闭区间 [0, MAX_USER_DATA_REVISION]：一旦触顶即停止推进，所有后续写入 fail-closed 返 409
+    if (serverRev >= MAX_USER_DATA_REVISION) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'REVISION_LIMIT_REACHED',
+        error: 'user-data revision 已达安全上限，已停止推进',
+        serverRevision: serverRev,
+        ...(hasBase ? { baseRevision: base } : {}),
+        ...(hasRev ? { clientRevision: revision } : {}),
+        data: current,
+      }
+    }
+
+    if (hasBase) {
       if (hasRev) {
-        parsedClientRev = parseSafeUserDataRevision(revision, { max: MAX_CLIENT_USER_DATA_REVISION })
-        if (parsedClientRev === null || parsedClientRev < serverRev) {
+        const rawClientRev = parseSafeUserDataRevision(revision, { max: MAX_USER_DATA_REVISION })
+        if (
+          rawClientRev === null
+          || rawClientRev < serverRev
+          || (rawClientRev > serverRev && rawClientRev > MAX_CLIENT_USER_DATA_REVISION)
+        ) {
           return {
             ok: false,
             status: 409,
             code: 'REVISION_CONFLICT',
-            error: parsedClientRev === null
+            error: rawClientRev === null || (rawClientRev > serverRev && rawClientRev > MAX_CLIENT_USER_DATA_REVISION)
               ? 'user-data revision 超出安全非负整数范围'
               : 'user-data revision 冲突（携带的 revision 低于服务端当前 revision）',
             serverRevision: serverRev,
             baseRevision: base,
-            clientRevision: parsedClientRev !== null ? parsedClientRev : revision,
+            clientRevision: rawClientRev !== null ? rawClientRev : revision,
             data: current,
           }
         }
+        parsedClientRev = rawClientRev
       }
     } else if (hasRev) {
       parsedClientRev = parseSafeUserDataRevision(revision, { max: MAX_CLIENT_USER_DATA_REVISION })
@@ -415,7 +476,7 @@ export function updateLibraryUserDataWithOptimisticLock(userId, {
         : serverRev + 1)
       : (hasRev
         ? parsedClientRev
-        : (revInfo.outOfRange ? serverRev + 1 : undefined))
+        : (revInfo.migrated ? serverRev + 1 : undefined))
 
     if (nextRevision !== undefined) {
       if (

@@ -1236,6 +1236,153 @@ async function parseFileWithRetry(filePath, options = {}, retries = 2) {
   throw lastErr
 }
 
+function readFdExactAsync(fd, uint8Array, offset, length, position) {
+  return new Promise((resolve, reject) => {
+    let totalRead = 0
+    const step = () => {
+      if (totalRead >= length) {
+        resolve({ bytesRead: totalRead, buffer: uint8Array })
+        return
+      }
+      fs.read(fd, uint8Array, offset + totalRead, length - totalRead, position + totalRead, (err, bytesRead) => {
+        if (err) {
+          reject(err)
+          return
+        }
+        if (bytesRead <= 0) {
+          resolve({ bytesRead: totalRead, buffer: uint8Array })
+          return
+        }
+        totalRead += bytesRead
+        if (totalRead >= length) {
+          resolve({ bytesRead: totalRead, buffer: uint8Array })
+        } else {
+          step()
+        }
+      })
+    }
+    step()
+  })
+}
+
+async function parseFromFdOnce(fd, filePath, options = {}, { size } = {}) {
+  const fileInfo = {
+    path: String(filePath || ''),
+    ...(Number.isFinite(Number(size)) && Number(size) >= 0 ? { size: Number(size) } : {}),
+  }
+  const mm = await import('music-metadata')
+  let FileTokenizer = null
+  try {
+    const strtok = await import('strtok3')
+    FileTokenizer = strtok.FileTokenizer || null
+  } catch {
+    FileTokenizer = null
+  }
+
+  // 优先基于已打开 fd 构造支持随机访问的只读 Tokenizer（不关闭调用方 fd，全程零按路径重开）
+  if (typeof FileTokenizer === 'function' && typeof mm.parseFromTokenizer === 'function') {
+    const nonClosingFdHandle = {
+      read(uint8Array, offset, length, position) {
+        return readFdExactAsync(fd, uint8Array, offset, length, position)
+      },
+      close() {
+        return Promise.resolve()
+      },
+    }
+    const tokenizer = new FileTokenizer(nonClosingFdHandle, { fileInfo })
+    try {
+      return await mm.parseFromTokenizer(tokenizer, options)
+    } finally {
+      try { await tokenizer.close() } catch {}
+    }
+  }
+
+  // 兜底：基于同一 fd 创建 autoClose: false 读取流交由 parseStream（仍绝不按路径重开）
+  const stream = fs.createReadStream(null, { fd, autoClose: false, start: 0 })
+  try {
+    return await mm.parseStream(stream, fileInfo, options)
+  } finally {
+    try { stream.destroy() } catch {}
+  }
+}
+
+async function parseFromFdWithRetry(fd, filePath, options = {}, { size, retries = 2 } = {}) {
+  let lastErr = null
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await parseFromFdOnce(fd, filePath, options, { size })
+    } catch (e) {
+      lastErr = e
+      if (attempt < retries) {
+        await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)))
+      }
+    }
+  }
+  throw lastErr
+}
+
+/**
+ * 基于已打开的只读文件句柄 fd 探测音频编码、采样率、位深、码率与时长（LH15-R2-P1-2）：
+ * - 全程仅读取调用方提供的 fd 字节，绝不按 filePath 重新打开文件，也不读取 .lrc / 封面 / 原生文本标签；
+ * - filePath 仅用作扩展名提示与 format 兜底名称；
+ * - 对 WAV 复用同一 fd 执行严格结构校验，防止截断/损坏 WAV 误报 probeOk: true。
+ */
+export async function probeAudioFormatFromFd(fd, filePath = '', { size } = {}) {
+  const safePath = String(filePath || '')
+  const ext = safePath.match(/\.[^.]+$/)?.[0]?.toLowerCase() || ''
+  let effectiveSize = Number(size)
+  if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
+    effectiveSize = Number(fs.fstatSync(fd).size) || 0
+  }
+
+  const base = {
+    duration: 0,
+    bitrate: 0,
+    sampleRate: 0,
+    bitsPerSample: 0,
+    format: formatFromPath(safePath, ''),
+    codec: '',
+    container: '',
+    lossless: null,
+    probeOk: false,
+  }
+
+  let metadata = null
+  try {
+    metadata = await parseFromFdWithRetry(fd, safePath, {
+      skipCovers: true,
+      duration: true,
+    }, { size: effectiveSize })
+    if (metadata?.format) {
+      base.duration = Number(metadata.format.duration) || 0
+      base.bitrate = Number(metadata.format.bitrate) || 0
+      base.sampleRate = Number(metadata.format.sampleRate) || 0
+      base.bitsPerSample = Number(metadata.format.bitsPerSample) || 0
+      base.format = formatFromPath(safePath, metadata.format.container)
+      base.codec = String(metadata.format.codec || '').trim()
+      base.container = String(metadata.format.container || '').trim()
+      base.lossless = typeof metadata.format.lossless === 'boolean' ? metadata.format.lossless : null
+      base.probeOk = Boolean(
+        metadata.format.codec
+        || metadata.format.container
+        || Number(metadata.format.sampleRate) > 0
+        || Number(metadata.format.bitrate) > 0,
+      )
+    }
+  } catch {
+    // 探测失败时保持 probeOk: false
+  }
+
+  if (ext === '.wav') {
+    const wavCheck = validateWavStructure({ fd })
+    if (!wavCheck.ok || !metadata || (Number(base.sampleRate) <= 0 && Number(base.bitrate) <= 0 && !base.codec)) {
+      base.probeOk = false
+    }
+  }
+
+  return base
+}
+
 function buildMetaFromParsed(metadata, filePath, { includeContent = false } = {}) {
   const lyric = includeContent ? extractLyricText(metadata, filePath) : ''
   const { pictureBase64, pictureMime } = includeContent ? extractPicture(metadata) : { pictureBase64: '', pictureMime: '' }

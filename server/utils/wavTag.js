@@ -283,28 +283,42 @@ function inspectInfoListBody(body) {
 }
 
 /**
- * 轻量校验 WAV 文件（或 Buffer）RIFF / fmt / data / LIST INFO / id3 结构完整性。
- * 传文件路径时仅跳读 chunk header 与元数据块，不把整块 PCM data 读入内存。
+ * 轻量校验 WAV 文件（路径、Buffer 或已打开只读 fd）RIFF / fmt / data / LIST INFO / id3 结构完整性。
+ * 传路径或 fd 时仅跳读 chunk header 与元数据块，不把整块 PCM data 读入内存；传入外部 fd 时绝不按路径重开或关闭该句柄。
  */
-export function validateWavStructure(filePathOrBuffer) {
-  const isBuf = Buffer.isBuffer(filePathOrBuffer)
-  let fd = null
+export function validateWavStructure(filePathOrBufferOrFd) {
+  const isBuf = Buffer.isBuffer(filePathOrBufferOrFd)
+  const externalFd = typeof filePathOrBufferOrFd === 'number'
+    ? filePathOrBufferOrFd
+    : (filePathOrBufferOrFd && typeof filePathOrBufferOrFd === 'object' && typeof filePathOrBufferOrFd.fd === 'number'
+      ? filePathOrBufferOrFd.fd
+      : null)
+  let ownedFd = null
+  let activeFd = externalFd
   try {
     let totalSize = 0
     const readRange = (offset, length) => {
       if (isBuf) {
-        return filePathOrBuffer.subarray(offset, offset + length)
+        return filePathOrBufferOrFd.subarray(offset, offset + length)
       }
       const buf = Buffer.alloc(length)
-      const bytesRead = fs.readSync(fd, buf, 0, length, offset)
-      return buf.subarray(0, bytesRead)
+      let totalRead = 0
+      while (totalRead < length) {
+        const bytesRead = fs.readSync(activeFd, buf, totalRead, length - totalRead, offset + totalRead)
+        if (bytesRead <= 0) break
+        totalRead += bytesRead
+      }
+      return buf.subarray(0, totalRead)
     }
 
     if (isBuf) {
-      totalSize = filePathOrBuffer.length
+      totalSize = filePathOrBufferOrFd.length
+    } else if (externalFd !== null) {
+      totalSize = fs.fstatSync(externalFd).size
     } else {
-      fd = fs.openSync(filePathOrBuffer, 'r')
-      totalSize = fs.fstatSync(fd).size
+      ownedFd = fs.openSync(filePathOrBufferOrFd, 'r')
+      activeFd = ownedFd
+      totalSize = fs.fstatSync(ownedFd).size
     }
 
     if (totalSize < 12) {
@@ -409,8 +423,8 @@ export function validateWavStructure(filePathOrBuffer) {
   } catch (e) {
     return { ok: false, error: e?.message || 'WAV 结构读取失败' }
   } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd) } catch {}
+    if (ownedFd !== null) {
+      try { fs.closeSync(ownedFd) } catch {}
     }
   }
 }

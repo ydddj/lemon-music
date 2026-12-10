@@ -18,7 +18,7 @@ import {
   findExistingSameNameFiles,
   normalizeQualityFloor,
   pickBestExistingFile,
-  probeLocalFileQuality,
+  probeLocalFileQualityFromFd,
 } from '../utils/downloadExist.js'
 import {
   isDownloadAllowedForUser,
@@ -345,7 +345,7 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl, probe
     : new Set(Array.isArray(permissions) ? permissions.map(String) : [])
   const runProbeFile = typeof probeFileImpl === 'function'
     ? probeFileImpl
-    : (fp) => probeLocalFileQuality(fp, { throwOnChange: true })
+    : ({ fd, filePath: realTarget, size }) => probeLocalFileQualityFromFd(fd, realTarget, { size })
 
   async function checkTrackExistsInLibrary(userId, query = {}) {
     if (!permSet.has('library.read')) {
@@ -406,7 +406,12 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl, probe
         mtimeMs: Number(preBinding.mtimeMs),
       }
 
-      const probed = await runProbeFile(preBinding.realTarget)
+      const probed = await runProbeFile({
+        fd,
+        filePath: preBinding.realTarget,
+        targetPath,
+        size: identity.size,
+      })
 
       // 探测完成后、返回结果前强复核：根目录 / 非软链 / 真实路径 / 句柄与路径纳秒级身份完全一致
       const postBinding = assertWriteTargetBinding(targetPath, {

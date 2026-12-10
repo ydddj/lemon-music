@@ -32,7 +32,11 @@ const {
   addPersonalMusicPath,
   removePersonalMusicPath,
 } = await import('./filePaths.js')
-const { getLibraryUserData, setLibraryUserData } = await import('./libraryUserData.js')
+const {
+  getLibraryUserData,
+  setLibraryUserData,
+  MAX_USER_DATA_REVISION,
+} = await import('./libraryUserData.js')
 const { libraryRouter } = await import('../routes/library.js')
 const { requireAuth } = await import('../middleware/auth.js')
 const {
@@ -40,10 +44,11 @@ const {
   readMetaLite,
   writeMeta,
   captureFileIdentity,
+  probeAudioFormatFromFd,
 } = await import('../meta.js')
 const { parseId3v2RawFrames, validateWavStructure, convertId3v2FrameVersion } = await import('./wavTag.js')
 const { writeM4aMeta } = await import('./m4aTag.js')
-const { probeLocalFileQuality } = await import('./downloadExist.js')
+const { probeLocalFileQuality, probeLocalFileQualityFromFd } = await import('./downloadExist.js')
 const { createPluginServices } = await import('../plugin/pluginServices.js')
 
 addMusicPath(musicDir)
@@ -687,25 +692,66 @@ test('LH15-R1-P1-1: 受保护写标（通用 + M4A）renameSync 失败直接 fai
   assert.deepEqual(leftoversM4a, [], 'M4A 失败后不得遗留暂存文件或 .bak')
 })
 
-test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地改写、删除或换为软链时均 fail-closed 拒返回', async () => {
-  // 1) 探测期间路径被原子替换为另一文件（inode 变化）-> FILE_CHANGED_TOCTOU
+test('LH15-R1/R2-P1-2: probeAudioFile 全程直接消费已授权 O_NOFOLLOW fd（零按路径重开），并在替换/改写/删除/软链时 fail-closed 拒返回', async () => {
+  // 0) 机制证明：打开 fd 后立即删除/替换原路径，底层 probeLocalFileQualityFromFd 与 probeAudioFormatFromFd 仍准确解析原 fd 字节（证明绝不按路径重开）
+  const unlinkFlacPath = path.join(musicDir, 'probe-fd-only-unlinked.flac')
+  fs.writeFileSync(unlinkFlacPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 205 }))
+  const flacFd = fs.openSync(unlinkFlacPath, fs.constants.O_RDONLY)
+  try {
+    // 彻底删除原路径，并在同路径放一个截然不同的 44.1kHz/16bit 文件
+    fs.unlinkSync(unlinkFlacPath)
+    fs.writeFileSync(unlinkFlacPath, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 45 }))
+    const fdOnlyProbed = await probeLocalFileQualityFromFd(flacFd, unlinkFlacPath)
+    assert.equal(fdOnlyProbed.probeOk, true)
+    assert.equal(fdOnlyProbed.sampleRate, 96000, '必须从原 fd 读取 96000Hz，绝不能按路径重开读到替换后的 44100Hz')
+    assert.equal(fdOnlyProbed.bitsPerSample, 24)
+    assert.equal(fdOnlyProbed.verifiedQuality, 'hires')
+    assert.ok(Math.abs(fdOnlyProbed.duration - 205) <= 1)
+  } finally {
+    fs.closeSync(flacFd)
+  }
+
+  // WAV 同样脱离路径纯 fd 校验与解析（含删除原路径后 validateWavStructure({ fd })）
+  const unlinkWavPath = path.join(musicDir, 'probe-fd-only-unlinked.wav')
+  fs.writeFileSync(unlinkWavPath, makeWavFileBuffer({ sampleRate: 48000, bitsPerSample: 24, durationSec: 3 }))
+  const wavFd = fs.openSync(unlinkWavPath, fs.constants.O_RDONLY)
+  try {
+    fs.unlinkSync(unlinkWavPath)
+    const wavFmt = await probeAudioFormatFromFd(wavFd, unlinkWavPath)
+    assert.equal(wavFmt.probeOk, true, '删除路径后 WAV 仍须经由同一 fd 通过结构校验与格式解析')
+    assert.equal(wavFmt.sampleRate, 48000)
+    assert.equal(wavFmt.bitsPerSample, 24)
+    assert.ok(wavFmt.duration >= 2.5 && wavFmt.duration <= 3.5)
+  } finally {
+    fs.closeSync(wavFd)
+  }
+
+  // 1) 探测开始后先替换磁盘路径再经由已打开 ctx.fd 解析：验证解析读取的是原 fd 字节，且返回前复核截停抛 FILE_CHANGED_TOCTOU
   const replacePath = path.join(musicDir, 'probe-toctou-replace.flac')
   fs.writeFileSync(replacePath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 200 }))
+  let observedFd = null
+  let observedFromFd = null
   const swapSvc = createPluginServices({
     pluginId: 'test.probe.toctou',
     permissions: new Set(['library.read']),
-    probeFileImpl: async (fp) => {
-      const res = await probeLocalFileQuality(fp)
+    probeFileImpl: async (ctx) => {
+      observedFd = ctx.fd
+      // 模拟在打开 fd 之后、解析之前路径已被并发替换为完全不同的低音质文件
       const tmp = path.join(musicDir, 'probe-swap-new.tmp')
       fs.writeFileSync(tmp, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 60 }))
       fs.renameSync(tmp, replacePath)
-      return res
+      // 底层解析器消费已授权 fd，读到的必须是原 96kHz/24bit 文件字节
+      observedFromFd = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, { size: ctx.size })
+      return observedFromFd
     },
   })
   await assert.rejects(
     () => swapSvc.probeAudioFile(adminUser.id, replacePath),
     (err) => err?.code === 'FILE_CHANGED_TOCTOU',
   )
+  assert.equal(typeof observedFd, 'number', 'probeFileImpl 必须收到已打开的 fd 句柄')
+  assert.equal(observedFromFd?.sampleRate, 96000, '即使路径已被替换，fd 解析消费的仍是原授权句柄字节')
+  assert.equal(observedFromFd?.bitsPerSample, 24)
 
   // 2) 探测期间文件被原地覆盖改写（同 inode，内容/大小/时间变更）-> FILE_CHANGED_TOCTOU
   const modifyPath = path.join(musicDir, 'probe-toctou-modify.flac')
@@ -713,8 +759,8 @@ test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地
   const modSvc = createPluginServices({
     pluginId: 'test.probe.mod',
     permissions: new Set(['library.read']),
-    probeFileImpl: async (fp) => {
-      const res = await probeLocalFileQuality(fp)
+    probeFileImpl: async (ctx) => {
+      const res = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, { size: ctx.size })
       fs.writeFileSync(modifyPath, makeValidFlacBuffer({ sampleRate: 44100, bitsPerSample: 16, durationSec: 90, totalBytes: 65 * 1024 }))
       return res
     },
@@ -724,7 +770,25 @@ test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地
     (err) => err?.code === 'FILE_CHANGED_TOCTOU',
   )
 
-  // 3) 探测期间目标被替换为指向库外的符号链接 -> PATH_FORBIDDEN 且零路径泄露
+  // 3) 探测期间文件被删除（unlink）-> FILE_CHANGED_TOCTOU
+  const delPath = path.join(musicDir, 'probe-toctou-delete.flac')
+  fs.writeFileSync(delPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 170 }))
+  const delSvc = createPluginServices({
+    pluginId: 'test.probe.del',
+    permissions: new Set(['library.read']),
+    probeFileImpl: async (ctx) => {
+      fs.unlinkSync(delPath)
+      const res = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, { size: ctx.size })
+      assert.equal(res.sampleRate, 96000, '路径删除后仍应仅通过 fd 读取字节')
+      return res
+    },
+  })
+  await assert.rejects(
+    () => delSvc.probeAudioFile(adminUser.id, delPath),
+    (err) => err?.code === 'FILE_CHANGED_TOCTOU',
+  )
+
+  // 4) 探测期间目标被替换为指向库外的符号链接 -> PATH_FORBIDDEN 且零路径泄露
   const symSwapPath = path.join(musicDir, 'probe-toctou-symlink.flac')
   fs.writeFileSync(symSwapPath, makeValidFlacBuffer({ sampleRate: 96000, bitsPerSample: 24, durationSec: 150 }))
   const outsideSecret = path.join(outsideDir, 'probe-secret-target.flac')
@@ -732,8 +796,8 @@ test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地
   const symSvc = createPluginServices({
     pluginId: 'test.probe.sym',
     permissions: new Set(['library.read']),
-    probeFileImpl: async (fp) => {
-      const res = await probeLocalFileQuality(fp)
+    probeFileImpl: async (ctx) => {
+      const res = await probeLocalFileQualityFromFd(ctx.fd, ctx.filePath, { size: ctx.size })
       fs.unlinkSync(symSwapPath)
       fs.symlinkSync(outsideSecret, symSwapPath)
       return res
@@ -744,7 +808,7 @@ test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地
     (err) => err?.code === 'PATH_FORBIDDEN' && !String(err.message).includes(outsideDir),
   )
 
-  // 4) 库内软链直接调用 probeAudioFile -> fail-closed 抛 PATH_FORBIDDEN
+  // 5) 库内软链直接调用 probeAudioFile -> fail-closed 抛 PATH_FORBIDDEN
   const normalTarget = path.join(musicDir, 'probe-normal-target.flac')
   fs.writeFileSync(normalTarget, makeValidFlacBuffer())
   const inRootLink = path.join(musicDir, 'probe-inroot-link.flac')
@@ -756,7 +820,7 @@ test('LH15-R1-P1-2: probeAudioFile 在异步探测期间文件被替换、原地
   )
 })
 
-test('LH15-R1-P1-3: user-data 乐观锁拒收 2^53/MAX_SAFE_INTEGER 越界版本，并确定性恢复历史越界库值', async () => {
+test('LH15-R1/R2-P1-1: user-data 读写统一闭区间 [0, MAX_USER_DATA_REVISION]，触顶原样读取并停止推进，历史损坏值迁移防旧 baseRevision=0 覆盖', async () => {
   setLibraryUserData(adminUser.id, {
     playlists: [{ id: 'pl-safe', name: '安全基线歌单', tracks: [] }],
     revision: 12,
@@ -783,59 +847,135 @@ test('LH15-R1-P1-3: user-data 乐观锁拒收 2^53/MAX_SAFE_INTEGER 越界版本
   }
   assert.equal(getLibraryUserData(adminUser.id).revision, 12, '越界请求不得篡改服务端 revision')
 
-  // 2) 模拟数据库已存历史越界值（2^53 / MAX_SAFE_INTEGER / 触顶值 / 脏文本）-> 确定性收敛至 0 并在下次写入自愈递增
+  // 2) LH15-R2-P1-1 核心回归：从 MAX_USER_DATA_REVISION - 1 推进到 MAX_USER_DATA_REVISION
+  const beforeCeiling = MAX_USER_DATA_REVISION - 1 // 9007199254740989
+  setLibraryUserData(adminUser.id, {
+    playlists: [{ id: 'pl-pre-max', name: '触顶前歌单', tracks: [] }],
+    revision: beforeCeiling,
+  })
+  assert.equal(getLibraryUserData(adminUser.id).revision, beforeCeiling)
+
+  const reachCeiling = await putUserData({
+    playlists: [{ id: 'pl-at-max', name: '恰好触顶歌单', tracks: [] }],
+    baseRevision: beforeCeiling,
+    revision: beforeCeiling,
+  })
+  assert.equal(reachCeiling.status, 200, '从 MAX_USER_DATA_REVISION - 1 推进到 MAX_USER_DATA_REVISION 必须成功')
+  assert.equal(reachCeiling.json.revision, MAX_USER_DATA_REVISION)
+
+  // 写入 MAX_USER_DATA_REVISION 后，后续 GET 必须原样返回 MAX_USER_DATA_REVISION，绝不重置为 0
+  const getAtCeilingRes = await fetch(`${baseUrl}/api/library/user-data`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  })
+  const getAtCeilingJson = await getAtCeilingRes.json()
+  assert.equal(getAtCeilingRes.status, 200)
+  assert.equal(getAtCeilingJson.data.revision, MAX_USER_DATA_REVISION)
+  assert.equal(getAtCeilingJson.data.playlists[0].id, 'pl-at-max')
+  assert.equal(getLibraryUserData(adminUser.id).revision, MAX_USER_DATA_REVISION)
+
+  // 旧客户端持 baseRevision=0 提交 -> 必须返回 409 REVISION_CONFLICT，绝不可覆盖刚保存的触顶歌单
+  const staleZeroAtCeiling = await putUserData({
+    playlists: [{ id: 'pl-stale-zero', name: '旧0覆盖', tracks: [] }],
+    baseRevision: 0,
+  })
+  assert.equal(staleZeroAtCeiling.status, 409)
+  assert.equal(staleZeroAtCeiling.json.code, 'REVISION_CONFLICT')
+  assert.equal(staleZeroAtCeiling.json.serverRevision, MAX_USER_DATA_REVISION)
+
+  // 持最新 baseRevision=MAX_USER_DATA_REVISION 继续推进 -> fail-closed 返回 409 REVISION_LIMIT_REACHED
+  const pushPastCeiling = await putUserData({
+    playlists: [{ id: 'pl-over-max', name: '越顶写入', tracks: [] }],
+    baseRevision: MAX_USER_DATA_REVISION,
+  })
+  assert.equal(pushPastCeiling.status, 409)
+  assert.equal(pushPastCeiling.json.code, 'REVISION_LIMIT_REACHED')
+  assert.equal(pushPastCeiling.json.serverRevision, MAX_USER_DATA_REVISION)
+
+  // 无 baseRevision 裸 PUT 触顶时同样停止推进返 409
+  const bareAtCeiling = await putUserData({
+    playlists: [{ id: 'pl-bare-over', name: '裸写越顶', tracks: [] }],
+  })
+  assert.equal(bareAtCeiling.status, 409)
+  assert.equal(bareAtCeiling.json.code, 'REVISION_LIMIT_REACHED')
+  assert.equal(bareAtCeiling.json.serverRevision, MAX_USER_DATA_REVISION)
+
+  // 确认触顶歌单与版本完好无损
+  const afterCeilingBlocks = getLibraryUserData(adminUser.id)
+  assert.equal(afterCeilingBlocks.revision, MAX_USER_DATA_REVISION)
+  assert.equal(afterCeilingBlocks.playlists[0].id, 'pl-at-max')
+
+  // 3) 历史真正越界/损坏库值（2^53 / MAX_SAFE_INTEGER / 科学计数 / 负数 / 脏文本）：
+  // 迁移到可区分的非零安全基线，旧客户端持 baseRevision=0 绝不可静默覆盖
   const db = getDB()
   for (const poisonedValue of [
     String(2 ** 53),
     String(Number.MAX_SAFE_INTEGER),
-    String(Number.MAX_SAFE_INTEGER - 1),
     '1e+30',
     '-99',
     'corrupted-rev',
   ]) {
+    setLibraryUserData(adminUser.id, {
+      playlists: [{ id: `pl-keep-${poisonedValue}`, name: '待保护歌单', tracks: [] }],
+      revision: 1,
+    })
     db.prepare(`
       INSERT INTO user_settings (user_id, key, value) VALUES (?, 'library.userDataRevision', ?)
       ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value
     `).run(adminUser.id, poisonedValue)
 
+    // 未先 GET 的旧客户端直接带 baseRevision=0 试图覆盖 -> 必须 409 且绝不覆盖原歌单
+    const staleZeroOnCorrupt = await putUserData({
+      playlists: [{ id: 'pl-overwrite-attempt', name: '恶意或陈旧0覆盖', tracks: [] }],
+      baseRevision: 0,
+    })
+    assert.equal(staleZeroOnCorrupt.status, 409, `损坏库值 ${poisonedValue} 绝不允许旧 baseRevision=0 静默覆盖`)
+    assert.equal(staleZeroOnCorrupt.json.code, 'REVISION_CONFLICT')
+    const migratedRev = staleZeroOnCorrupt.json.serverRevision
+    assert.ok(
+      Number.isSafeInteger(migratedRev) && migratedRev > 0 && migratedRev < MAX_USER_DATA_REVISION,
+      `迁移基线必须为严格非零安全整数，实际=${migratedRev}`,
+    )
+
+    // 随后 GET 必须稳定读出同一持久化迁移基线，且原歌单毫发无损
     const getRes = await fetch(`${baseUrl}/api/library/user-data`, {
       headers: { Authorization: `Bearer ${adminToken}` },
     })
     const getJson = await getRes.json()
     assert.equal(getRes.status, 200)
-    assert.equal(getJson.data.revision, 0, `脏库值 ${poisonedValue} 应确定性收敛为安全基线 0`)
+    assert.equal(getJson.data.revision, migratedRev)
+    assert.equal(getJson.data.playlists[0].id, `pl-keep-${poisonedValue}`)
 
-    // 旧客户端若携带越界 baseRevision 提交 -> 409 并返回安全基线 0
+    // 旧客户端携带越界 baseRevision 提交 -> 409 并返回迁移基线
     const staleOutOfRange = await putUserData({
       playlists: [{ id: 'pl-stale', name: '越界基线', tracks: [] }],
       baseRevision: 2 ** 53,
     })
     assert.equal(staleOutOfRange.status, 409)
-    assert.equal(staleOutOfRange.json.serverRevision, 0)
+    assert.equal(staleOutOfRange.json.serverRevision, migratedRev)
 
-    // 双客户端基于收敛基线 baseRevision=0 并发提交 -> 1 成功推进至 1，1 冲突 409
+    // 双客户端基于新拉取的 migratedRev 并发提交 -> 1 成功推进至 migratedRev + 1，1 冲突 409
     const [r1, r2] = await Promise.all([
-      putUserData({ playlists: [{ id: 'pl-heal-1', name: '恢复写1', tracks: [] }], baseRevision: 0 }),
-      putUserData({ playlists: [{ id: 'pl-heal-2', name: '恢复写2', tracks: [] }], baseRevision: 0 }),
+      putUserData({ playlists: [{ id: 'pl-heal-1', name: '恢复写1', tracks: [] }], baseRevision: migratedRev }),
+      putUserData({ playlists: [{ id: 'pl-heal-2', name: '恢复写2', tracks: [] }], baseRevision: migratedRev }),
     ])
     const okList = [r1, r2].filter((r) => r.status === 200)
     const conflictList = [r1, r2].filter((r) => r.status === 409)
     assert.equal(okList.length, 1, `脏库值 ${poisonedValue} 恢复并发应仅成功 1 笔`)
     assert.equal(conflictList.length, 1, `脏库值 ${poisonedValue} 恢复并发后到者必得 409`)
-    assert.equal(okList[0].json.revision, 1)
-    assert.equal(conflictList[0].json.serverRevision, 1)
+    assert.equal(okList[0].json.revision, migratedRev + 1)
+    assert.equal(conflictList[0].json.serverRevision, migratedRev + 1)
 
-    // 确认 SQLite 已被永久自愈为 '1'，且继续严格递增到 2
+    // 确认 SQLite 已被永久自愈为 migratedRev + 1，且继续严格递增到 migratedRev + 2
     const rawRow = db.prepare('SELECT value FROM user_settings WHERE user_id = ? AND key = ?')
       .get(adminUser.id, 'library.userDataRevision')
-    assert.equal(rawRow.value, '1')
+    assert.equal(rawRow.value, String(migratedRev + 1))
 
     const nextWrite = await putUserData({
       playlists: [{ id: 'pl-heal-next', name: '继续推进', tracks: [] }],
-      baseRevision: 1,
+      baseRevision: migratedRev + 1,
     })
     assert.equal(nextWrite.status, 200)
-    assert.equal(nextWrite.json.revision, 2)
+    assert.equal(nextWrite.json.revision, migratedRev + 2)
   }
 })
 
