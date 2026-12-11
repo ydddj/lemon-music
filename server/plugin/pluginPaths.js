@@ -21,10 +21,16 @@ export function getPluginStatePath() {
   return path.join(getConfigRoot(), 'plugins-state.json')
 }
 
-export function getPluginInstallDir(pluginId) {
+/** 插件 id：正向前缀字符集，拒绝路径分隔与穿越 */
+export function assertPluginId(pluginId) {
   const id = String(pluginId || '').trim()
-  if (!id || id.includes('..') || id.includes('/') || id.includes('\\')) {
+  if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes('..')) {
     throw Object.assign(new Error('非法插件 id'), { code: 'INVALID_PLUGIN_ID' })
   }
+  return id
+}
+
+export function getPluginInstallDir(pluginId) {
+  const id = assertPluginId(pluginId)
   return path.join(getInstalledPluginsRoot(), id)
 }

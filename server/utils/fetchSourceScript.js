@@ -209,8 +209,9 @@ function isRetriableFetchError(err) {
 }
 
 async function fetchOnce(url) {
-  const resp = await needle('get', url, null, {
-    follow_max: 5,
+  const { assertPublicHttpUrl, safeNeedleGet } = await import('./safeHttpUrl.js')
+  await assertPublicHttpUrl(url)
+  const resp = await safeNeedleGet(url, {
     open_timeout: 12000,
     response_timeout: 18000,
     read_timeout: 18000,

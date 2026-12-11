@@ -246,13 +246,16 @@ export function setLibraryTrackTotal(count) {
 
 export async function fetchLibraryArtists(api, params = {}) {
   const res = await api.library.artists(params)
+  const total = Number(res.total) || 0
   return {
     items: (res.data || []).map((a) => ({
       ...a,
       cover: a.coverPath ? localCoverUrl(a.coverPath) : (a.cover || ''),
       tracks: [],
     })),
-    total: Number(res.total) || 0,
+    total,
+    totalAll: res.totalAll != null ? Number(res.totalAll) || 0 : total,
+    initialCounts: res.initialCounts && typeof res.initialCounts === 'object' ? res.initialCounts : {},
     page: Number(res.page) || 1,
     limit: Number(res.limit) || 48,
   }

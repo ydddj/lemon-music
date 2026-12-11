@@ -3,14 +3,61 @@
     <div class="login-card card">
       <div class="login-brand">
         <img :src="APP_ICON_URL" alt="柠檬音乐" class="login-logo" />
-        <h1>登录柠檬音乐</h1>
+        <h1>{{ defaultAdminPending ? '初始化创建管理员账户' : '登录柠檬音乐' }}</h1>
         <p class="login-sub">{{ defaultHint }}</p>
       </div>
 
-      <form class="login-form" @submit.prevent="submitLogin">
+      <!-- 首次安装：直接创建管理员，不再引导默认账号登录 -->
+      <form v-if="defaultAdminPending" class="login-form" @submit.prevent="submitBootstrap">
+        <label class="field">
+          <span>管理员账号</span>
+          <input
+            v-model="username"
+            type="text"
+            autocomplete="username"
+            placeholder="字母和数字，至少 2 位"
+            required
+          />
+        </label>
+        <label class="field">
+          <span>显示名称</span>
+          <input v-model="displayName" type="text" autocomplete="name" placeholder="管理员（可选）" />
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input
+            v-model="password"
+            type="password"
+            autocomplete="new-password"
+            placeholder="字母、数字、符号，至少 6 位"
+            required
+          />
+        </label>
+        <label class="field">
+          <span>确认密码</span>
+          <input
+            v-model="confirmPassword"
+            type="password"
+            autocomplete="new-password"
+            placeholder="再次输入密码"
+            required
+          />
+        </label>
+        <label class="remember">
+          <input v-model="remember" type="checkbox" />
+          <span>保持登录（30 天）</span>
+        </label>
+        <p class="field-hint">账号仅支持字母和数字；密码支持字母、数字与常见符号。两次密码须一致。</p>
+        <p v-if="error" class="login-error">{{ error }}</p>
+        <button class="btn-primary login-btn" type="submit" :disabled="loading">
+          {{ loading ? '创建中…' : '创建并进入' }}
+        </button>
+      </form>
+
+      <form v-else class="login-form" @submit.prevent="submitLogin">
         <label class="field">
           <span>用户名</span>
-          <input v-model="username" type="text" autocomplete="username" :placeholder="defaultAdminPending ? 'admin123' : '用户名'" required />
+          <input v-model="username" type="text" autocomplete="username" placeholder="用户名" required />
         </label>
         <label class="field">
           <span class="field-label-row">
@@ -47,7 +94,7 @@
             <h3>先分清两套账号</h3>
             <ul>
               <li><b>飞牛系统账号</b>：登录飞牛网页 / SSH 用的，一般是装 NAS 时设的管理员。</li>
-              <li><b>柠檬音乐账号</b>：登录本页用的。首次默认多为 <code>admin123</code>，你改过用户名就要用新名字。</li>
+              <li><b>柠檬音乐账号</b>：登录本页用的（首次安装时你自己创建的管理员账号）。</li>
             </ul>
             <p>下面命令里的「用户名 / 新密码」指的是<b>柠檬音乐账号</b>；SSH 登录用的是<b>飞牛系统账号</b>。</p>
           </section>
@@ -128,7 +175,7 @@ npm run auth:reset-password -- 用户名 新密码</pre>
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { login } from '../utils/auth.js'
+import { login, setAuthSession } from '../utils/auth.js'
 import { api } from '../api.js'
 import { APP_ICON_URL } from '../utils/appIcon.js'
 
@@ -136,7 +183,9 @@ const route = useRoute()
 const router = useRouter()
 
 const username = ref('')
+const displayName = ref('管理员')
 const password = ref('')
+const confirmPassword = ref('')
 const remember = ref(true)
 const loading = ref(false)
 const error = ref('')
@@ -145,17 +194,51 @@ const showForgot = ref(false)
 
 const defaultHint = computed(() => (
   defaultAdminPending.value
-    ? '首次安装默认账号密码均为 admin123，登录后请立即修改。'
+    ? '首次安装请创建管理员账号与密码，创建完成后即可进入应用。'
     : '请输入用户名和密码。'
 ))
+
+function validateAdminForm() {
+  const name = username.value.trim()
+  if (name.length < 2) return '用户名至少 2 个字符'
+  if (!/^[a-zA-Z0-9]+$/.test(name)) return '用户名仅支持字母和数字'
+  if (password.value.length < 6) return '密码至少 6 个字符'
+  if (/\s/.test(password.value)) return '密码不能包含空格'
+  if (!/^[A-Za-z0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]+$/.test(password.value)) {
+    return '密码仅支持字母、数字和常见符号'
+  }
+  if (password.value !== confirmPassword.value) return '两次输入的密码不一致'
+  return ''
+}
 
 onMounted(async () => {
   try {
     const data = await api.auth.status()
     defaultAdminPending.value = Boolean(data?.defaultAdminPending)
-    if (defaultAdminPending.value && !username.value) username.value = 'admin123'
   } catch {}
 })
+
+async function submitBootstrap() {
+  error.value = validateAdminForm()
+  if (error.value) return
+  loading.value = true
+  try {
+    const res = await api.auth.bootstrapAdmin({
+      username: username.value.trim(),
+      displayName: displayName.value.trim() || username.value.trim(),
+      password: password.value,
+      confirmPassword: confirmPassword.value,
+      remember: remember.value,
+    })
+    if (res?.token) setAuthSession(res.token, res.user)
+    const redirect = String(route.query.redirect || '').trim()
+    router.replace(redirect && redirect.startsWith('/') ? redirect : '/library')
+  } catch (e) {
+    error.value = e.message || '创建失败'
+  } finally {
+    loading.value = false
+  }
+}
 
 async function submitLogin() {
   error.value = ''
@@ -218,125 +301,50 @@ async function submitLogin() {
   font-weight: 500;
   line-height: 1.2;
   cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
-.forgot-link:hover { opacity: 0.85; }
-
+.forgot-link:hover { text-decoration: underline; }
 .modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  background: rgba(0, 0, 0, 0.55);
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
   box-sizing: border-box;
 }
 .modal-card {
-  width: 100%;
-  max-width: 560px;
-  max-height: min(88vh, 720px);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-lg, 14px);
-  background: var(--bg-card, var(--bg-elevated, #3e3429));
-  border: 1px solid var(--border);
+  width: min(560px, 100%);
+  max-height: min(86vh, 860px);
+  overflow: auto;
+  background: var(--bg-elevated, var(--bg));
+  border-radius: 14px;
   box-shadow: var(--shadow);
-  overflow: hidden;
+  border: 1px solid var(--border);
 }
 .modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 18px 12px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 16px 18px 8px;
+  position: sticky; top: 0; background: inherit; z-index: 1;
 }
-.modal-head h2 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-}
+.modal-head h2 { margin: 0; font-size: 18px; }
 .modal-close {
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 22px;
-  line-height: 1;
-  cursor: pointer;
+  border: none; background: transparent; color: var(--text-muted);
+  font-size: 24px; line-height: 1; cursor: pointer; padding: 4px 8px;
 }
-.modal-close:hover { background: var(--bg-hover); color: var(--text); }
-.modal-body {
-  padding: 14px 18px 8px;
-  overflow: auto;
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--text-secondary);
+.modal-body { padding: 4px 18px 12px; font-size: 14px; line-height: 1.55; color: var(--text-secondary); }
+.modal-body .lead { margin: 0 0 12px; color: var(--text); }
+.modal-body .step { margin: 0 0 16px; }
+.modal-body h3 { margin: 0 0 8px; font-size: 15px; color: var(--text); }
+.modal-body ul, .modal-body ol { margin: 0 0 8px; padding-left: 1.25em; }
+.modal-body .cmd {
+  display: block; margin: 8px 0; padding: 10px 12px;
+  background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12px; line-height: 1.45; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
 }
-.lead { margin: 0 0 14px; color: var(--text); }
-.step { margin: 0 0 16px; }
-.step h3 {
-  margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-.step p { margin: 0 0 8px; }
-.step ul, .step ol {
-  margin: 0 0 8px;
-  padding-left: 1.25em;
-}
-.step li { margin-bottom: 6px; }
-.step.warn {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--warning, #e6a23c) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--warning, #e6a23c) 35%, var(--border));
-}
-.step.warn h3 { color: var(--warning, #e6a23c); }
-.cmd {
-  margin: 0 0 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-input, rgba(0,0,0,0.25));
-  border: 1px solid var(--border);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-all;
-  overflow-x: auto;
-}
-.modal-body code {
-  font-size: 12px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--bg-hover, rgba(255,255,255,0.06));
-  color: var(--text);
-}
-.modal-foot {
-  display: flex;
-  justify-content: flex-end;
-  padding: 12px 18px 16px;
-  border-top: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.modal-foot .btn-primary {
-  min-width: 96px;
-  min-height: 40px;
-}
-
+.modal-body .warn h3 { color: var(--error); }
+.modal-foot { padding: 8px 18px 16px; display: flex; justify-content: flex-end; }
 @media (max-width: 768px) {
   .login-page { align-items: flex-start; padding-top: max(32px, env(safe-area-inset-top)); }
   .login-card { max-width: none; padding: 24px 20px; margin-top: clamp(0px, 6vh, 40px); }
   .field input { font-size: 16px; min-height: 48px; }
   .login-btn { min-height: 48px; }
-  .modal-card { max-height: 90vh; }
 }
 </style>

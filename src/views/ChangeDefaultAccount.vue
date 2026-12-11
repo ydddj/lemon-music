@@ -3,28 +3,46 @@
     <div class="login-card card">
       <div class="login-brand">
         <img :src="APP_ICON_URL" alt="柠檬音乐" class="login-logo" />
-        <h1>修改默认管理员</h1>
-        <p class="login-sub">当前仍是安装默认账号，请立即修改用户名和密码后再使用。</p>
+        <h1>初始化创建管理员账户</h1>
+        <p class="login-sub">请设置管理员账号与密码后再使用。账号仅支持字母和数字，密码支持字母、数字与常见符号。</p>
       </div>
 
       <form class="login-form" @submit.prevent="submit">
         <label class="field">
-          <span>新用户名</span>
-          <input v-model="username" type="text" autocomplete="username" required />
+          <span>管理员账号</span>
+          <input
+            v-model="username"
+            type="text"
+            autocomplete="username"
+            placeholder="字母和数字，至少 2 位"
+            required
+          />
         </label>
         <label class="field">
           <span>显示名称</span>
           <input v-model="displayName" type="text" autocomplete="name" placeholder="管理员" />
         </label>
         <label class="field">
-          <span>新密码</span>
-          <input v-model="password" type="password" autocomplete="new-password" placeholder="至少 6 位，勿用默认密码" required />
+          <span>密码</span>
+          <input
+            v-model="password"
+            type="password"
+            autocomplete="new-password"
+            placeholder="字母、数字、符号，至少 6 位"
+            required
+          />
         </label>
         <label class="field">
-          <span>确认新密码</span>
-          <input v-model="confirmPassword" type="password" autocomplete="new-password" required />
+          <span>确认密码</span>
+          <input
+            v-model="confirmPassword"
+            type="password"
+            autocomplete="new-password"
+            placeholder="再次输入密码"
+            required
+          />
         </label>
-        <p class="field-hint">用户名支持字母、数字、下划线和中文。修改后请用新账号登录。</p>
+        <p class="field-hint">两次密码须一致。创建完成后请使用新账号登录。</p>
         <p v-if="error" class="login-error">{{ error }}</p>
         <button class="btn-primary login-btn" type="submit" :disabled="loading">
           {{ loading ? '保存中…' : '保存并进入应用' }}
@@ -44,37 +62,42 @@ import { APP_ICON_URL } from '../utils/appIcon.js'
 const route = useRoute()
 const router = useRouter()
 
-const username = ref(currentUser.value?.username || 'admin123')
+const username = ref(
+  currentUser.value?.username && currentUser.value.username !== 'admin123'
+    ? currentUser.value.username
+    : '',
+)
 const displayName = ref(currentUser.value?.displayName || '管理员')
 const password = ref('')
 const confirmPassword = ref('')
 const loading = ref(false)
 const error = ref('')
 
+function validateAdminForm() {
+  const name = username.value.trim()
+  if (name.length < 2) return '用户名至少 2 个字符'
+  if (!/^[a-zA-Z0-9]+$/.test(name)) return '用户名仅支持字母和数字'
+  if (name.toLowerCase() === 'admin123') return '请设置新用户名，不要使用默认账号'
+  if (password.value.length < 6) return '密码至少 6 个字符'
+  if (/\s/.test(password.value)) return '密码不能包含空格'
+  if (!/^[A-Za-z0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]+$/.test(password.value)) {
+    return '密码仅支持字母、数字和常见符号'
+  }
+  if (password.value === 'admin123') return '请设置新密码，不要继续使用默认密码'
+  if (password.value !== confirmPassword.value) return '两次输入的密码不一致'
+  return ''
+}
+
 async function submit() {
-  error.value = ''
-  if (username.value.trim() === 'admin123') {
-    error.value = '请修改默认用户名'
-    return
-  }
-  if (password.value.length < 6) {
-    error.value = '新密码至少 6 位'
-    return
-  }
-  if (password.value === 'admin123') {
-    error.value = '请设置新密码，不要继续使用默认密码'
-    return
-  }
-  if (password.value !== confirmPassword.value) {
-    error.value = '两次输入的密码不一致'
-    return
-  }
+  error.value = validateAdminForm()
+  if (error.value) return
   loading.value = true
   try {
     const res = await api.auth.completeDefaultAccount({
       username: username.value.trim(),
       displayName: displayName.value.trim() || username.value.trim(),
       password: password.value,
+      confirmPassword: confirmPassword.value,
     })
     if (res.user) patchLocalUser(res.user)
     const redirect = String(route.query.redirect || '').trim()

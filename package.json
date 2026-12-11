@@ -1,6 +1,6 @@
 {
   "name": "lx-music-nas",
-  "version": "1.2.27",
+  "version": "1.2.33",
   "description": "Lemon Music - 柠檬音乐",
   "private": true,
   "license": "MIT",
@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "node --watch-path=server --watch-preserve-output server/index.js",
-    "dev:client": "vite --host 0.0.0.0",
+    "dev:client": "vite --host 0.0.0.0 --bypass-lock",
     "build": "vite build",
     "start": "node server/index.js",
     "openapi:build": "node scripts/build-openapi.mjs",
@@ -50,9 +50,9 @@
     "ffmpeg-static": "^5.3.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.0.8",
+    "@vitejs/plugin-vue": "^6.1.1",
     "concurrently": "^10.0.5",
-    "vite": "^8.2.1",
+    "vite": "^8.4.2",
     "vue": "^3.5.41",
     "vue-router": "^5.2.0"
   }

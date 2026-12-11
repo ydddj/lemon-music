@@ -30,17 +30,23 @@ export function appendStreamToken(url, tokenOrOpts) {
     ? { sessionToken: tokenOrOpts }
     : (tokenOrOpts || {})
 
+  if (opts.ticket) {
+    return appendQueryParam(url, 'ticket', opts.ticket)
+  }
+
   const userId = opts.userId
   if (userId) {
     const claims = ticketClaimsFromStreamUrl(url)
-    const ticket = createStreamTicket({
-      userId,
-      role: opts.role,
-      path: claims.path,
-      scope: claims.scope,
-      ttlSec: opts.ttlSec,
-    })
-    if (ticket) return appendQueryParam(url, 'ticket', ticket)
+    if (claims) {
+      const ticket = createStreamTicket({
+        userId,
+        role: opts.role,
+        path: claims.path,
+        scope: claims.scope,
+        ttlSec: opts.ttlSec,
+      })
+      if (ticket) return appendQueryParam(url, 'ticket', ticket)
+    }
   }
 
   if (opts.sessionToken) {

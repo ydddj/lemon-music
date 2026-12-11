@@ -197,10 +197,11 @@ function parsePlaylistBody(text, baseUrl = '') {
 }
 
 async function fetchText(url) {
-  const res = await needle('get', url, null, {
+  const { assertPublicHttpUrl, safeNeedleGet } = await import('./safeHttpUrl.js')
+  await assertPublicHttpUrl(url)
+  const res = await safeNeedleGet(url, {
     open_timeout: PLAYLIST_TIMEOUT_MS,
     response_timeout: PLAYLIST_TIMEOUT_MS,
-    follow_max: 5,
     compressed: true,
     headers: {
       'User-Agent': RB_USER_AGENT,
@@ -229,6 +230,8 @@ function isHlsUrl(url) {
 export async function resolveStreamUrl(inputUrl) {
   const url = normalizeHttpUrl(inputUrl)
   if (!url) throw new Error('流地址无效，需为 http(s) 链接')
+  const { assertPublicHttpUrl } = await import('./safeHttpUrl.js')
+  await assertPublicHttpUrl(url)
 
   if (!looksLikePlaylistUrl(url)) {
     if (isHlsUrl(url)) {
@@ -267,6 +270,7 @@ export async function resolveStreamUrl(inputUrl) {
   if (isHlsUrl(chosen)) {
     throw new Error('该电台为 HLS 流，当前播放器暂不支持，请换台或改用直链')
   }
+  await assertPublicHttpUrl(chosen)
   return chosen
 }
 

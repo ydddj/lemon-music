@@ -327,63 +327,6 @@ read_saved_service_port() {
   echo "${DEFAULT_LEMON_PORT}"
 }
 
-# 飞牛「应用设置 → 常规 → 访问端口」写入 appcenter.app_service.port
-read_appservice_port() {
-  local appname="${TRIM_APPNAME:-lemon-music}"
-  local p=""
-  if command -v psql >/dev/null 2>&1; then
-    p="$(sudo -u postgres psql -d appcenter -tAc \
-      "SELECT port FROM app_service WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}') AND port IS NOT NULL ORDER BY updated_at DESC NULLS LAST LIMIT 1;" \
-      2>/dev/null | head -n 1 | tr -d ' \r')" \
-      || p="$(psql -U postgres -d appcenter -tAc \
-      "SELECT port FROM app_service WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}') AND port IS NOT NULL ORDER BY updated_at DESC NULLS LAST LIMIT 1;" \
-      2>/dev/null | head -n 1 | tr -d ' \r')" \
-      || p=""
-  fi
-  if is_valid_service_port "${p}"; then
-    echo "${p}"
-    return 0
-  fi
-  return 1
-}
-
-# 飞牛也会改写 ui/config 的 port（升级包可能把它打回默认值，优先级低于 DB / app.env）
-read_ui_config_port() {
-  local file p=""
-  local appname="${TRIM_APPNAME:-lemon-music}"
-  for file in \
-    "/var/apps_ui/${appname}/config" \
-    "${TRIM_APPDEST}/ui/config" \
-    "/var/apps/${appname}/target/ui/config"
-  do
-    [ -f "${file}" ] || continue
-    if command -v python3 >/dev/null 2>&1; then
-      p="$(python3 - "${file}" <<'PY' 2>/dev/null || true
-import json, sys
-from pathlib import Path
-try:
-    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    root = data.get(".url") or {}
-    for item in root.values():
-        if isinstance(item, dict) and item.get("port") not in (None, ""):
-            print(str(item["port"]).strip())
-            break
-except Exception:
-    pass
-PY
-)"
-    else
-      p="$(grep -oE '"port"[[:space:]]*:[[:space:]]*"[0-9]+"' "${file}" 2>/dev/null | head -n 1 | grep -oE '[0-9]+' || true)"
-    fi
-    p="$(echo "${p}" | tr -d ' \r')"
-    if is_valid_service_port "${p}"; then
-      echo "${p}"
-      return 0
-    fi
-  done
-  return 1
-}
-
 resolve_service_port() {
   local p="${wizard_port:-}"
   p="$(echo "${p}" | tr -d ' \r')"
@@ -391,25 +334,7 @@ resolve_service_port() {
     echo "${p}"
     return 0
   fi
-  # 1) 飞牛应用设置「访问端口」（DB）
-  p="$(read_appservice_port 2>/dev/null || true)"
-  if is_valid_service_port "${p}"; then
-    echo "${p}"
-    return 0
-  fi
-  # 2) 本地已保存
-  p="$(read_saved_service_port)"
-  if is_valid_service_port "${p}"; then
-    echo "${p}"
-    return 0
-  fi
-  # 3) ui/config 兜底
-  p="$(read_ui_config_port 2>/dev/null || true)"
-  if is_valid_service_port "${p}"; then
-    echo "${p}"
-    return 0
-  fi
-  echo "${DEFAULT_LEMON_PORT}"
+  read_saved_service_port
 }
 
 is_tcp_port_in_use() {

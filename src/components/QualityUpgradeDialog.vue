@@ -17,7 +17,18 @@
       </div>
 
       <div v-else class="qu-select-wrap">
-        <p v-if="runError" class="qu-match-miss" role="status">{{ runError }}</p>
+        <div v-if="runError" class="qu-match-miss" role="status">
+          <div class="qu-match-miss-main">{{ runError }}</div>
+          <ul v-if="unmatchedDetails.length" class="qu-match-miss-list">
+            <li v-for="(u, idx) in unmatchedDetails.slice(0, 8)" :key="u.filePath || idx">
+              <span class="qu-miss-name">{{ u.artist ? `${u.artist} - ${u.title}` : (u.title || u.filePath) }}</span>
+              <span class="qu-miss-reason">：{{ u.reason }}</span>
+            </li>
+            <li v-if="unmatchedDetails.length > 8" class="qu-miss-more">
+              其余 {{ unmatchedDetails.length - 8 }} 首原因略…
+            </li>
+          </ul>
+        </div>
         <div class="qu-layout">
         <aside class="qu-controls">
           <div class="qu-section-title">选择本地格式</div>
@@ -68,32 +79,55 @@
         <section class="qu-main">
           <div class="qu-toolbar">
             <label class="qu-check">
-              <input type="checkbox" :checked="allSelected" @change="toggleAll($event.target.checked)" />
-              全选（{{ selected.size }}/{{ candidates.length }}）
+              <input
+                type="checkbox"
+                :checked="allSelected"
+                :disabled="!selectableCandidates.length"
+                @change="toggleAll($event.target.checked)"
+              />
+              全选（{{ selected.size }}/{{ selectableCandidates.length }}）
             </label>
-            <span class="qu-hint inline">
-              {{ formatFilterLabel }} → {{ formatQuality(preferredQuality) }}
-            </span>
+            <div class="qu-toolbar-right">
+              <span v-if="conflictCount > 0" class="qu-conflict-pill">
+                已自动排除 {{ conflictCount }} 首疑似错标
+              </span>
+              <span class="qu-hint inline">
+                {{ formatFilterLabel }} → {{ formatQuality(preferredQuality) }}
+              </span>
+            </div>
           </div>
 
           <div v-if="!candidates.length" class="qu-empty">
             {{ emptyListHint }}
           </div>
           <div v-else class="qu-list">
-            <label v-for="c in candidates" :key="c.filePath" class="qu-item">
+            <label
+              v-for="c in candidates"
+              :key="c.filePath"
+              class="qu-item"
+              :class="{ conflict: c.tagConflict }"
+            >
               <input
                 type="checkbox"
-                :checked="selected.has(c.filePath)"
+                :checked="!c.tagConflict && selected.has(c.filePath)"
+                :disabled="Boolean(c.tagConflict)"
                 @change="toggleOne(c.filePath, $event.target.checked)"
               />
               <div class="qu-item-body">
-                <div class="qu-item-title">{{ c.title }}</div>
+                <div class="qu-item-title-row">
+                  <span class="qu-item-title">{{ c.title }}</span>
+                  <span v-if="c.tagConflict" class="qu-badge conflict">疑似错标</span>
+                </div>
                 <div class="qu-item-meta">
                   <span>{{ c.artist || '未知歌手' }}</span>
                   <span>·</span>
                   <span class="qu-fmt">{{ (c.format || '').toUpperCase() || '有损' }}</span>
                   <span>·</span>
                   <span>{{ c.localLabel || '有损' }}</span>
+                </div>
+                <div v-if="c.tagConflict" class="qu-conflict-reason">
+                  <span>{{ c.tagConflictReason }}</span>
+                  <span class="qu-conflict-file">（文件名：{{ c.filenameHint || c.fileName }}，请先修正标签再升级）</span>
                 </div>
                 <code class="qu-path" :title="c.filePath">{{ c.fileName || c.filePath }}</code>
               </div>
@@ -242,6 +276,7 @@ const scanning = ref(false)
 const busy = ref(false)
 const scanError = ref('')
 const runError = ref('')
+const unmatchedDetails = ref([])
 const preferredQuality = ref('flac')
 const formatFilter = ref('all')
 const formatGroups = ref([...DEFAULT_FORMAT_GROUPS])
@@ -328,6 +363,9 @@ const scanSummary = computed(() => {
   if (m.allUpgradableCount != null && m.allUpgradableCount !== m.candidateCount) {
     parts.push(`合计可升 ${m.allUpgradableCount}`)
   }
+  if (m.tagConflictCount) {
+    parts.push(`疑似错标 ${m.tagConflictCount}`)
+  }
   if (m.alreadyOkCount || m.losslessCount) {
     parts.push(`已达目标 ${m.alreadyOkCount || m.losslessCount}`)
   }
@@ -344,8 +382,16 @@ function targetOptionLabel(t) {
   return t.available ? `${name}（音源已声明）` : `${name}（音源未声明）`
 }
 
+const selectableCandidates = computed(() => (
+  candidates.value.filter((c) => !c.tagConflict)
+))
+
+const conflictCount = computed(() => (
+  candidates.value.filter((c) => c.tagConflict).length
+))
+
 const allSelected = computed(() => (
-  candidates.value.length > 0 && selected.value.size === candidates.value.length
+  selectableCandidates.value.length > 0 && selected.value.size === selectableCandidates.value.length
 ))
 
 const estimatedBatches = computed(() => {
@@ -365,6 +411,7 @@ watch(() => props.open, async (open) => {
   busy.value = false
   scanError.value = ''
   runError.value = ''
+  unmatchedDetails.value = []
   preferredQuality.value = 'flac'
   formatFilter.value = 'all'
   candidates.value = []
@@ -439,6 +486,8 @@ function onFormatFilterChange(id) {
 }
 
 function toggleOne(path, on) {
+  const item = candidates.value.find((c) => c.filePath === path)
+  if (item?.tagConflict) return
   const next = new Set(selected.value)
   if (on) next.add(path)
   else next.delete(path)
@@ -446,13 +495,14 @@ function toggleOne(path, on) {
 }
 
 function toggleAll(on) {
-  selected.value = on ? new Set(candidates.value.map((c) => c.filePath)) : new Set()
+  selected.value = on ? new Set(selectableCandidates.value.map((c) => c.filePath)) : new Set()
 }
 
 async function runScan() {
   scanning.value = true
   scanError.value = ''
   runError.value = ''
+  unmatchedDetails.value = []
   try {
     const res = await api.library.qualityUpgradeScan({
       preferredQuality: preferredQuality.value,
@@ -467,7 +517,8 @@ async function runScan() {
     if (Array.isArray(data.formatGroups) && data.formatGroups.length) {
       formatGroups.value = data.formatGroups
     }
-    selected.value = new Set(candidates.value.map((c) => c.filePath))
+    // 疑似错标曲目默认取消勾选并阻断误升级
+    selected.value = new Set(candidates.value.filter((c) => !c.tagConflict).map((c) => c.filePath))
     step.value = 'select'
   } catch (e) {
     scanError.value = e.message || '扫描失败'
@@ -495,20 +546,55 @@ function confirmStart() {
   runUpgrade()
 }
 
+function summarizeUnmatched(unmatchedList, totalChecked, qLabel) {
+  const counts = {
+    tagConflict: 0,
+    artistMismatch: 0,
+    noHigherQuality: 0,
+    notFound: 0,
+  }
+  for (const item of unmatchedList || []) {
+    const code = String(item?.code || '')
+    const reason = String(item?.reason || '')
+    if (code === 'TAG_FILENAME_CONFLICT') counts.tagConflict += 1
+    else if (code === 'ARTIST_MISMATCH') counts.artistMismatch += 1
+    else if (/未提供优于本地|未提供目标音质|已达目标/i.test(reason)) counts.noHigherQuality += 1
+    else counts.notFound += 1
+  }
+  const parts = []
+  if (counts.tagConflict) parts.push(`疑似错标拦截 ${counts.tagConflict} 首`)
+  if (counts.artistMismatch) parts.push(`歌手不符防串歌 ${counts.artistMismatch} 首`)
+  if (counts.noHigherQuality) parts.push(`无更高音质 ${counts.noHigherQuality} 首`)
+  if (counts.notFound) parts.push(`未找到资源 ${counts.notFound} 首`)
+
+  const onlyGuardBlocked = (counts.tagConflict + counts.artistMismatch) > 0
+    && counts.noHigherQuality === 0
+    && counts.notFound === 0
+  if (onlyGuardBlocked) {
+    return `已检查 ${totalChecked} 首，全部由安全护栏拦截（${parts.join(' · ')}）。请先核对或修正本地标签后再重试。`
+  }
+  const detail = parts.length ? parts.join(' · ') : `音源均无可用资源`
+  const tip = (counts.noHigherQuality > 0 || counts.notFound > 0)
+    ? '可改选其他目标音质或开启「允许自动降档」后重试。'
+    : ''
+  return `未匹配到「${qLabel}」（共检查 ${totalChecked} 首：${detail}）。${tip}`
+}
+
 async function runUpgrade() {
-  const picked = candidates.value.filter((c) => selected.value.has(c.filePath))
+  const picked = candidates.value.filter((c) => !c.tagConflict && selected.value.has(c.filePath))
   if (!picked.length) return
 
   busy.value = true
   step.value = 'running'
   runError.value = ''
+  unmatchedDetails.value = []
   matchDone.value = 0
   matchTotal.value = picked.length
   const qLabel = formatQuality(preferredQuality.value)
   progressText.value = `正在匹配 ${qLabel}：0/${picked.length}…`
 
   const matched = []
-  let unmatchedCount = 0
+  const unmatchedAll = []
   const CHUNK = 20
   const exactQuality = strategy.value === 'none'
 
@@ -523,13 +609,16 @@ async function runUpgrade() {
       })
       const data = res.data || res
       matched.push(...(data.matched || []))
-      unmatchedCount += (data.unmatched || []).length
+      if (Array.isArray(data.unmatched) && data.unmatched.length) {
+        unmatchedAll.push(...data.unmatched)
+      }
       matchDone.value = Math.min(i + chunk.length, picked.length)
     }
 
     if (!matched.length) {
-      runError.value = unmatchedCount
-        ? `未匹配到「${qLabel}」：已检查 ${picked.length} 首，音源均无可用资源。可改选其他目标音质、开启「允许自动降档」后重试。`
+      unmatchedDetails.value = unmatchedAll
+      runError.value = unmatchedAll.length
+        ? summarizeUnmatched(unmatchedAll, picked.length, qLabel)
         : '没有可升级曲目'
       busy.value = false
       step.value = 'select'
@@ -549,7 +638,7 @@ async function runUpgrade() {
     emit('done', {
       job: res.job,
       matchedCount: res.matchedCount || matched.length,
-      unmatchedCount,
+      unmatchedCount: unmatchedAll.length + (Number(res.skippedCount) || 0),
       batchSize: batchSize.value,
       intervalHours: intervalHours.value,
       preferredQuality: preferredQuality.value,
@@ -616,9 +705,30 @@ async function runUpgrade() {
   border-radius: 8px;
   font-size: 13px;
   line-height: 1.45;
-  color: var(--warning-text, #c47a1a);
-  background: color-mix(in srgb, var(--warning, #e6a23c) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--warning, #e6a23c) 35%, transparent);
+  color: var(--text);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent);
+}
+.qu-match-miss-main {
+  font-weight: 500;
+}
+.qu-match-miss-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  max-height: 120px;
+  overflow: auto;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.qu-match-miss-list li {
+  margin-top: 2px;
+}
+.qu-miss-name {
+  color: var(--text);
+  font-weight: 500;
+}
+.qu-miss-more {
+  color: var(--text-muted);
 }
 .qu-layout {
   flex: 1;
@@ -728,8 +838,13 @@ async function runUpgrade() {
   background: color-mix(in srgb, var(--success, #2a8) 14%, transparent);
 }
 .qu-badge.miss {
-  color: var(--warning, #b80);
-  background: color-mix(in srgb, var(--warning, #b80) 14%, transparent);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+}
+.qu-badge.conflict {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
 }
 .qu-hint.side-note {
   margin: 0 0 10px;
@@ -826,6 +941,20 @@ async function runUpgrade() {
   border: 1px dashed var(--border);
   border-radius: 10px;
 }
+.qu-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.qu-conflict-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 32%, transparent);
+}
 .qu-item {
   display: flex;
   gap: 10px;
@@ -834,10 +963,34 @@ async function runUpgrade() {
   border-bottom: 1px solid var(--border-light);
   cursor: pointer;
 }
+.qu-item.conflict {
+  cursor: not-allowed;
+  background: color-mix(in srgb, var(--error) 7%, transparent);
+  border-left: 3px solid var(--error);
+}
+.qu-item-body {
+  min-width: 0;
+  flex: 1;
+}
+.qu-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .qu-item:last-child { border-bottom: none; }
 .qu-item-title {
   font-size: 14px;
   color: var(--text);
+}
+.qu-conflict-reason {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--error);
+}
+.qu-conflict-file {
+  color: var(--text-secondary);
 }
 .qu-item-meta {
   display: flex;

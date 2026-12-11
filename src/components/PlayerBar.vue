@@ -5,13 +5,6 @@
     ref="playerBarRef"
     :class="{ compact: isCompact, casting: !!dlnaCastingUdn || !!hasDlnaCastActivity }"
   >
-    <div v-if="visualizerEnabled && !isCompact && !isMobilePlayer" class="bar-spectrum">
-      <SpectrumVisualizer
-        mode="bar"
-        :viz-style="visualizerStyle"
-        :active="visualizerEnabled && !isCompact && !isMobilePlayer && !!currentPlaying && !showFullscreenPlayer"
-      />
-    </div>
     <div
       class="bar-left"
       :class="{ 'song-info-pressing': songInfoPressing }"
@@ -631,7 +624,7 @@
 import {
   currentPlaying, isPaused, isBuffering, currentTime, displayDuration, bufferedRatio, volume, isMuted,
   dlnaCastingUdn, dlnaCastingDeviceName, dlnaServerCast, hasDlnaCastActivity,
-  coverUrl, coverStyle, currentLyricText, visualizerEnabled, visualizerStyle, showFullscreenPlayer,
+  coverUrl, coverStyle, currentLyricText, showFullscreenPlayer,
   playQueue, currentQueueIndex, playMode, playModeLabel, showQueuePanel, playerError, playerNotice,
   queueSource, queuePanelTitle,
   sleepTimerMinutes, sleepTimerLeftLabel, setSleepTimer, clearSleepTimer,
@@ -644,7 +637,6 @@ import {
 } from '../stores/player.js'
 import { onMounted, onUnmounted, ref, computed, watch } from 'vue'
 import { cleanText, formatArtists } from '../utils/text.js'
-import SpectrumVisualizer from './SpectrumVisualizer.vue'
 import CoverArt from './CoverArt.vue'
 import PickPlaylistModal from './PickPlaylistModal.vue'
 import SongInfoModal from './SongInfoModal.vue'
@@ -1239,16 +1231,6 @@ async function onQueuePlayClick(index) {
   transition: left 0.22s ease;
 }
 
-.bar-spectrum {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  overflow: hidden;
-  opacity: 0.45;
-  pointer-events: none;
-  mask-image: linear-gradient(to top, #000 20%, transparent 95%);
-  -webkit-mask-image: linear-gradient(to top, #000 20%, transparent 95%);
-}
 .bar-left,
 .bar-center,
 .bar-right {
@@ -2459,10 +2441,6 @@ async function onQueuePlayClick(index) {
 
   .player-bar .ctrl-tag {
     display: none;
-  }
-
-  .bar-spectrum {
-    display: none !important;
   }
 
   .player-bar.compact .queue-panel {

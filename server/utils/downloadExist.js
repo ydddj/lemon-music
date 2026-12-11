@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
-import { readMetaLite } from '../meta.js'
-import { qualityLabel, qualityRank } from './downloadQuality.js'
+import { probeAudioFormatFromFd } from '../meta.js'
+import { QUALITY_LADDER, qualityLabel, qualityRank } from './downloadQuality.js'
 import { resolveDownloadGroupDir } from './downloadPath.js'
 import { getDownloadSavePath, getUserAccessibleRoots } from './filePaths.js'
 import { findIndexedExistingForDownload, normalizeAudioFileBaseKey } from './libraryCache.js'
@@ -40,13 +40,25 @@ function sanitizeFileBase(name) {
   return String(name || '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'untitled'
 }
 
+function hasKnownAudioExt(name = '') {
+  const ext = path.extname(String(name || '')).toLowerCase()
+  return Boolean(ext && EXIST_AUDIO_EXTS.includes(ext))
+}
+
+function normalizeAudioBaseInput(name = '') {
+  const raw = String(name || '').trim()
+  if (!raw) return ''
+  // 无已知音频后缀时补虚拟后缀，避免 `01. 歌手 - 歌名` / `Mr. Lonely - Akon` 被 path.extname 误截断
+  return normalizeAudioFileBaseKey(hasKnownAudioExt(raw) ? raw : `${raw}.flac`)
+}
+
 /**
  * 是否视为同一首歌的主文件名（忽略网盘/系统同名副本后缀）
  * 例：歌名、歌名(1)、歌名 (1)、歌名（1）
  */
 export function isSameAudioBaseName(entryBase, canonicalBase) {
-  const entry = normalizeAudioFileBaseKey(entryBase)
-  const canonical = normalizeAudioFileBaseKey(canonicalBase)
+  const entry = normalizeAudioBaseInput(entryBase)
+  const canonical = normalizeAudioBaseInput(canonicalBase)
   if (!entry || !canonical) return false
   if (entry === canonical) return true
   // 歌名-歌手 vs 歌手-歌名
@@ -59,19 +71,24 @@ export function isSameAudioBaseName(entryBase, canonicalBase) {
   return false
 }
 
-function entryMatchesDownloadTask(nameOnly, task, baseName) {
-  if (isSameAudioBaseName(nameOnly, baseName)) return true
+export function entryMatchesDownloadTask(nameOnly, task, baseName) {
+  const rawName = String(nameOnly || '').trim()
+  if (!rawName) return false
+  if (baseName && isSameAudioBaseName(rawName, baseName)) return true
   const title = String(task?.name || '').trim()
-  const artist = String(task?.singer || '').trim()
+  const artist = String(task?.singer || task?.albumArtist || '').trim()
   if (!title || !artist) return false
-  const parsed = parseFilename(`${nameOnly}.flac`)
-  if (isSameSongForLibraryMatch(
-    { name: title, singer: artist },
-    { name: parsed?.title || '', singer: parsed?.artist || '' },
+  const parsed = parseFilename(`${rawName}.flac`)
+  const probe = { name: title, singer: artist }
+  if (parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+    probe,
+    { name: parsed.title, singer: parsed.artist },
   )) return true
-  // 文件名里同时出现歌名与歌手片段（原始小写包含，兜底）
-  const low = String(nameOnly || '').toLowerCase()
-  return low.includes(title.toLowerCase()) && low.includes(artist.toLowerCase().split(/[/／,，&＆+、]/)[0] || '')
+  if (parsed?.swapped?.title && parsed?.swapped?.artist && isSameSongForLibraryMatch(
+    probe,
+    { name: parsed.swapped.title, singer: parsed.swapped.artist },
+  )) return true
+  return false
 }
 
 /**
@@ -153,7 +170,7 @@ export function inferQualityFromAudioMeta(meta = {}, filePath = '') {
     return { quality: 'flac', label: 'FLAC' }
   }
 
-  if (ext === 'wav' || ext === 'aiff' || ext === 'ape') {
+  if (ext === 'wav' || ext === 'aiff' || ext === 'ape' || ext === 'dsf' || ext === 'dff') {
     const detail = [sr ? `${Math.round(sr / 1000)}kHz` : '', bits ? `${bits}bit` : ''].filter(Boolean).join('/')
     return { quality: 'hires', label: detail ? `${ext.toUpperCase()} (${detail})` : ext.toUpperCase() }
   }
@@ -179,54 +196,294 @@ export function inferQualityFromAudioMeta(meta = {}, filePath = '') {
   return { quality: '', label: ext ? ext.toUpperCase() : '未知音质' }
 }
 
-export async function probeLocalFileQuality(filePath) {
-  const empty = {
+export const VALID_QUALITY_FLOORS = new Set([...QUALITY_LADDER, '192k'])
+export const LOSSLESS_QUALITY_FLOORS = new Set(['flac', 'flac24bit', 'hires', 'master'])
+const VERIFIED_LOSSLESS_CODEC_RE = /^(?:flac|alac|ape|monkey|wavpack|wv|tak|tta|dsd|dst|mlp|truehd)\b|^pcm\b|pcm_/i
+const VERIFIED_ATMOS_CODEC_RE = /atmos|\bjoc\b/i
+const VERIFIED_LOSSY_CODEC_RE = /mpeg|mp3|mp2|aac|vorbis|opus|wma|ac-?3|e-?ac-?3|ec-?3|amr|spx|speex/i
+
+export function normalizeQualityFloor(raw) {
+  const q = String(raw || '').trim().toLowerCase()
+  return VALID_QUALITY_FLOORS.has(q) ? q : ''
+}
+
+/**
+ * 严格实测音频达标证据（与展示用 inferQualityFromAudioMeta 解耦）：
+ * - 仅依赖 music-metadata 实测成功的 codec / container / lossless / sampleRate / bitsPerSample / bitrate；
+ * - 探测失败（probeOk !== true）或关键实测证据不足一律返回 qualityVerified: false，绝不凭文件扩展名判无损；
+ * - 16bit/44.1kHz 普通 WAV 归 flac，不误判 hires；高码率普通 AAC（非 ALAC/非 Atmos JOC）最高归 320k，不误判 atmos/无损。
+ */
+export function inferVerifiedAudioQuality(meta = {}) {
+  if (!meta || meta.probeOk !== true) {
+    return {
+      verifiedQuality: '',
+      qualityVerified: false,
+      isLossless: false,
+    }
+  }
+
+  const codec = String(meta.codec || '').trim().toLowerCase()
+  const container = String(meta.container || '').trim().toLowerCase()
+  const losslessFlag = typeof meta.lossless === 'boolean' ? meta.lossless : null
+  const brRaw = Number(meta.bitrate) || 0
+  const kbps = brRaw >= 1000 ? Math.round(brRaw / 1000) : Math.round(brRaw)
+  const sr = Number(meta.sampleRate) || 0
+  const bits = Number(meta.bitsPerSample) || 0
+
+  // 1) 明确有损或 Atmos 编码优先识别（即使外层文件名伪装成 .flac）
+  if (VERIFIED_ATMOS_CODEC_RE.test(codec)) {
+    return {
+      verifiedQuality: 'atmos',
+      qualityVerified: true,
+      isLossless: losslessFlag === true,
+    }
+  }
+
+  const isExplicitLosslessCodec = VERIFIED_LOSSLESS_CODEC_RE.test(codec)
+  const isExplicitLossyCodec = !isExplicitLosslessCodec && VERIFIED_LOSSY_CODEC_RE.test(codec)
+
+  if (losslessFlag === false || isExplicitLossyCodec) {
+    if (kbps >= 280) {
+      return { verifiedQuality: '320k', qualityVerified: true, isLossless: false }
+    }
+    if (kbps >= 190) {
+      return { verifiedQuality: '192k', qualityVerified: true, isLossless: false }
+    }
+    if (kbps > 0) {
+      return { verifiedQuality: '128k', qualityVerified: true, isLossless: false }
+    }
+    return { verifiedQuality: '', qualityVerified: false, isLossless: false }
+  }
+
+  // 2) 实测无损（lossless === true 或实测无损 codec）
+  if (losslessFlag === true || isExplicitLosslessCodec) {
+    if (sr >= 96000 || (bits >= 24 && sr >= 48000)) {
+      return { verifiedQuality: 'hires', qualityVerified: true, isLossless: true }
+    }
+    if (bits >= 24 || sr >= 88200) {
+      return { verifiedQuality: 'flac24bit', qualityVerified: true, isLossless: true }
+    }
+    if (/^(?:dsd|dst)\b/i.test(codec) && (sr > 0 || kbps > 0)) {
+      return { verifiedQuality: 'hires', qualityVerified: true, isLossless: true }
+    }
+    if (sr > 0 || bits > 0 || (losslessFlag === true && (codec || container) && kbps > 0)) {
+      return { verifiedQuality: 'flac', qualityVerified: true, isLossless: true }
+    }
+    return { verifiedQuality: '', qualityVerified: false, isLossless: false }
+  }
+
+  // 3) 编码与 lossless 均缺失：证据不足
+  return { verifiedQuality: '', qualityVerified: false, isLossless: false }
+}
+
+/**
+ * 基于严格实测证据校验本地探测结果是否达到 qualityFloor。
+ * - 未传有效 qualityFloor -> meetsQualityFloor: null, qualityMatchStatus: null
+ * - 探测失败或证据不足 -> qualityVerified: false, meetsQualityFloor: false, qualityMatchStatus: 'unverified'
+ * - 实测达标 -> qualityVerified: true, meetsQualityFloor: true, qualityMatchStatus: 'verified_meet'
+ * - 实测低于底线 -> qualityVerified: true, meetsQualityFloor: false, qualityMatchStatus: 'verified_below'
+ */
+export function evaluateVerifiedQualityFloor(probedFile, floor = '') {
+  const normalizedFloor = normalizeQualityFloor(floor)
+  const qualityVerified = Boolean(probedFile?.qualityVerified && probedFile?.verifiedQuality)
+  const verifiedQuality = qualityVerified ? String(probedFile.verifiedQuality).trim().toLowerCase() : ''
+  const isLossless = qualityVerified
+    ? Boolean(probedFile?.isVerifiedLossless ?? probedFile?.isLossless)
+    : false
+
+  if (!normalizedFloor) {
+    return {
+      normalizedFloor: '',
+      qualityVerified,
+      verifiedQuality,
+      isLossless,
+      meetsQualityFloor: null,
+      qualityMatchStatus: null,
+    }
+  }
+
+  if (!probedFile || !qualityVerified || qualityRank(verifiedQuality) >= 999) {
+    return {
+      normalizedFloor,
+      qualityVerified: false,
+      verifiedQuality: '',
+      isLossless: false,
+      meetsQualityFloor: false,
+      qualityMatchStatus: 'unverified',
+    }
+  }
+
+  // CS-R4-P1-2：无损底线独立要求编码实测无损，拦截有损 Atmos 借档位排序绕过 flac/flac24bit/hires/master
+  const requiresLossless = LOSSLESS_QUALITY_FLOORS.has(normalizedFloor)
+  const meets = (!requiresLossless || isLossless)
+    && qualityRank(verifiedQuality) <= qualityRank(normalizedFloor)
+  return {
+    normalizedFloor,
+    qualityVerified: true,
+    verifiedQuality,
+    isLossless,
+    meetsQualityFloor: meets,
+    qualityMatchStatus: meets ? 'verified_meet' : 'verified_below',
+  }
+}
+
+function buildEmptyProbeResult(filePath = '', size = 0) {
+  return {
     filePath,
     fileName: path.basename(filePath || ''),
     quality: '',
     label: '未知音质',
     bitrate: 0,
     sampleRate: 0,
+    bitsPerSample: 0,
+    duration: 0,
     format: '',
-    size: 0,
+    codec: '',
+    container: '',
+    lossless: null,
+    probeOk: false,
+    qualityVerified: false,
+    verifiedQuality: '',
+    isVerifiedLossless: false,
+    size,
   }
-  if (!filePath) return empty
+}
+
+/**
+ * 基于已打开的只读文件句柄 fd 探测音频音质与时长（LH15-R2-P1-2）：
+ * - 全程仅消费调用方传入的 fd，绝不按路径重新打开文件，也不关闭外部 fd；
+ * - filePath 仅用作扩展名提示与展示文件名。
+ */
+export async function probeLocalFileQualityFromFd(fd, filePath = '', { size, forceStreamFallback = false } = {}) {
+  const safePath = String(filePath || '')
+  let effectiveSize = Number(size)
+  if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
+    try {
+      effectiveSize = Number(fs.fstatSync(fd).size) || 0
+    } catch {
+      return buildEmptyProbeResult(safePath, 0)
+    }
+  }
+  const empty = buildEmptyProbeResult(safePath, effectiveSize)
+  if (typeof fd !== 'number' || fd < 0) return empty
+
   try {
-    const st = fs.statSync(filePath)
-    empty.size = st.size || 0
+    const meta = await probeAudioFormatFromFd(fd, safePath, { size: effectiveSize, forceStreamFallback })
+    const inferred = inferQualityFromAudioMeta(meta, safePath)
+    const verified = inferVerifiedAudioQuality(meta)
+    const ext = path.extname(safePath).slice(1).toLowerCase()
+    return {
+      filePath: safePath,
+      fileName: path.basename(safePath),
+      quality: meta?.probeOk === true ? inferred.quality : '',
+      label: inferred.label || qualityLabel(inferred.quality) || (ext ? ext.toUpperCase() : '未知音质'),
+      bitrate: meta.bitrate || 0,
+      sampleRate: meta.sampleRate || 0,
+      bitsPerSample: meta.bitsPerSample || 0,
+      duration: Number(meta.duration) > 0 ? Number(meta.duration) : 0,
+      format: meta.format || ext,
+      codec: meta.codec || '',
+      container: meta.container || '',
+      lossless: typeof meta.lossless === 'boolean' ? meta.lossless : null,
+      probeOk: meta.probeOk === true,
+      qualityVerified: verified.qualityVerified,
+      verifiedQuality: verified.verifiedQuality,
+      isVerifiedLossless: verified.isLossless,
+      size: effectiveSize,
+    }
   } catch {
+    const ext = path.extname(safePath).slice(1).toLowerCase()
+    return {
+      ...empty,
+      label: ext ? ext.toUpperCase() : '未知音质',
+      format: ext,
+    }
+  }
+}
+
+export async function probeLocalFileQuality(filePath, { throwOnChange = false } = {}) {
+  const empty = buildEmptyProbeResult(filePath, 0)
+  if (!filePath) return empty
+  let fd = null
+  let preStat = null
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY)
+    preStat = fs.fstatSync(fd, { bigint: true })
+    empty.size = Number(preStat.size) || 0
+  } catch {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
+    }
     return empty
   }
 
   try {
-    const meta = await readMetaLite(filePath)
-    const inferred = inferQualityFromAudioMeta(meta, filePath)
-    return {
-      filePath,
-      fileName: path.basename(filePath),
-      quality: inferred.quality,
-      label: inferred.label || qualityLabel(inferred.quality) || '未知音质',
-      bitrate: meta.bitrate || 0,
-      sampleRate: meta.sampleRate || 0,
-      format: meta.format || path.extname(filePath).slice(1),
-      size: empty.size,
+    const result = await probeLocalFileQualityFromFd(fd, filePath, { size: empty.size })
+    let postStat = null
+    let postFstat = null
+    try {
+      postStat = fs.statSync(filePath, { bigint: true })
+      postFstat = fs.fstatSync(fd, { bigint: true })
+    } catch {
+      postStat = null
+      postFstat = null
     }
-  } catch {
-    const ext = path.extname(filePath).slice(1).toUpperCase()
-    return { ...empty, label: ext || '未知音质', format: ext.toLowerCase() }
+    const changed = !postStat
+      || !postFstat
+      || postStat.dev !== preStat.dev
+      || postStat.ino !== preStat.ino
+      || postStat.size !== preStat.size
+      || postStat.mtimeNs !== preStat.mtimeNs
+      || postStat.ctimeNs !== preStat.ctimeNs
+      || postFstat.size !== preStat.size
+      || postFstat.mtimeNs !== preStat.mtimeNs
+      || postFstat.ctimeNs !== preStat.ctimeNs
+    if (changed) {
+      if (throwOnChange) {
+        throw Object.assign(new Error('目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）'), {
+          code: 'FILE_CHANGED_TOCTOU',
+        })
+      }
+      return empty
+    }
+    return result
+  } catch (err) {
+    if (throwOnChange && err?.code === 'FILE_CHANGED_TOCTOU') {
+      throw err
+    }
+    const ext = path.extname(filePath).slice(1).toLowerCase()
+    return {
+      ...empty,
+      label: ext ? ext.toUpperCase() : '未知音质',
+      format: ext,
+    }
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd) } catch {}
+    }
   }
 }
 
-/** 多文件同名时选「音质更好 / 体积更大」的作为代表展示 */
-export async function pickBestExistingFile(filePaths = []) {
+/** 多文件同名时选「满足门槛（若指定）且已实测、音质更好 / 体积更大」的作为代表展示 */
+export async function pickBestExistingFile(filePaths = [], { qualityFloor = '' } = {}) {
   if (!filePaths.length) return null
+  const normalizedFloor = normalizeQualityFloor(qualityFloor)
   const probed = []
   for (const fp of filePaths) {
     probed.push(await probeLocalFileQuality(fp))
   }
+  const tierScore = (item) => {
+    if (normalizedFloor && evaluateVerifiedQualityFloor(item, normalizedFloor).meetsQualityFloor === true) {
+      return 2
+    }
+    return item.qualityVerified ? 1 : 0
+  }
   probed.sort((a, b) => {
-    const ra = qualityRank(a.quality)
-    const rb = qualityRank(b.quality)
+    const ta = tierScore(a)
+    const tb = tierScore(b)
+    if (ta !== tb) return tb - ta
+    const ra = qualityRank(a.qualityVerified ? a.verifiedQuality : a.quality)
+    const rb = qualityRank(b.qualityVerified ? b.verifiedQuality : b.quality)
     if (ra !== rb) return ra - rb
     return (b.size || 0) - (a.size || 0)
   })

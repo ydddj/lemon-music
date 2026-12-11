@@ -1,7 +1,7 @@
 import needle from 'needle'
 import { searchMusic, fetchAlbum, isOnlineMediaBound } from '../plugin/onlineMediaRegistry.js'
 import { searchPluginMedia, fetchPluginAlbum, hasActiveSource } from '../sourceManager.js'
-import { parseFilename, scoreMatch } from './filenameParse.js'
+import { parseFilename, scoreMatch, isPlaceholderName } from './filenameParse.js'
 import { fetchPicBuffer, detectImageMime } from './fetchPic.js'
 import { fetchTrackLyric } from './trackMeta.js'
 import { resolveCoverUrl } from './cover.js'
@@ -422,17 +422,29 @@ export async function matchByFilename(fileName, source = 'wy', limit = 8, album 
   return matchByArtistTitle(parsed.artist, parsed.title, source, limit, parsed, album, folderAlbum)
 }
 
-export async function matchByArtistTitle(artist = '', title = '', source = 'wy', limit = 8, parsedOverride = null, album = '', folderAlbum = '') {
+export async function matchByArtistTitle(artist = '', title = '', source = 'wy', limit = 8, parsedOverride = null, album = '', folderAlbum = '', options = {}) {
   const sdkSource = normalizeTagSource(source)
-  const a = String(artist || '').trim()
+  const allowArtistOnly = Boolean(options?.allowArtistOnly)
+  const rawA = String(artist || '').trim()
+  const a = isPlaceholderName(rawA) ? '' : rawA
   const t = String(title || '').trim()
-  const folderAlb = String(folderAlbum || parsedOverride?.folderAlbum || '').trim()
-  const alb = String(album || parsedOverride?.album || '').trim() || folderAlb
+  const rawFolderAlb = String(folderAlbum || parsedOverride?.folderAlbum || '').trim()
+  const folderAlb = isPlaceholderName(rawFolderAlb) ? '' : rawFolderAlb
+  const rawAlb = String(album || parsedOverride?.album || '').trim()
+  const alb = (isPlaceholderName(rawAlb) ? '' : rawAlb) || folderAlb
+
+  // 拒绝无有效标题盲搜（防止搜 "未知" 或仅凭裸歌手名随机错刮；仅手动单曲搜索允许 allowArtistOnly）
+  const titleIsPlaceholder = Boolean(t && isPlaceholderName(t))
+  if ((!t && (!allowArtistOnly || !a)) || (titleIsPlaceholder && !a)) {
+    return []
+  }
+
   const parsed = parsedOverride
     ? {
       ...parsedOverride,
-      album: alb || String(parsedOverride.album || '').trim(),
-      folderAlbum: folderAlb || String(parsedOverride.folderAlbum || '').trim(),
+      artist: isPlaceholderName(parsedOverride.artist) ? a : (parsedOverride.artist || a),
+      album: alb || (isPlaceholderName(parsedOverride.album) ? '' : String(parsedOverride.album || '').trim()),
+      folderAlbum: folderAlb || (isPlaceholderName(parsedOverride.folderAlbum) ? '' : String(parsedOverride.folderAlbum || '').trim()),
     }
     : {
       title: t,
@@ -448,15 +460,23 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
   if (!parsed.album && alb) parsed.album = alb
   if (!parsed.folderAlbum && folderAlb) parsed.folderAlbum = folderAlb
 
+  if (!parsed.title && (!allowArtistOnly || !parsed.artist)) {
+    return []
+  }
+  if (isPlaceholderName(parsed.title) && !parsed.artist) {
+    return []
+  }
+
   const keywords = []
   // 默认优先「歌名 专辑名」，同名多专辑时更准（issue #23）
-  if (parsed.title && parsed.album) {
+  if (parsed.title && parsed.album && !isPlaceholderName(parsed.title)) {
     // 歌名=专辑名时，「歌名 专辑」会退化成重复词，QQ 等接口常搜不出有效封面
     if (String(parsed.title).trim().toLowerCase() !== String(parsed.album).trim().toLowerCase()) {
       keywords.push(`${parsed.title} ${parsed.album}`)
     }
   }
-  if (parsed.title) keywords.push(parsed.title)
+  // 标题本身是占位词（仅在有真实歌手的真歌场景进入）时，绝不单独裸搜占位标题
+  if (parsed.title && !isPlaceholderName(parsed.title)) keywords.push(parsed.title)
   if (parsed.title && parsed.artist) {
     keywords.push(`${parsed.title} ${parsed.artist}`)
     keywords.push(`${parsed.artist} ${parsed.title}`)
@@ -465,9 +485,9 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
     keywords.push(`${parsed.title} ${parsed.artist} ${parsed.album}`)
   }
   if (parsed.artist && !parsed.title) keywords.push(parsed.artist)
-  if (!keywords.length && parsed.keyword) keywords.push(parsed.keyword)
-  if (parsed.altKeyword) keywords.push(parsed.altKeyword)
-  if (parsed.swapped?.keyword) keywords.push(parsed.swapped.keyword)
+  if (!keywords.length && parsed.keyword && !isPlaceholderName(parsed.keyword)) keywords.push(parsed.keyword)
+  if (parsed.altKeyword && !isPlaceholderName(parsed.altKeyword)) keywords.push(parsed.altKeyword)
+  if (parsed.swapped?.keyword && !isPlaceholderName(parsed.swapped.keyword)) keywords.push(parsed.swapped.keyword)
 
   let best = []
   let fallback = []
@@ -490,8 +510,8 @@ export async function matchByArtistTitle(artist = '', title = '', source = 'wy',
       .map(item => ({ ...item, _score: scoreMatchForTag(item, parsed) }))
       .filter(i => i._score > 0)
   let finalPool = pool
-  if (!finalPool.length && sdkSource !== 'tx' && (parsed.title || parsed.artist)) {
-    return matchByArtistTitle(artist, title, 'tx', limit, parsed, album, folderAlb)
+  if (!finalPool.length && sdkSource !== 'tx' && (parsed.title || (allowArtistOnly && parsed.artist))) {
+    return matchByArtistTitle(artist, title, 'tx', limit, parsed, album, folderAlb, options)
   }
   // 无可靠评分时宁可空结果，勿直接取搜索首条（易串歌歌词）
   if (!finalPool.length) return []

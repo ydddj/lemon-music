@@ -41,7 +41,11 @@ import {
   absStreamRouter,
 } from './routes/audiobookshelf.js'
 import { apiVersionHeader } from './routes/openApi.js'
-import { initDownloadQueue } from './routes/download.js'
+import {
+  initDownloadQueue,
+  markDownloadQueueBootReady,
+  shutdownDownloadQueue,
+} from './routes/download.js'
 import { setupWebSocket } from './ws.js'
 import { loadSource, unloadSource } from './sourceManager.js'
 import {
@@ -86,7 +90,7 @@ const GATEWAY_PREFIX = normalizeGatewayPrefix(
   process.env.GATEWAY_PREFIX || process.env.FNNAS_GATEWAY_PREFIX || '',
 )
 
-/** 默认双栈 `::`；飞牛网页入口走统一网关，端口供第三方直连 */
+/** 默认双栈 `::`（对齐 1.2.21）；飞牛网页入口走统一网关，不强制公网直连端口 */
 function resolveListenHost() {
   const raw = String(process.env.LISTEN_HOST || '').trim()
   if (raw) return raw
@@ -129,7 +133,28 @@ app.locals.socketPath = SOCKET_PATH
 const stripGateway = createGatewayPrefixStripper(GATEWAY_PREFIX)
 if (stripGateway) app.use(stripGateway)
 
-app.use(cors({ origin: true, credentials: true }))
+/** CORS：默认不反射任意 Origin；无 Origin / 同源放行；CORS_ORIGINS 白名单可跨域带凭证 */
+function parseCorsOrigins() {
+  const raw = String(process.env.CORS_ORIGINS || '').trim()
+  if (!raw) return []
+  return raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean)
+}
+const corsAllowlist = new Set(parseCorsOrigins())
+app.use((req, res, next) => {
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true)
+      if (corsAllowlist.has('*') || corsAllowlist.has(origin)) return cb(null, true)
+      try {
+        const host = String(req.headers.host || '').toLowerCase()
+        const originHost = new URL(origin).host.toLowerCase()
+        if (host && originHost === host) return cb(null, true)
+      } catch {}
+      return cb(null, false)
+    },
+    credentials: true,
+  })(req, res, next)
+})
 app.use(express.json({ limit: '25mb' }))
 app.use(apiVersionHeader)
 
@@ -237,7 +262,8 @@ async function restoreActiveSources() {
   }
 }
 
-initDownloadQueue()
+// 先复位上次中断的 downloading 任务为 waiting；待插件与音源均加载就绪后再拉起下载队列与歌单调度器
+initDownloadQueue({ deferPump: true })
 startMemoryGuard()
 
 /** 后台恢复音源沙箱（不阻塞端口监听） */
@@ -252,8 +278,19 @@ function scheduleRestoreActiveSources() {
   return sourcesRestorePromise
 }
 
+let shuttingDown = false
 function shutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
   console.log(`收到 ${signal}，正在关闭服务...`)
+  try {
+    const dlRes = shutdownDownloadQueue()
+    if (dlRes?.abortedCount || dlRes?.resetCount) {
+      console.log(`[shutdown] 已中止 ${dlRes.abortedCount} 个进行中下载，复位 ${dlRes.resetCount} 条任务为 waiting（保留 .part 断点）`)
+    }
+  } catch (e) {
+    console.warn('[shutdown] 下载队列收尾异常:', e?.message || e)
+  }
   stopLibraryAutoWatch()
   import('./utils/discoverFeedWarm.js')
     .then(({ stopDiscoverFeedWarm }) => stopDiscoverFeedWarm())
@@ -281,26 +318,39 @@ function shutdown(signal) {
 
 function startBootJobs() {
   // 启动重活错峰：避免同一分钟内音源元数据 + 库指纹 walk + discover-warm 叠满单核
-  // 0) 插件商店：预置播客/电台/音源功能包按 state 启用（默认全开）
-  setImmediate(() => {
-    import('./plugin/pluginStore.js')
-      .then(({ bootPlugins }) => {
-        console.log('[boot] 加载插件…')
-        return bootPlugins()
-      })
-      .then((r) => {
-        const n = r?.capabilities?.length || 0
-        console.log(`[boot] 插件就绪（${n} 项能力）`)
-      })
-      .catch((e) => console.warn('[boot] 插件加载失败:', e?.message || e))
+  // 0) 插件商店 + 1) 已激活音源并发加载；两者均完成后再放行下载队列与歌单循序调度器（带超时兜底）
+  const pluginsBootPromise = new Promise((resolve) => {
+    setImmediate(() => {
+      import('./plugin/pluginStore.js')
+        .then(({ bootPlugins }) => {
+          console.log('[boot] 加载插件…')
+          return bootPlugins()
+        })
+        .then((r) => {
+          const n = r?.capabilities?.length || 0
+          console.log(`[boot] 插件就绪（${n} 项能力）`)
+        })
+        .catch((e) => console.warn('[boot] 插件加载失败:', e?.message || e))
+        .finally(resolve)
+    })
   })
 
-  // 1) 先后台装音源（搜索/试听依赖），不挡页面静态资源
-  setImmediate(() => {
-    console.log('[boot] 后台加载已激活音源…')
-    scheduleRestoreActiveSources().then(() => {
-      console.log('[boot] 音源加载完成')
+  const sourcesBootPromise = new Promise((resolve) => {
+    setImmediate(() => {
+      console.log('[boot] 后台加载已激活音源…')
+      scheduleRestoreActiveSources()
+        .then(() => {
+          console.log('[boot] 音源加载完成')
+        })
+        .catch((e) => console.warn('[boot] 音源加载失败:', e?.message || e))
+        .finally(resolve)
     })
+  })
+
+  Promise.allSettled([pluginsBootPromise, sourcesBootPromise]).then(() => {
+    if (markDownloadQueueBootReady({ reason: 'boot-ready' })) {
+      console.log('[boot] 插件与音源均已就绪，放行下载队列与歌单调度器')
+    }
   })
 
   // 2) ~5min：刷新音源元数据（会读全部脚本，较重）

@@ -14,4 +14,4 @@ export {
   findSameSongIndex,
   mergeSameSongSnapshots,
   dedupeSameSongs,
-} from '../../shared/songIdentity.js'
+} from '../shared/songIdentity.js'

@@ -4,6 +4,9 @@
 import { searchMusic, AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import { getDisplaySources } from './displaySources.js'
 import { buildMusicInfo } from './musicInfo.js'
+import { splitArtists } from './artistTag.js'
+import { isPlaceholderName } from './filenameParse.js'
+import { toSimplified } from '../shared/zhT2s.js'
 import {
   isSourcePlatformEnabled,
   platformsDeclaredBySource,
@@ -13,27 +16,82 @@ import {
 const MIN_MATCH_SCORE = 60
 
 function normalizeMatchText(s) {
-  return String(s || '')
+  return toSimplified(String(s || ''))
     .toLowerCase()
     .replace(/[（(].*?[）)]/g, '')
     .replace(/[\[【].*?[\]】]/g, '')
-    .replace(/\s+/g, '')
+    .replace(/[\s·・._\-–—'"`~!！?？,，。:：;；/／\\]+/g, '')
     .trim()
 }
 
-export function trackNameArtistScore(candidate, name, artist) {
+/** 提取可比对的歌手 token 列表（含拆分多歌手与括号别名、繁转简、去标点空白） */
+export function extractComparableArtistTokens(raw) {
+  const text = String(raw || '').trim()
+  if (!text || isPlaceholderName(text)) return []
+  const tokens = new Set()
+  const addToken = (piece) => {
+    const clean = toSimplified(String(piece || ''))
+      .toLowerCase()
+      .replace(/[\s·・._\-–—'"`~!！?？,，。:：;；/／\\（）()【】[\]]+/g, '')
+      .trim()
+    if (clean && !isPlaceholderName(clean)) tokens.add(clean)
+  }
+
+  for (const part of splitArtists(text)) {
+    const trimmed = String(part || '').trim()
+    if (!trimmed || isPlaceholderName(trimmed)) continue
+    // 提取括号内外别名，如 "周杰伦 (Jay Chou)" -> "周杰伦" + "jaychou"
+    const parenRe = /[（(]([^（）()]+)[）)]/g
+    let m
+    while ((m = parenRe.exec(trimmed))) {
+      addToken(m[1])
+    }
+    const outer = trimmed.replace(/[（(][^（）()]*[）)]/g, ' ').trim()
+    addToken(outer)
+    addToken(trimmed)
+  }
+  return [...tokens]
+}
+
+/** 判断两个歌手串是否一致（存在同名或高占比包含的歌手 token） */
+export function isArtistConsistent(localArtist, candidateArtist) {
+  const localTokens = extractComparableArtistTokens(localArtist)
+  if (!localTokens.length) return true
+  const candTokens = extractComparableArtistTokens(candidateArtist)
+  if (!candTokens.length) return false
+
+  for (const lt of localTokens) {
+    for (const ct of candTokens) {
+      if (lt === ct) return true
+      if (lt.length >= 2 && ct.length >= 2 && (lt.includes(ct) || ct.includes(lt))) {
+        const ratio = Math.min(lt.length, ct.length) / Math.max(lt.length, ct.length)
+        if (ratio >= 0.5) return true
+      }
+    }
+  }
+  return false
+}
+
+export function trackNameArtistScore(candidate, name, artist, { requireArtistMatch = false } = {}) {
   const cn = normalizeMatchText(candidate?.name || candidate?.songname || '')
-  const ca = normalizeMatchText(candidate?.singer || candidate?.artist || '')
+  const caRaw = candidate?.singer || candidate?.artist || ''
+  const ca = normalizeMatchText(caRaw)
   const n = normalizeMatchText(name)
-  const a = normalizeMatchText(artist)
+  const aRaw = String(artist || '').trim()
+  const a = normalizeMatchText(aRaw)
   if (!cn || !n) return 0
   let score = 0
   if (cn === n) score += 100
   else if (cn.includes(n) || n.includes(cn)) score += 60
   else return 0
-  if (a && ca) {
-    if (ca === a || ca.includes(a) || a.includes(ca)) score += 40
-    else score += 5
+
+  const hasKnownLocalArtist = Boolean(a && !isPlaceholderName(aRaw))
+  if (hasKnownLocalArtist) {
+    const artistConsistent = isArtistConsistent(aRaw, caRaw)
+    if (requireArtistMatch && !artistConsistent) return 0
+    const artistMatched = artistConsistent || Boolean(ca && (ca === a || ca.includes(a) || a.includes(ca)))
+    if (artistMatched) score += 40
+    else if (ca) score += 5
   }
   return score
 }
@@ -83,16 +141,22 @@ export async function findCrossPlatformMatch({
   platform,
   limit = 12,
   allowedSourceIds = null,
+  requireArtistMatch = false,
+  diagnostics = null,
 } = {}) {
   const plat = String(platform || '').trim()
   if (!plat || plat === 'local') return null
   const title = String(name || '').trim()
-  const art = String(singer || artist || '').trim()
+  const rawArt = String(singer || artist || '').trim()
+  const art = isPlaceholderName(rawArt) ? '' : rawArt
   if (!title) return null
 
   const searchOpts = Array.isArray(allowedSourceIds) && allowedSourceIds.length
     ? { allowedSourceIds: allowedSourceIds.map(String).filter(Boolean) }
     : {}
+
+  const enforceArtist = Boolean(requireArtistMatch && art)
+  const earlyBreakScore = art ? 140 : 100
 
   let best = null
   let bestScore = 0
@@ -100,13 +164,19 @@ export async function findCrossPlatformMatch({
     try {
       const result = await searchMusic(keyword, plat, 1, Math.max(8, limit), searchOpts)
       for (const row of result?.list || []) {
-        const score = trackNameArtistScore(row, title, art)
+        const score = trackNameArtistScore(row, title, art, { requireArtistMatch: enforceArtist })
+        if (score === 0 && enforceArtist && diagnostics && typeof diagnostics === 'object') {
+          const titleOnly = trackNameArtistScore(row, title, '')
+          if (titleOnly >= MIN_MATCH_SCORE) {
+            diagnostics.artistMismatchCount = (diagnostics.artistMismatchCount || 0) + 1
+          }
+        }
         if (score > bestScore) {
           bestScore = score
           best = row
         }
       }
-      if (bestScore >= 100) break
+      if (bestScore >= earlyBreakScore) break
     } catch {
       // try next keyword
     }
@@ -127,12 +197,26 @@ export async function findNextCrossPlatformMatch({
   userId = null,
   excludePlatforms = [],
   sourceId = null,
+  allowedSourceIds = null,
+  requireArtistMatch = false,
+  diagnostics = null,
 } = {}) {
   const platforms = sourceId
     ? listPlatformsForSource(userId, sourceId, excludePlatforms)
     : listOnlinePlatforms(userId, excludePlatforms)
+  const effectiveAllowedSourceIds = Array.isArray(allowedSourceIds) && allowedSourceIds.length
+    ? allowedSourceIds
+    : (sourceId ? [sourceId] : null)
   for (const platform of platforms) {
-    const hit = await findCrossPlatformMatch({ name, singer, artist, platform })
+    const hit = await findCrossPlatformMatch({
+      name,
+      singer,
+      artist,
+      platform,
+      allowedSourceIds: effectiveAllowedSourceIds,
+      requireArtistMatch,
+      diagnostics,
+    })
     if (hit) return hit
   }
   return null

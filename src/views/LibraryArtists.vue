@@ -3,16 +3,77 @@
     <div class="page-header-row">
       <button class="btn-ghost btn-sm" @click="$router.back()">← 返回</button>
       <div class="page-title">歌手</div>
+      <div class="sort-tabs" role="tablist" aria-label="歌手排序方式">
+        <button
+          type="button"
+          class="sort-tab"
+          :class="{ active: sort === 'count' }"
+          @click="selectSort('count')"
+        >
+          按曲数
+        </button>
+        <button
+          type="button"
+          class="sort-tab"
+          :class="{ active: sort === 'name' }"
+          @click="selectSort('name')"
+        >
+          按拼音 A–Z
+        </button>
+      </div>
     </div>
 
+    <nav
+      v-if="totalAll > 0 || activeInitial"
+      class="initial-index-bar"
+      aria-label="歌手拼音首字母快速索引"
+    >
+      <button
+        type="button"
+        class="initial-btn initial-btn-all"
+        :class="{ active: !activeInitial }"
+        :title="`全部（${totalAll} 位）`"
+        @click="selectInitial('')"
+      >
+        全部
+      </button>
+      <button
+        v-for="letter in INITIAL_LETTERS"
+        :key="letter"
+        type="button"
+        class="initial-btn"
+        :class="{
+          active: activeInitial === letter,
+          empty: !(initialCounts[letter] > 0) && activeInitial !== letter,
+        }"
+        :disabled="!(initialCounts[letter] > 0) && activeInitial !== letter"
+        :title="`${letter}（${initialCounts[letter] || 0} 位）`"
+        @click="selectInitial(letter)"
+      >
+        {{ letter }}
+      </button>
+    </nav>
+
     <div v-if="loading && !artists.length" class="loading card">正在加载音乐库…</div>
+    <div v-else-if="!artists.length && activeInitial" class="empty card">
+      <p>首字母「{{ activeInitial }}」下暂无歌手</p>
+      <p class="empty-hint">可切换其他字母或查看全部歌手</p>
+      <button type="button" class="btn-ghost btn-sm" @click="selectInitial('')">查看全部歌手</button>
+    </div>
     <div v-else-if="!artists.length" class="empty card">
       <p>暂无歌手</p>
       <p class="empty-hint">歌曲需包含歌手（Artist）标签信息</p>
       <router-link to="/library" class="btn-ghost btn-sm">返回音乐库</router-link>
     </div>
     <section v-else class="artists-panel">
-      <p class="artists-summary">共 {{ total }} 位歌手</p>
+      <p class="artists-summary">
+        <template v-if="activeInitial">
+          首字母「{{ activeInitial }}」共 {{ total }} 位歌手（全部 {{ totalAll }} 位）
+        </template>
+        <template v-else>
+          共 {{ total }} 位歌手
+        </template>
+      </p>
       <div class="artist-grid">
         <button
           v-for="artist in artists"
@@ -33,15 +94,16 @@
         v-model:page="page"
         v-model:page-size="pageSize"
         :total="total"
-        @change-page-size="loadPage"
+        @change-page-size="onChangePageSize"
       />
     </section>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { INITIAL_LETTERS, getPinyinInitial } from '@shared/pinyinInitial.js'
 import { api } from '../api.js'
 import CoverArt from '../components/CoverArt.vue'
 import ListPager from '../components/ListPager.vue'
@@ -51,27 +113,71 @@ import { fetchLibraryArtists, scanLibrary, libraryScanned } from '../stores/libr
 const router = useRouter()
 const artists = ref([])
 const total = ref(0)
+const totalAll = ref(0)
+const initialCounts = ref({})
+const activeInitial = ref('')
+const sort = ref('count')
 const page = ref(1)
 const { pageSize } = useListPageSize()
 const loading = ref(false)
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+let loadSeq = 0
 
 async function loadPage() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const res = await fetchLibraryArtists(api, { page: page.value, limit: pageSize.value, sort: 'count' })
+    const params = {
+      page: page.value,
+      limit: pageSize.value,
+      sort: sort.value,
+    }
+    if (activeInitial.value) params.initial = activeInitial.value
+    const res = await fetchLibraryArtists(api, params)
+    if (seq !== loadSeq) return
     artists.value = res.items
     total.value = res.total
+    totalAll.value = res.totalAll
+    initialCounts.value = res.initialCounts || {}
   } catch {
+    if (seq !== loadSeq) return
     artists.value = []
     total.value = 0
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function selectInitial(letter) {
+  const next = letter || ''
+  if (activeInitial.value === next) return
+  activeInitial.value = next
+  if (page.value !== 1) {
+    page.value = 1
+  } else {
+    loadPage()
+  }
+}
+
+function selectSort(nextSort) {
+  const normalized = nextSort === 'name' ? 'name' : 'count'
+  if (sort.value === normalized) return
+  sort.value = normalized
+  if (page.value !== 1) {
+    page.value = 1
+  } else {
+    loadPage()
+  }
+}
+
+function onChangePageSize() {
+  if (page.value !== 1) {
+    page.value = 1
+  } else {
+    loadPage()
   }
 }
 
 watch(page, () => { loadPage() })
-watch(pageSize, () => { page.value = 1; loadPage() })
 
 onMounted(async () => {
   if (!libraryScanned.value) {
@@ -86,11 +192,7 @@ function openArtist(artist) {
 }
 
 function artistInitial(name) {
-  const n = String(name || '').trim()
-  if (!n) return '?'
-  const first = n[0]
-  if (/[a-zA-Z]/.test(first)) return first.toUpperCase()
-  return first
+  return getPinyinInitial(name)
 }
 </script>
 
@@ -100,9 +202,86 @@ function artistInitial(name) {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
 }
-.page-title { font-size: 22px; font-weight: 600; flex: 1; }
+.page-title { font-size: 22px; font-weight: 600; flex: 1; min-width: 80px; }
+.sort-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card, var(--bg-elevated));
+}
+.sort-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.sort-tab:hover {
+  color: var(--text);
+}
+.sort-tab.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.initial-index-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card, var(--bg-elevated));
+}
+.initial-btn {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+.initial-btn-all {
+  padding: 0 11px;
+  font-weight: 500;
+}
+.initial-btn:hover:not(:disabled) {
+  background: var(--accent-muted);
+  color: var(--accent);
+}
+.initial-btn.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+.initial-btn.empty,
+.initial-btn:disabled {
+  color: var(--text-muted);
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .loading, .empty {
   padding: 40px 20px;
   text-align: center;
@@ -188,6 +367,21 @@ function artistInitial(name) {
 
 @media (max-width: 768px) {
   .page-title { font-size: 18px; }
+  .sort-tab { font-size: 12px; padding: 4px 9px; }
+  .initial-index-bar {
+    gap: 4px;
+    padding: 8px 9px;
+    margin-bottom: 12px;
+  }
+  .initial-btn {
+    min-width: 26px;
+    height: 26px;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+  .initial-btn-all {
+    padding: 0 9px;
+  }
   .artist-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;

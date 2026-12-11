@@ -96,28 +96,6 @@
 - **推荐**：zip，根目录含 `lemon-plugin.json` + `main` 指向的入口文件；
 - **亦可**：单目录（开发用），同级放置清单与入口。
 
-### 4.0 推荐目录（完整功能包）
-
-最小包只需 `lemon-plugin.json` + `index.js`。带自有页面 / HTTP 时建议：
-
-```
-my-plugin/
-├── lemon-plugin.json
-├── package.json          # 建议 { "type": "module", "private": true }
-├── index.js              # activate / deactivate
-├── lib/                  # 服务端路由与业务（Express Router 等）
-└── web/                  # 前端页：definePage(Vue, host)；CSS 同目录
-```
-
-| 路径 | 作用 |
-| --- | --- |
-| `index.js` | 注册 capabilities；`registerHttpRouter`；`registerUi({ nav, routes })` |
-| `lib/*.js` | API 实现；由入口动态 `import` |
-| `web/*.js` | `routes[].entry` 指向的模块；可用 `styleEntry` 挂 `web/*.css`；静态资源经 `/api/plugins/assets/<id>/` |
-| `package.json` | ESM 标记；不要把宿主依赖打进 zip（`express` / `needle` 由宿主链接） |
-
-教程与可运行骨架：[plugin-tutorial.md](./plugin-tutorial.md) · [plugin-examples/hello-ui](./plugin-examples/hello-ui/)。
-
 ```json
 {
   "id": "community.online-sources",

@@ -65,6 +65,14 @@ import { fetchTrackCover, fetchTrackLyric } from './trackMeta.js'
 import { lyricTextToLines } from './subsonicLyrics.js'
 import { normalizeLyricText } from './lyric.js'
 import { lookupArtistBioByName } from './artistBio.js'
+import { getMergedSettings } from './userSettings.js'
+import { probeRemoteAudioDurationSeconds, assertNotPreviewClip } from './audioDuration.js'
+import {
+  isOriginalPlayQuality,
+  normalizeSubsonicOnlineQuality,
+  pickOnlineQualityForChild,
+  resolveSubsonicOnlineQualityLadder,
+} from './subsonicOnlineQuality.js'
 import { getDB } from '../db.js'
 
 const playUrlLimiter = createLimiter(6)
@@ -91,6 +99,18 @@ function readGlobalSettings() {
     return out
   } catch {
     return {}
+  }
+}
+
+function readUserPlayQuality(userId) {
+  try {
+    if (!userId) return 'original'
+    const settings = getMergedSettings(userId)
+    const raw = settings?.['player.playQuality']
+    if (isOriginalPlayQuality(raw)) return 'original'
+    return normalizeSubsonicOnlineQuality(raw) || 'original'
+  } catch {
+    return 'original'
   }
 }
 
@@ -341,28 +361,14 @@ function normalizeOnlineTypes(snap) {
 
 /**
  * 选一条音质给 Subsonic Child（Amcfy 等用 size/bitRate 显示容量）。
- * 优先与当前 stream 默认 128k 对齐；没有则按常见档位从高到低。
+ * 优先对齐用户试听音质设置（默认原音质），无精确匹配时就近回退。
  */
-function pickOnlineQualityMeta(snap) {
+function pickOnlineQualityMeta(snap, preferredQuality = 'original') {
   const types = normalizeOnlineTypes(snap)
-  const byType = new Map()
-  for (const t of types) {
-    const type = String(t?.type || '').trim()
-    if (type) byType.set(type, t)
-  }
-  const order = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']
-  let chosen = byType.get('128k') || null
-  if (!chosen) {
-    for (const q of order) {
-      if (byType.has(q)) {
-        chosen = byType.get(q)
-        break
-      }
-    }
-  }
-  if (!chosen && types[0]) chosen = types[0]
-
-  const quality = String(chosen?.type || snap?.quality || '128k').trim() || '128k'
+  const { quality, chosen } = pickOnlineQualityForChild(types, {
+    preferredQuality,
+    fallbackQuality: snap?.quality,
+  })
   const duration = Math.max(0, Math.round(parseTrackDurationSec(snap) || 0))
   let size = parseAudioSizeBytes(chosen?.size ?? snap?.size)
   let bitRate = bitRateKbpsFromQuality(quality)
@@ -381,11 +387,11 @@ function pickOnlineQualityMeta(snap) {
   }
 }
 
-function suffixFromOnlineSnap(snap) {
-  return pickOnlineQualityMeta(snap).suffix || 'mp3'
+function suffixFromOnlineSnap(snap, preferredQuality = 'original') {
+  return pickOnlineQualityMeta(snap, preferredQuality).suffix || 'mp3'
 }
 
-export function toChildOnlineSong(snap, key) {
+export function toChildOnlineSong(snap, key, opts = {}) {
   const k = String(key || snap?.key || '').trim()
   const id = onlineTrackIdOf(k)
   if (!id) return null
@@ -397,8 +403,9 @@ export function toChildOnlineSong(snap, key) {
   if (!artist || looksLikeOnlineTrackKey(artist)) artist = '未知艺术家'
   if (!album || looksLikeOnlineTrackKey(album)) album = '未知专辑'
   const duration = Math.max(0, Math.round(parseTrackDurationSec(snap) || 0))
-  const qMeta = pickOnlineQualityMeta(snap)
-  const suffix = qMeta.suffix || suffixFromOnlineSnap(snap)
+  const preferredQuality = opts?.preferredQuality || (opts?.userId ? readUserPlayQuality(opts.userId) : 'original')
+  const qMeta = pickOnlineQualityMeta(snap, preferredQuality)
+  const suffix = qMeta.suffix || suffixFromOnlineSnap(snap, preferredQuality)
   const source = String(snap?.source || splitOnlineKey(k)?.source || '').trim()
   const rawAlbumId = String(snap?.albumId || snap?.albumMid || snap?.albummid || '').trim()
   const onlineAlbumId = String(snap?.onlineAlbumId || '').trim()
@@ -987,7 +994,7 @@ export async function getOnlinePlaylistDetail(userId, onlinePlaylistId) {
     })
     if (!trackSnap) continue
     rememberOnlineSnapshot(userId, trackSnap)
-    const child = toChildOnlineSong(trackSnap, trackSnap.key)
+    const child = toChildOnlineSong(trackSnap, trackSnap.key, { userId })
     if (!child) continue
     songs.push({
       ...child,
@@ -1199,8 +1206,9 @@ export async function searchOnlineCatalog(userId, query, {
     if (mapped) artists.push(mapped)
   }
 
+  const preferredQuality = readUserPlayQuality(userId)
   return {
-    song: songSnaps.slice(0, sLimit).map((snap) => toChildOnlineSong(snap, snap.key)).filter(Boolean),
+    song: songSnaps.slice(0, sLimit).map((snap) => toChildOnlineSong(snap, snap.key, { preferredQuality })).filter(Boolean),
     album: albumSnaps.slice(0, aLimit).map((snap) => toOnlineAlbum(snap)).filter(Boolean),
     artist: artists.slice(0, arLimit),
   }
@@ -1267,7 +1275,7 @@ export async function getOnlineAlbumDetail(userId, onlineAlbumId) {
     })
     if (!trackSnap) continue
     rememberOnlineSnapshot(userId, trackSnap)
-    const child = toChildOnlineSong(trackSnap, trackSnap.key)
+    const child = toChildOnlineSong(trackSnap, trackSnap.key, { userId })
     if (!child) continue
     songs.push({
       ...child,
@@ -1342,13 +1350,14 @@ function isAllowedRemoteUrl(raw) {
   }
 }
 
-function guessMimeFromUrl(url) {
+function guessMimeFromUrl(url, fallbackSuffix = 'mp3') {
   const s = String(url || '').toLowerCase()
   if (/\.flac(\?|#|$)/.test(s)) return 'audio/flac'
   if (/\.m4a(\?|#|$)/.test(s) || /\.aac(\?|#|$)/.test(s)) return 'audio/mp4'
   if (/\.ogg(\?|#|$)/.test(s) || /\.opus(\?|#|$)/.test(s)) return 'audio/ogg'
   if (/\.wav(\?|#|$)/.test(s)) return 'audio/wav'
-  return 'audio/mpeg'
+  if (/\.mp3(\?|#|$)/.test(s)) return 'audio/mpeg'
+  return mimeOfAudioSuffix(fallbackSuffix)
 }
 
 function isNonAudioContentType(contentType) {
@@ -1359,7 +1368,7 @@ function isNonAudioContentType(contentType) {
   return false
 }
 
-async function resolveOnlinePlayUrl(userId, snap) {
+async function resolveOnlinePlayUrl(userId, snap, { params = {}, isDownload = false } = {}) {
   const key = String(snap?.key || '').trim()
   const parsed = splitOnlineKey(key)
   const source = String(snap?.source || parsed?.source || '').trim()
@@ -1391,50 +1400,85 @@ async function resolveOnlinePlayUrl(userId, snap) {
     throw err
   }
 
-  const type = '128k'
-  const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
-  const cachedRel = getCachedPlayUrl(cacheKey)
-  // 缓存里是本站 proxy 相对路径，需从中拆出真实 url；没有则重新取链
-  if (cachedRel) {
-    try {
-      const q = new URL(cachedRel, 'http://local').searchParams
-      const u = q.get('url')
-      if (u && isAllowedRemoteUrl(u)) return { url: u, source, cacheKey }
-    } catch { /* re-fetch */ }
+  const userPlayQuality = readUserPlayQuality(userId)
+  const qualityLadder = resolveSubsonicOnlineQualityLadder({
+    params,
+    isDownload,
+    userPlayQuality,
+    availableTypes: normalizeOnlineTypes(snap),
+  })
+  const expectedSec = parseTrackDurationSec(snap) || 0
+  const allowedSourceIds = getStoredActiveSourceIds(userId)
+  const fallbackMode = getSourceFallbackMode(readGlobalSettings())
+
+  let lastError = null
+  for (const type of qualityLadder) {
+    const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
+    let resolvedUrl = ''
+    const cachedRel = getCachedPlayUrl(cacheKey)
+    if (cachedRel) {
+      try {
+        const q = new URL(cachedRel, 'http://local').searchParams
+        const u = q.get('url')
+        if (u && isAllowedRemoteUrl(u)) resolvedUrl = u
+      } catch { /* re-fetch */ }
+    }
+
+    if (!resolvedUrl) {
+      try {
+        const wrapped = await playUrlLimiter(() => getOrFetchPlayUrl(cacheKey, async () => {
+          const result = await withTimeout(
+            requestSourceWithMeta(source, 'musicUrl', {
+              type,
+              quality: type,
+              musicInfo,
+            }, {
+              fallbackMode,
+              allowedSourceIds,
+              userId,
+            }),
+            PLAY_URL_TIMEOUT_MS,
+            '获取播放链接超时',
+          )
+          const url = extractMusicUrl(result.data)
+          if (!url) throw new Error('获取播放链接失败')
+          return `/api/play/proxy?url=${encodeURIComponent(url)}&source=${encodeURIComponent(source)}&ck=${encodeURIComponent(cacheKey)}`
+        }))
+        const q = new URL(wrapped, 'http://local').searchParams
+        const u = q.get('url')
+        if (u && isAllowedRemoteUrl(u)) resolvedUrl = u
+      } catch (e) {
+        lastError = e
+        continue
+      }
+    }
+
+    if (!resolvedUrl) continue
+
+    // 下载场景：落盘前校验是否为短试听/推广口播片段，拦截后清缓存并尝试下一档音质
+    if (isDownload) {
+      try {
+        const actualSec = await probeRemoteAudioDurationSeconds(resolvedUrl, { source, quality: type })
+        const previewErr = assertNotPreviewClip(actualSec, expectedSec, { forDownload: true })
+        if (previewErr) {
+          clearCachedPlayUrl(cacheKey)
+          lastError = previewErr
+          continue
+        }
+      } catch { /* 探测异常时不阻断正常下载 */ }
+    }
+
+    return { url: resolvedUrl, source, cacheKey, quality: type }
   }
 
-  const allowedSourceIds = getStoredActiveSourceIds(userId)
-  const wrapped = await playUrlLimiter(() => getOrFetchPlayUrl(cacheKey, async () => {
-    const result = await withTimeout(
-      requestSourceWithMeta(source, 'musicUrl', {
-        type,
-        quality: type,
-        musicInfo,
-      }, {
-        fallbackMode: getSourceFallbackMode(readGlobalSettings()),
-        allowedSourceIds,
-        userId,
-      }),
-      PLAY_URL_TIMEOUT_MS,
-      '获取播放链接超时',
-    )
-    const url = extractMusicUrl(result.data)
-    if (!url) throw new Error('获取播放链接失败')
-    return `/api/play/proxy?url=${encodeURIComponent(url)}&source=${encodeURIComponent(source)}&ck=${encodeURIComponent(cacheKey)}`
-  }))
-
-  try {
-    const q = new URL(wrapped, 'http://local').searchParams
-    const u = q.get('url')
-    if (u && isAllowedRemoteUrl(u)) return { url: u, source, cacheKey }
-  } catch { /* fallthrough */ }
+  if (lastError) throw lastError
   const err = new Error('获取播放链接失败')
   err.code = 0
   throw err
 }
 
-/** Subsonic stream：按网络曲 id 取链并反向代理 */
-export async function streamOnlineTrack(req, res, onlineId) {
+/** Subsonic stream/download：按网络曲 id 及请求音质阶梯取链并反向代理 */
+export async function streamOnlineTrack(req, res, onlineId, { params = {}, isDownload = false } = {}) {
   const key = parseOnlineTrackId(onlineId)
   if (!key) {
     return { ok: false, code: 70, message: 'Song not found' }
@@ -1446,7 +1490,7 @@ export async function streamOnlineTrack(req, res, onlineId) {
 
   let resolved
   try {
-    resolved = await resolveOnlinePlayUrl(req.user.id, snap)
+    resolved = await resolveOnlinePlayUrl(req.user.id, snap, { params, isDownload })
   } catch (e) {
     return {
       ok: false,
@@ -1455,7 +1499,7 @@ export async function streamOnlineTrack(req, res, onlineId) {
     }
   }
 
-  const { url, source, cacheKey } = resolved
+  const { url, source, cacheKey, quality } = resolved
   const headers = buildMusicCdnHeaders(source, req.headers.range ? { Range: req.headers.range } : {})
   const upstream = needle.get(url, {
     follow_max: 5,
@@ -1495,7 +1539,10 @@ export async function streamOnlineTrack(req, res, onlineId) {
       fail(502, '远程音频返回了非音频内容')
       return
     }
-    const mime = rawMime || guessMimeFromUrl(url)
+    const fallbackSuffix = suffixFromQuality(quality)
+    const mime = (rawMime && rawMime !== 'application/octet-stream')
+      ? rawMime
+      : guessMimeFromUrl(url, fallbackSuffix)
     res.setHeader('Content-Type', mime || 'audio/mpeg')
     res.setHeader('Accept-Ranges', 'bytes')
     res.setHeader('Cache-Control', 'private, no-cache')

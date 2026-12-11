@@ -11,6 +11,8 @@ export function getDB() {
 export function initDB(configPath) {
   fs.mkdirSync(configPath, { recursive: true })
   db = new Database(path.join(configPath, 'lx-music.db'))
+  // SQLite 默认关闭外键；开启后方可生效 ON DELETE CASCADE
+  db.pragma('foreign_keys = ON')
   db.pragma('journal_mode = WAL')
   db.pragma('busy_timeout = 5000')
   // 大曲库（十万级）默认 2MB 页缓存会把随机读打满盘；WAL 下这些设置可回滚、风险低
@@ -138,9 +140,9 @@ export function initDB(configPath) {
     'source.active': '[]',
     'source.fault': '',
     'player.coverStyle': 'disc',
-    'player.visualizer': 'true',
+    'player.visualizer': 'false',
     'player.visualizerStyle': 'classic',
-    'player.playQuality': '128k',
+    'player.playQuality': 'original',
     'ui.theme': 'dark',
     'ui.librarySongColumns': '2',
     'file.paths': '[]',
@@ -262,4 +264,22 @@ function migrateSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_podcast_episodes_feed ON podcast_episodes(feed_id, pub_date DESC);
   `)
+
+  try {
+    // 表就绪后再清孤儿，避免历史脏数据与外键冲突
+    const cleanup = (sql) => {
+      try { db.exec(sql) } catch {}
+    }
+    cleanup('DELETE FROM auth_tokens WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM user_settings WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM podcast_feeds WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM podcast_progress WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM podcast_favorites WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM radio_stations WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM playlist_download_jobs WHERE user_id NOT IN (SELECT id FROM users)')
+    cleanup('DELETE FROM podcast_episodes WHERE feed_id NOT IN (SELECT id FROM podcast_feeds)')
+  } catch (e) {
+    console.warn('[db] orphan cleanup skipped:', e?.message || e)
+  }
 }

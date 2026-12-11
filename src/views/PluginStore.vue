@@ -4,7 +4,7 @@
       <div>
         <h2>插件商店</h2>
         <p class="page-desc">
-          浏览并管理扩展能力：官方预置可一键启用；亦可从 GitHub 在线目录安装，或本地导入 zip。
+          浏览并管理扩展能力：官方预置可一键启用；可从在线商店目录安装，或本地导入 zip。可添加多个第三方商店并切换。
         </p>
       </div>
       <div class="head-actions">
@@ -12,10 +12,21 @@
         <button type="button" class="btn-ghost btn-sm" :disabled="loading || onlineLoading" @click="reloadAll">
           刷新
         </button>
-        <label v-if="isAdmin" class="btn-primary btn-sm import-btn">
-          导入 zip
-          <input type="file" accept=".zip,application/zip" hidden :disabled="busy" @change="onImport" />
-        </label>
+        <template v-if="isAdmin">
+          <button type="button" class="btn-primary btn-sm" :disabled="busy" @click="openImportPicker">
+            {{ busy ? '导入中…' : '导入 zip' }}
+          </button>
+          <input
+            ref="zipInput"
+            type="file"
+            accept=".zip,application/zip"
+            hidden
+            @change="onImport"
+          />
+        </template>
+        <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="openStoreModal">
+          商店列表
+        </button>
       </div>
     </header>
 
@@ -33,21 +44,30 @@
     <section class="plugin-section">
       <div class="section-head">
         <h3 class="section-title">在线目录</h3>
-        <span v-if="onlineMeta" class="section-meta text-muted">
-          <template v-if="onlineMeta.updatedAt">更新于 {{ onlineMeta.updatedAt }}</template>
-          <template v-if="onlineMeta.localFallback"> · 本机目录</template>
-          <template v-else-if="onlineMeta.cached"> · 缓存</template>
-          <template v-if="onlineMeta.stale"> · 离线缓存</template>
-          <template v-if="onlinePlugins.length"> · {{ onlinePlugins.length }} 项</template>
+        <span v-if="onlineMeta || onlineLoading" class="section-meta text-muted">
+          <template v-if="onlineLoading">刷新中…</template>
+          <template v-else-if="onlineMeta">
+            <template v-if="activeStoreName">{{ activeStoreName }} · </template>
+            <template v-if="onlineMeta.updatedAt">更新于 {{ onlineMeta.updatedAt }}</template>
+            <template v-if="storeCustom"> · 第三方</template>
+            <template v-else-if="onlineMeta.localFallback"> · 本机目录</template>
+            <template v-else-if="onlineMeta.refreshed"> · 已清缓存</template>
+            <template v-else-if="onlineMeta.cached"> · 缓存</template>
+            <template v-if="onlineMeta.stale"> · 离线缓存</template>
+            <template v-if="onlinePlugins.length"> · {{ onlinePlugins.length }} 项</template>
+          </template>
         </span>
-        <a class="section-meta" :href="onlineCatalogDocUrl" target="_blank" rel="noopener">catalog.json</a>
       </div>
-      <div v-if="onlineLoading && !onlinePlugins.length" class="empty">正在拉取插件目录…</div>
+
+      <!-- 已有目录数据时不要挡「均已安装」空态；仅首次无数据才显示拉取中 -->
+      <div v-if="onlineLoading && !online" class="empty">正在拉取插件目录…</div>
       <p v-else-if="onlineError" class="banner error soft">{{ onlineError }}</p>
       <div v-else-if="!onlinePlugins.length" class="empty">
         {{ onlineCatalogTotal
           ? '目录中的插件均已在本机安装（有新版本时会出现在此处）'
-          : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）' }}
+          : (storeCustom
+            ? '第三方商店目录暂无条目（请检查商店地址或点刷新）'
+            : '在线目录暂无条目（若刚推送 GitHub，点刷新；或确认本机 plugin-packs/catalog.json 已有插件）') }}
       </div>
       <ul v-else class="plugin-list">
         <li v-for="p in onlinePlugins" :key="'online-' + p.id" class="plugin-card card">
@@ -101,11 +121,11 @@
               <a
                 v-if="p.zipUrl"
                 class="btn-ghost btn-sm linkish"
-                :href="p.zipUrl"
+                :href="p.zipUrlGithub ? p.zipUrl : (p.zipUrlOrigin || p.zipUrl)"
                 target="_blank"
                 rel="noopener"
                 :title="p.zipUrlOrigin || p.zipUrl"
-              >加速下载</a>
+              >{{ p.zipUrlGithub ? '加速下载' : '下载' }}</a>
             </template>
             <p v-else class="text-muted tip">仅管理员可安装</p>
           </div>
@@ -172,35 +192,115 @@
       </ul>
     </section>
 
-    <ConfirmModal
-      :open="Boolean(uninstallTarget)"
-      title="卸载插件"
-      :message="uninstallTarget ? `确定卸载「${uninstallTarget.name}」？` : ''"
-      hint="预置插件不可卸载。卸载后需重新导入或从商店安装。"
-      confirm-text="卸载"
-      cancel-text="取消"
-      danger
-      :busy="Boolean(uninstallTarget && busyId === uninstallTarget.id)"
-      busy-text="卸载中…"
-      @cancel="closeUninstallConfirm"
-      @confirm="confirmUninstall"
-    />
+    <div
+      v-if="storeModalOpen"
+      class="store-modal-mask"
+      @click.self="closeStoreModal"
+    >
+      <div
+        class="store-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="store-modal-title"
+        tabindex="-1"
+        ref="storeModalEl"
+      >
+          <div class="store-modal-head">
+            <div>
+              <h3 id="store-modal-title">商店列表</h3>
+              <p class="text-muted tip">官方不可改删。GitHub 走加速、其它直连；添加/改地址时会校验 catalog.json 是否规范。</p>
+            </div>
+            <div class="store-modal-head-actions">
+              <button
+                v-if="isAdmin"
+                type="button"
+                class="btn-primary btn-sm"
+                :disabled="storeBusy"
+                @click="openAddStore"
+              >
+                添加商店
+              </button>
+              <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="closeStoreModal">关闭</button>
+            </div>
+          </div>
+
+          <ul class="store-entries">
+            <li
+              v-for="s in storeList"
+              :key="s.id"
+              class="store-entry"
+              :data-active="s.id === activeStoreId ? 'true' : 'false'"
+            >
+              <button
+                type="button"
+                class="store-select"
+                :disabled="storeBusy || s.id === activeStoreId || !isAdmin"
+                :title="!isAdmin ? '仅管理员可切换商店' : (s.id === activeStoreId ? '当前商店' : '切换到此商店')"
+                @click="switchStore(s)"
+              >
+                <span class="store-radio" :data-on="s.id === activeStoreId ? 'true' : 'false'" />
+                <span class="store-entry-main">
+                  <span class="store-entry-name">
+                    {{ s.name }}
+                    <span v-if="s.builtin" class="badge" data-kind="preset">官方</span>
+                    <span v-if="s.github" class="badge" data-kind="sources">GitHub 加速</span>
+                    <span v-else class="badge">直连</span>
+                    <span v-if="s.id === activeStoreId" class="badge on">当前</span>
+                  </span>
+                  <span class="store-entry-url text-muted">{{ s.url }}</span>
+                </span>
+              </button>
+              <div v-if="isAdmin && !s.builtin" class="store-entry-actions">
+                <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="openEditStore(s)">修改</button>
+                <button type="button" class="btn-ghost btn-sm danger" :disabled="storeBusy" @click="removeStore(s)">删除</button>
+              </div>
+            </li>
+          </ul>
+
+          <div v-if="isAdmin && storeFormOpen" class="store-form">
+            <div class="store-form-title">{{ storeFormMode === 'edit' ? '修改商店' : '添加商店' }}</div>
+            <label class="store-form-field">
+              <span>名称</span>
+              <input v-model="storeFormName" class="store-url-input" type="text" maxlength="64" placeholder="第三方商店" :disabled="storeBusy" />
+            </label>
+            <label class="store-form-field">
+              <span>catalog.json 地址</span>
+              <input
+                v-model="storeFormUrl"
+                class="store-url-input"
+                type="url"
+                spellcheck="false"
+                placeholder="https://…/catalog.json"
+                :disabled="storeBusy"
+                @keydown.enter.prevent="submitStoreForm"
+              />
+              <span class="tip">须为规范 catalog.json（含 plugins 数组即可，可为空）。GitHub 走加速，其它直连。</span>
+            </label>
+            <div class="store-form-actions">
+              <button type="button" class="btn-primary btn-sm" :disabled="storeBusy || !storeFormUrl.trim()" @click="submitStoreForm">
+                {{ storeBusy ? '校验中…' : (storeFormMode === 'edit' ? '保存' : '添加并切换') }}
+              </button>
+              <button type="button" class="btn-ghost btn-sm" :disabled="storeBusy" @click="closeStoreForm">取消</button>
+            </div>
+          </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
 import { loadPluginUi } from '../stores/pluginUi.js'
-import ConfirmModal from '../components/ConfirmModal.vue'
+import { syncPluginUpdatesFromCatalog } from '../composables/usePluginStoreUpdates.js'
 
 defineOptions({ name: 'PluginStore' })
 
 const pluginDocUrl = `${REPO_URL}/blob/main/docs/plugin-tutorial.md`
-const onlineCatalogDocUrl = `${REPO_URL}/blob/main/plugin-packs/catalog.json`
+const DEFAULT_FALLBACK_STORE = 'https://raw.githubusercontent.com/jia070310/lemon-music/main/plugin-packs/catalog.json'
 
 const loading = ref(false)
 const onlineLoading = ref(false)
@@ -211,6 +311,71 @@ const onlineError = ref('')
 const notice = ref('')
 const catalog = ref(null)
 const online = ref(null)
+const zipInput = ref(null)
+
+const storeList = ref([])
+const activeStoreId = ref('official')
+const activeStoreName = ref('官方商店')
+const storeUrl = ref(DEFAULT_FALLBACK_STORE)
+const storeCustom = ref(false)
+const storeBusy = ref(false)
+const storeModalOpen = ref(false)
+const storeModalEl = ref(null)
+const storeFormOpen = ref(false)
+const storeFormMode = ref('add') // add | edit
+const storeFormId = ref('')
+const storeFormName = ref('')
+const storeFormUrl = ref('')
+
+function onStoreModalKeydown(e) {
+  if (e.key === 'Escape' && storeModalOpen.value) {
+    e.preventDefault()
+    closeStoreModal()
+  }
+}
+
+async function openStoreModal() {
+  storeModalOpen.value = true
+  await reloadStoreInfo()
+  await nextTick()
+  storeModalEl.value?.focus?.()
+}
+
+function closeStoreModal() {
+  if (storeBusy.value) return
+  storeModalOpen.value = false
+  closeStoreForm()
+}
+
+watch(storeModalOpen, (open) => {
+  if (open) window.addEventListener('keydown', onStoreModalKeydown)
+  else window.removeEventListener('keydown', onStoreModalKeydown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onStoreModalKeydown)
+})
+
+function applyStoreInfo(info) {
+  if (!info || typeof info !== 'object') return
+  const list = Array.isArray(info.stores) ? info.stores : []
+  storeList.value = list.length
+    ? list
+    : [{ id: 'official', name: '官方商店', url: DEFAULT_FALLBACK_STORE, builtin: true }]
+  activeStoreId.value = String(info.activeId || info.storeId || 'official')
+  activeStoreName.value = String(info.name || info.storeName || '官方商店')
+  storeUrl.value = String(info.url || info.storeUrl || DEFAULT_FALLBACK_STORE).trim()
+  storeCustom.value = Boolean(info.custom ?? info.storeCustom)
+}
+
+function openImportPicker() {
+  if (busy.value) return
+  const el = zipInput.value
+  if (!el) return
+  // 每次打开前清空，避免选同一文件不触发 change；也不要因目录刷新卡住而禁死 input
+  el.value = ''
+  el.click()
+}
 
 const plugins = computed(() => catalog.value?.plugins || [])
 const capabilities = computed(() => catalog.value?.capabilities || [])
@@ -233,6 +398,7 @@ const onlineMeta = computed(() => {
     cached: Boolean(online.value.cached),
     stale: Boolean(online.value.stale),
     localFallback: Boolean(online.value.localFallback),
+    refreshed: Boolean(online.value.refreshed),
   }
 })
 
@@ -259,11 +425,118 @@ async function reloadOnline(force = false) {
   onlineError.value = ''
   try {
     const res = await api.plugins.online({ refresh: force })
-    online.value = res?.data || res
+    const data = res?.data || res
+    online.value = data
+    syncPluginUpdatesFromCatalog(data)
+    if (data?.stores || data?.storeUrl) applyStoreInfo(data)
   } catch (e) {
     onlineError.value = formatUserError(e, '获取在线插件列表失败（请检查网络或稍后重试）')
   } finally {
     onlineLoading.value = false
+  }
+}
+
+async function reloadStoreInfo() {
+  try {
+    const res = await api.plugins.storeCatalog()
+    applyStoreInfo(res?.data || res)
+  } catch {
+    /* 目录接口也会带回商店信息 */
+  }
+}
+
+function openAddStore() {
+  storeFormMode.value = 'add'
+  storeFormId.value = ''
+  storeFormName.value = ''
+  storeFormUrl.value = ''
+  storeFormOpen.value = true
+}
+
+function openEditStore(s) {
+  if (!s || s.builtin) return
+  storeFormMode.value = 'edit'
+  storeFormId.value = s.id
+  storeFormName.value = s.name || ''
+  storeFormUrl.value = s.url || ''
+  storeFormOpen.value = true
+}
+
+function closeStoreForm() {
+  storeFormOpen.value = false
+  storeFormId.value = ''
+  storeFormName.value = ''
+  storeFormUrl.value = ''
+}
+
+async function submitStoreForm() {
+  if (!isAdmin.value || storeBusy.value) return
+  const url = String(storeFormUrl.value || '').trim()
+  if (!url) return
+  storeBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const payload = {
+      name: String(storeFormName.value || '').trim(),
+      url,
+    }
+    const res = storeFormMode.value === 'edit'
+      ? await api.plugins.updateStoreCatalog(storeFormId.value, payload)
+      : await api.plugins.addStoreCatalog(payload)
+    const editing = storeFormMode.value === 'edit'
+    const data = res?.data || res
+    applyStoreInfo(data)
+    closeStoreForm()
+    const v = data?.validation
+    const countTip = v?.validCount != null ? `（可用插件 ${v.validCount} 项）` : ''
+    notice.value = editing ? `商店已更新${countTip}` : `已添加并切换到该商店${countTip}`
+    await reloadOnline(true)
+  } catch (e) {
+    error.value = formatUserError(e, storeFormMode.value === 'edit' ? '修改商店失败' : '添加商店失败')
+  } finally {
+    storeBusy.value = false
+  }
+}
+
+async function switchStore(s) {
+  if (!s?.id || s.id === activeStoreId.value || storeBusy.value) return
+  if (!isAdmin.value) {
+    error.value = '仅管理员可切换商店'
+    return
+  }
+  storeBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await api.plugins.setActiveStoreCatalog(s.id)
+    applyStoreInfo(res?.data || res)
+    notice.value = `已切换到「${s.name || '商店'}」`
+    await reloadOnline(true)
+  } catch (e) {
+    error.value = formatUserError(e, '切换商店失败')
+  } finally {
+    storeBusy.value = false
+  }
+}
+
+async function removeStore(s) {
+  if (!isAdmin.value || !s?.id || s.builtin || storeBusy.value) return
+  if (!confirm(`确定删除商店「${s.name}」？`)) return
+  storeBusy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const wasActive = s.id === activeStoreId.value
+    const res = await api.plugins.removeStoreCatalog(s.id)
+    applyStoreInfo(res?.data || res)
+    notice.value = `已删除「${s.name}」`
+    closeStoreForm()
+    if (wasActive) await reloadOnline(true)
+  } catch (e) {
+    error.value = formatUserError(e, '删除商店失败')
+  } finally {
+    storeBusy.value = false
   }
 }
 
@@ -285,12 +558,12 @@ async function enable(p) {
   try {
     await applyCatalog(await api.plugins.enable(p.id))
     notice.value = `已启用「${p.name}」`
-    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '启用失败')
   } finally {
     busyId.value = ''
   }
+  reloadOnline(false).catch(() => {})
 }
 
 async function disable(p) {
@@ -300,12 +573,12 @@ async function disable(p) {
   try {
     await applyCatalog(await api.plugins.disable(p.id))
     notice.value = `已停用「${p.name}」`
-    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '停用失败')
   } finally {
     busyId.value = ''
   }
+  reloadOnline(false).catch(() => {})
 }
 
 async function enableLocal(p) {
@@ -316,34 +589,20 @@ async function disableLocal(p) {
   await disable({ id: p.id, name: p.name })
 }
 
-const uninstallTarget = ref(null)
-
-function uninstall(p) {
-  if (!p || p.bundled) return
-  uninstallTarget.value = { id: p.id, name: p.name }
-}
-
-function closeUninstallConfirm() {
-  if (uninstallTarget.value && busyId.value === uninstallTarget.value.id) return
-  uninstallTarget.value = null
-}
-
-async function confirmUninstall() {
-  const p = uninstallTarget.value
-  if (!p) return
+async function uninstall(p) {
+  if (!confirm(`确定卸载「${p.name}」？预置插件不可卸载。`)) return
   busyId.value = p.id
   error.value = ''
   notice.value = ''
   try {
     await applyCatalog(await api.plugins.uninstall(p.id))
     notice.value = `已卸载「${p.name}」`
-    uninstallTarget.value = null
-    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '卸载失败')
   } finally {
     busyId.value = ''
   }
+  reloadOnline(false).catch(() => {})
 }
 
 async function installOnline(p) {
@@ -357,17 +616,18 @@ async function installOnline(p) {
       zipUrls: p.zipUrls,
     }))
     notice.value = p.updateAvailable ? `已更新并启用「${p.name}」` : `已安装并启用「${p.name}」`
-    await reloadOnline(true)
   } catch (e) {
     error.value = formatUserError(e, '在线安装失败')
   } finally {
     busyId.value = ''
   }
+  reloadOnline(true).catch(() => {})
 }
 
 async function onImport(ev) {
-  const file = ev.target?.files?.[0]
-  ev.target.value = ''
+  const input = ev.target
+  const file = input?.files?.[0]
+  if (input) input.value = ''
   if (!file) return
   busy.value = true
   error.value = ''
@@ -375,16 +635,17 @@ async function onImport(ev) {
   try {
     await applyCatalog(await api.plugins.importZip(file))
     notice.value = '插件已导入并启用'
-    await reloadOnline(false)
   } catch (e) {
     error.value = formatUserError(e, '导入失败')
   } finally {
     busy.value = false
   }
+  // 目录刷新独立进行，失败/超时不再挡住再次导入
+  reloadOnline(false).catch(() => {})
 }
 
 onMounted(async () => {
-  await Promise.all([reloadLocal(), reloadOnline(false)])
+  await Promise.all([reloadStoreInfo(), reloadLocal(), reloadOnline(false)])
 })
 </script>
 
@@ -416,11 +677,6 @@ onMounted(async () => {
   gap: 8px;
   flex-shrink: 0;
   flex-wrap: wrap;
-}
-.import-btn {
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
 }
 .banner {
   padding: 10px 12px;
@@ -473,6 +729,153 @@ onMounted(async () => {
 }
 .section-meta {
   font-size: 0.8rem;
+}
+.store-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: rgba(0, 0, 0, 0.55);
+}
+.store-modal {
+  width: min(640px, 100%);
+  max-height: min(80vh, 720px);
+  overflow: auto;
+  padding: 16px 18px 18px;
+  border-radius: 12px;
+  background: var(--surface, #1c1c1c);
+  color: var(--text, #eee);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+  outline: none;
+}
+.store-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.store-modal-head h3 {
+  margin: 0 0 4px;
+  font-size: 1.05rem;
+}
+.store-modal-head-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.store-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.store-entry {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+.store-entry[data-active='true'] {
+  border-color: color-mix(in srgb, var(--accent, #6a4) 45%, transparent);
+  background: color-mix(in srgb, var(--accent, #6a4) 8%, transparent);
+}
+.store-select {
+  flex: 1 1 220px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  min-width: 0;
+}
+.store-select:disabled {
+  cursor: default;
+}
+.store-radio {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 2px solid var(--text-muted, #888);
+  flex-shrink: 0;
+}
+.store-radio[data-on='true'] {
+  border-color: var(--accent, #6a4);
+  box-shadow: inset 0 0 0 3px var(--accent, #6a4);
+}
+.store-entry-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.store-entry-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.store-entry-url {
+  font-size: 0.75rem;
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.store-entry-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
+}
+.store-form {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.store-form-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.store-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--text-muted, #888);
+}
+.store-url-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  background: var(--surface, transparent);
+  color: var(--text, inherit);
+  font-size: 0.85rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.store-form-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .plugin-list {
   list-style: none;

@@ -1,6 +1,8 @@
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
+import { getPinyinInitial } from '../shared/pinyinInitial.js'
+import { requireAdmin } from '../middleware/auth.js'
 import {
   getMusicPaths,
   getMusicPathsForUser,
@@ -74,7 +76,9 @@ import {
   getCustomPlaylists,
   setCustomPlaylists,
   getLibraryUserData,
+  parseSafeUserDataRevision,
   setLibraryUserData,
+  updateLibraryUserDataWithOptimisticLock,
 } from '../utils/libraryUserData.js'
 import {
   getArtistMetaFromIndex,
@@ -180,12 +184,15 @@ libraryRouter.get('/artists', (req, res) => {
       limit: req.query.limit,
       q: req.query.q,
       sort: req.query.sort,
+      initial: req.query.initial,
       dirs: userDirs,
     })
     res.json({
       ok: true,
       data: result.items,
       total: result.total,
+      totalAll: result.totalAll,
+      initialCounts: result.initialCounts,
       page: result.page,
       limit: result.limit,
     })
@@ -448,7 +455,7 @@ libraryRouter.get('/scan-settings', (_req, res) => {
   }
 })
 
-libraryRouter.put('/scan-settings', (req, res) => {
+libraryRouter.put('/scan-settings', requireAdmin, (req, res) => {
   try {
     const { autoMode, autoDirs, watchEnabled, watchIntervalSec } = req.body || {}
     const data = setLibraryScanSettings({ autoMode, autoDirs, watchEnabled, watchIntervalSec })
@@ -552,7 +559,7 @@ libraryRouter.get('/scan-status', (_req, res) => {
 })
 
 /** 启动本地情绪分析（SensMe 风格） */
-libraryRouter.post('/mood/analyze-start', async (req, res) => {
+libraryRouter.post('/mood/analyze-start', requireAdmin, async (req, res) => {
   try {
     const { assertFfmpegFeatureReady } = await import('../utils/apePlay.js')
     await assertFfmpegFeatureReady('进行情绪分析')
@@ -589,7 +596,7 @@ libraryRouter.post('/mood/analyze-start', async (req, res) => {
   }
 })
 
-libraryRouter.post('/mood/analyze-stop', (_req, res) => {
+libraryRouter.post('/mood/analyze-stop', requireAdmin, (_req, res) => {
   try {
     const mood = stopMoodAnalyzeJob()
     res.json({ ok: true, mood })
@@ -626,7 +633,7 @@ libraryRouter.get('/mood/ai-status', async (req, res) => {
 })
 
 /** 一键准备：便携 Python + venv + pip essentia + 模型（异步，前端轮询状态） */
-libraryRouter.post('/mood/ai-prepare', async (_req, res) => {
+libraryRouter.post('/mood/ai-prepare', requireAdmin, async (_req, res) => {
   try {
     // 异步跑向导，立刻返回当前进度；前端轮询 /mood/ai-prepare-status
     runMoodAiPrepareWizard().catch(() => {})
@@ -694,7 +701,12 @@ libraryRouter.post('/scan-batch', async (req, res) => {
     if (files.length > 100) {
       return res.status(400).json({ error: '单次最多扫描 100 个文件' })
     }
-    const data = await scanBatchAndCache(files)
+    const userId = req.user?.id
+    const allowed = files.filter((fp) => isAllowedMediaPath(fp, { userId }))
+    if (!allowed.length) {
+      return res.status(403).json({ error: '无权扫描这些文件' })
+    }
+    const data = await scanBatchAndCache(allowed)
     if (data?.length) bumpLibraryIndexRevision()
     res.json({ ok: true, data })
   } catch (e) {
@@ -1083,9 +1095,9 @@ libraryRouter.get('/user-data', (req, res) => {
     res.setHeader('Cache-Control', 'private, no-cache')
 
     const sinceRaw = req.query.sinceRevision
-    const since = sinceRaw !== undefined && sinceRaw !== '' ? Number(sinceRaw) : NaN
+    const since = sinceRaw !== undefined && sinceRaw !== '' ? parseSafeUserDataRevision(sinceRaw) : null
     const inm = String(req.headers['if-none-match'] || '').trim()
-    if ((Number.isFinite(since) && since === rev) || (inm && inm === etag)) {
+    if ((since !== null && since === rev) || (inm && inm === etag)) {
       if (inm && inm === etag) return res.status(304).end()
       return res.json({ ok: true, unchanged: true, revision: rev })
     }
@@ -1133,53 +1145,31 @@ libraryRouter.put('/user-data', (req, res) => {
       return res.status(400).json({ error: 'playStats 必须是数组' })
     }
 
-    const current = getLibraryUserData(req.user.id)
-    const serverRev = Number(current.revision) || 0
-    const hasBase = baseRevision !== undefined && baseRevision !== null && baseRevision !== ''
-    const hasRev = revision !== undefined && revision !== null && revision !== ''
-
-    if (hasBase) {
-      const base = Number(baseRevision)
-      if (!Number.isFinite(base) || base !== serverRev) {
-        return res.status(409).json({
-          ok: false,
-          error: 'user-data revision 冲突',
-          code: 'REVISION_CONFLICT',
-          serverRevision: serverRev,
-          baseRevision: Number.isFinite(base) ? base : baseRevision,
-          data: current,
-        })
-      }
-    } else if (hasRev) {
-      const nextRev = Number(revision)
-      if (!Number.isFinite(nextRev) || nextRev <= serverRev) {
-        return res.status(409).json({
-          ok: false,
-          error: 'user-data revision 冲突（需大于服务端当前 revision）',
-          code: 'REVISION_CONFLICT',
-          serverRevision: serverRev,
-          clientRevision: Number.isFinite(nextRev) ? nextRev : revision,
-          data: current,
-        })
-      }
-    }
-
-    const nextRevision = hasRev
-      ? Number(revision)
-      : (hasBase ? serverRev + 1 : serverRev)
-
-    setLibraryUserData(req.user.id, {
+    const outcome = updateLibraryUserDataWithOptimisticLock(req.user.id, {
       playlists,
       favorites,
       favoriteAlbums,
       favoriteArtists,
       recentPlays,
       playStats,
-      revision: (hasRev || hasBase) ? nextRevision : undefined,
+      baseRevision,
+      revision,
     }, { origin: 'user' })
-    notifyLibraryUserDataChanged(req.user.id, { revision: (hasRev || hasBase) ? nextRevision : serverRev })
-    const saved = getLibraryUserData(req.user.id)
-    res.json({ ok: true, revision: saved.revision, data: saved })
+
+    if (!outcome.ok) {
+      return res.status(outcome.status || 409).json({
+        ok: false,
+        error: outcome.error,
+        code: outcome.code || 'REVISION_CONFLICT',
+        serverRevision: outcome.serverRevision,
+        ...(outcome.baseRevision !== undefined ? { baseRevision: outcome.baseRevision } : {}),
+        ...(outcome.clientRevision !== undefined ? { clientRevision: outcome.clientRevision } : {}),
+        data: outcome.data,
+      })
+    }
+
+    notifyLibraryUserDataChanged(req.user.id, { revision: outcome.revision })
+    res.json({ ok: true, revision: outcome.revision, data: outcome.data })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -1190,12 +1180,23 @@ libraryRouter.put('/user-data', (req, res) => {
  * body: { songs: [{ key?, id?, name, singer }] }
  * 返回: { matches: { [key]: { paths, path } } }
  */
-libraryRouter.post('/match-online', (req, res) => {
+libraryRouter.post('/match-online', async (req, res) => {
   try {
     const raw = Array.isArray(req.body?.songs) ? req.body.songs : []
     const songs = raw.slice(0, 120)
     const userId = req.user?.id || null
     const roots = getUserAccessibleRoots(userId)
+    // 单次请求只扫一遍索引，避免每曲 LIMIT 20000
+    let indexRows = null
+    try {
+      const { getDB } = await import('../db.js')
+      indexRows = getDB().prepare(`
+        SELECT file_path, title, artist FROM library_index
+        LIMIT 50000
+      `).all()
+    } catch {
+      indexRows = null
+    }
     const matches = {}
     for (let i = 0; i < songs.length; i++) {
       const song = songs[i] || {}
@@ -1205,7 +1206,7 @@ libraryRouter.post('/match-online', (req, res) => {
       const key = String(song.key || song.id || `${name}::${singer}::${i}`)
       const paths = findIndexedExistingForDownload(
         { name, singer },
-        { userId, roots },
+        { userId, roots, indexRows },
       )
       if (!paths.length) continue
       matches[key] = {
@@ -1332,7 +1333,28 @@ function safeBaseName(fileName) {
     .slice(0, 200) || 'untitled'
 }
 
-/** 目录目标：允许音乐库根的子目录或外部目录；禁止根目录/音乐库根/音乐库根的上层目录 */
+/** 检查目标目录已存在的最深祖先实路径是否仍位于受控根内，防 mkdirSync 沿符号链接越界建目录 */
+function isExistingAncestorWithinRoot(dirPath, rootReal) {
+  let cur = path.resolve(dirPath)
+  const normalizedRoot = String(rootReal || '').replace(/[\\/]+$/, '')
+  if (!normalizedRoot) return false
+  const rootPrefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`
+  while (cur) {
+    let stat = null
+    try { stat = fs.lstatSync(cur) } catch { stat = null }
+    if (stat) {
+      if (stat.isSymbolicLink() && !fs.existsSync(cur)) return false
+      const real = resolveReal(cur).replace(/[\\/]+$/, '')
+      return real === normalizedRoot || real.startsWith(rootPrefix)
+    }
+    const parent = path.dirname(cur)
+    if (!parent || parent === cur) return false
+    cur = parent
+  }
+  return false
+}
+
+/** 目录目标：必须落在用户可访问根（音乐库/下载）之内；禁止文件系统根与库根上层 */
 function assertOrganizeTargetAllowed(targetDir, userId = null) {
   if (!targetDir || typeof targetDir !== 'string') {
     throw new Error('请填写整理的目标目录')
@@ -1342,6 +1364,43 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
   if (resolved === fsRoot) {
     throw new Error('目标目录不能是文件系统根目录')
   }
+  const accessible = (userId ? getUserAccessibleRoots(userId) : getMusicPaths()).filter(Boolean)
+  const matchedAccessible = accessible.filter((dir) => {
+    try {
+      const base = path.resolve(dir)
+      return resolved === base || resolved.startsWith(base.endsWith(path.sep) ? base : `${base}${path.sep}`)
+    } catch {
+      return false
+    }
+  })
+  if (!matchedAccessible.length) {
+    throw new Error('目标目录必须位于已配置的音乐库或下载目录内')
+  }
+  const ancestorSafe = matchedAccessible.some((dir) => {
+    try {
+      const base = path.resolve(dir)
+      if (!fs.existsSync(base)) {
+        // 已配置的白名单根目录本身尚未创建时，仅允许目标等于该根或其纯子路径且不含已存在的符号链接
+        let cur = resolved
+        while (cur && cur !== base) {
+          let st = null
+          try { st = fs.lstatSync(cur) } catch { st = null }
+          if (st?.isSymbolicLink()) return false
+          const parent = path.dirname(cur)
+          if (!parent || parent === cur) break
+          cur = parent
+        }
+        return true
+      }
+      const baseReal = resolveReal(base).replace(/[\\/]+$/, '')
+      return isExistingAncestorWithinRoot(resolved, baseReal)
+    } catch {
+      return false
+    }
+  })
+  if (!ancestorSafe) {
+    throw new Error('目标目录路径包含指向音乐库或下载目录外部的符号链接')
+  }
   const musicDirs = (userId ? getMusicPathsForUser(userId) : getMusicPaths()).filter(Boolean)
   for (const dir of musicDirs) {
     const base = path.resolve(dir)
@@ -1350,8 +1409,6 @@ function assertOrganizeTargetAllowed(targetDir, userId = null) {
       throw new Error('目标目录不能是音乐库目录的上层目录')
     }
   }
-  // 目标目录等于某音乐库根（含整理成功后自动加入音乐库的目标目录）是允许的：
-  // 整理是文件级移动，已在目标目录内的文件由 resolveOrganizeFiles/skip 单独判断（"已在目标目录内"），不会误整。
   return resolved
 }
 
@@ -1464,7 +1521,7 @@ function resolveOrganizeFiles(body = {}, userId = null) {
   return out
 }
 
-/** 整理音乐库：迁移到 目标目录/专辑艺术家(或歌手)/专辑/文件 */
+/** 整理音乐库：迁移到 目标目录/[首字母/]专辑艺术家(或歌手)/专辑/文件 */
 libraryRouter.post('/organize', async (req, res) => {
   try {
     const userId = req.user?.id
@@ -1472,6 +1529,7 @@ libraryRouter.post('/organize', async (req, res) => {
     const targetDir = assertOrganizeTargetAllowed(rawDir, userId)
 
     const artistMode = String(req.body?.artistMode || '').trim() === 'various' ? 'various' : 'primary'
+    const groupByInitial = req.body?.groupByInitial === true || req.body?.groupByInitial === 'true'
 
     const srcPaths = resolveOrganizeFiles(req.body || {}, userId)
     if (!srcPaths.length) {
@@ -1482,7 +1540,8 @@ libraryRouter.post('/organize', async (req, res) => {
       fs.mkdirSync(targetDir, { recursive: true })
     }
 
-    // 是否已位于目标目录下（跳过重复整理）
+    // 目标根目录规范实路径（用于判断同目录跳过与防符号链接越界）
+    const targetResolved = path.resolve(targetDir).replace(/[\\/]+$/, '')
     const targetReal = resolveReal(targetDir).replace(/[\\/]+$/, '')
 
     // 路径 → 缓存曲目（含 albumArtist/artist/album）；未命中则按文件名兜底
@@ -1500,39 +1559,71 @@ libraryRouter.post('/organize', async (req, res) => {
         skipped.push({ filePath: src, reason: '文件不存在' })
         continue
       }
-      const srcReal = resolveReal(src)
-      if (srcReal.startsWith(targetReal + path.sep)) {
-        skipped.push({ filePath: src, reason: '已在目标目录内' })
-        continue
-      }
       if (!isAllowedMediaPath(src, { userId })) {
         failed.push({ filePath: src, error: '路径不在允许的音乐库/下载目录内' })
+        continue
+      }
+      const srcReal = resolveReal(src)
+      if (!groupByInitial && srcReal.startsWith(targetReal + path.sep)) {
+        skipped.push({ filePath: src, reason: '已在目标目录内' })
         continue
       }
 
       const cached = tracksByPath.get(path.resolve(src)) || {}
       const { artistDir, albumDir } = resolveOrganizeDestDirs(cached, artistMode)
-      const albumFolder = path.join(targetDir, artistDir, albumDir)
+      const initialDir = groupByInitial ? getPinyinInitial(artistDir) : ''
+      const albumFolder = groupByInitial
+        ? path.join(targetDir, initialDir, artistDir, albumDir)
+        : path.join(targetDir, artistDir, albumDir)
+
+      const resolvedAlbumFolder = path.resolve(albumFolder)
+      if (!resolvedAlbumFolder.startsWith(targetResolved + path.sep)) {
+        failed.push({ filePath: src, error: '目标子目录越界' })
+        continue
+      }
+
       const srcExt = path.extname(src).toLowerCase()
       const fileName = safeBaseName(path.basename(src, srcExt)) + srcExt
       let dest = path.join(albumFolder, fileName)
 
-      // 处理文件名冲突：与源相同则跳过；已存在则追加序号
-      if (resolveReal(src) === resolveReal(dest) && path.dirname(srcReal) === albumFolder) {
+      // 处理文件名冲突：已在目标位置则跳过；存在同名异文件则追加序号
+      if (srcReal === resolveReal(dest)) {
         skipped.push({ filePath: src, reason: '已在对应专辑目录' })
         continue
       }
 
       let n = 1
-      while (fs.existsSync(dest) && resolveReal(dest) !== resolveReal(src)) {
+      while (fs.existsSync(dest) && resolveReal(dest) !== srcReal) {
         dest = path.join(albumFolder, `${safeBaseName(path.basename(src, srcExt))} (${n})${srcExt}`)
         n++
       }
+      if (srcReal === resolveReal(dest)) {
+        skipped.push({ filePath: src, reason: '已在对应专辑目录' })
+        continue
+      }
 
       try {
+        if (!isExistingAncestorWithinRoot(albumFolder, targetReal)) {
+          failed.push({ filePath: src, error: '目标路径不在允许的音乐库/下载目录内' })
+          continue
+        }
         fs.mkdirSync(albumFolder, { recursive: true })
+        const realAlbumFolder = resolveReal(albumFolder)
+        if (
+          !realAlbumFolder.startsWith(targetReal + path.sep)
+          || !isAllowedMediaPath(dest, { userId, allowMissing: true })
+        ) {
+          failed.push({ filePath: src, error: '目标路径不在允许的音乐库/下载目录内' })
+          continue
+        }
         moveFile(src, dest)
-        moved.push({ from: src, to: dest, artist: artistDir, album: albumDir })
+        moved.push({
+          from: src,
+          to: dest,
+          artist: artistDir,
+          album: albumDir,
+          ...(groupByInitial ? { initial: initialDir } : {}),
+        })
       } catch (e) {
         failed.push({ filePath: src, error: e.message || '迁移失败' })
       }
@@ -1549,6 +1640,7 @@ libraryRouter.post('/organize', async (req, res) => {
         try {
           await scanBatchAndCache(pending)
         } catch {}
+        bumpLibraryIndexRevision()
       }
       // 目标目录不在已配置音乐库内时，自动加入当前用户的扫描列表
       try {

@@ -4,6 +4,25 @@
  */
 import needle from 'needle'
 import { buildMusicCdnHeaders } from './musicCdnHeaders.js'
+import { assertSafeDownloadUrl } from './downloadQuality.js'
+import { assertPublicHttpUrl, SafeHttpUrlError } from './safeHttpUrl.js'
+
+export function parseDurationMsToSeconds(value) {
+  if (value == null || value === '') return 0
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n / 1000
+}
+
+export function resolveExpectedDurationSeconds(input = {}) {
+  if (input == null) return 0
+  if (typeof input !== 'object') return parseDurationSeconds(input)
+  const fromMs = parseDurationMsToSeconds(input.durationMs)
+  if (fromMs > 0) return fromMs
+  const fromInterval = parseDurationSeconds(input.interval)
+  if (fromInterval > 0) return fromInterval
+  return parseDurationSeconds(input.duration)
+}
 
 export function parseDurationSeconds(value) {
   if (value == null || value === '') return 0
@@ -110,52 +129,175 @@ export async function probeFileDurationSeconds(filePath) {
 }
 
 /**
- * 落盘前探测远程音频自带的总时长（Range 拉头部解析，不完整下载）
+ * 流式单跳探测远程音频头部字节（follow_max: 0）：
+ * - 3xx 仅读 Location 立即中止底层请求（零体缓冲），由外层逐跳做 SSRF + 加密容器校验；
+ * - 200/206 最多收集 maxBytes 即中止请求，避免忽略 Range 的 CDN 撑爆内存。
+ */
+function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let statusCode = 0
+    let respHeaders = {}
+    const chunks = []
+    let collected = 0
+
+    const stream = needle.get(url, {
+      headers,
+      follow_max: 0,
+      open_timeout: timeoutMs,
+      response_timeout: timeoutMs,
+      read_timeout: timeoutMs,
+      compressed: true,
+    })
+
+    const stopReq = () => {
+      try { stream.request?.destroy?.() } catch {}
+      try { stream.request?.abort?.() } catch {}
+      try { stream.resume?.() } catch {}
+    }
+
+    const done = (err, result) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(result)
+    }
+
+    stream.on('header', (code, hdrs) => {
+      if (settled) return
+      statusCode = Number(code) || 0
+      respHeaders = hdrs || {}
+      if (statusCode >= 300 && statusCode < 400) {
+        const location = String(respHeaders.location || '').trim()
+        stopReq()
+        done(null, { statusCode, headers: respHeaders, redirectTo: location, body: Buffer.alloc(0) })
+        return
+      }
+      if (statusCode !== 200 && statusCode !== 206) {
+        stopReq()
+        done(null, { statusCode, headers: respHeaders, redirectTo: '', body: Buffer.alloc(0) })
+      }
+    })
+
+    stream.on('data', (chunk) => {
+      if (settled) return
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      const remain = maxBytes - collected
+      if (remain > 0) {
+        chunks.push(b.length > remain ? b.subarray(0, remain) : b)
+        collected += Math.min(b.length, remain)
+      }
+      if (collected >= maxBytes) {
+        stopReq()
+        done(null, {
+          statusCode,
+          headers: respHeaders,
+          redirectTo: '',
+          body: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks),
+        })
+      }
+    })
+
+    stream.on('done', (err) => {
+      if (settled) return
+      if (err && collected === 0) {
+        done(err)
+        return
+      }
+      done(null, {
+        statusCode,
+        headers: respHeaders,
+        redirectTo: '',
+        body: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks),
+      })
+    })
+
+    stream.on('err', (err) => {
+      if (settled) return
+      done(err)
+    })
+
+    stream.on('error', (err) => {
+      if (settled) return
+      done(err)
+    })
+  })
+}
+
+/**
+ * 落盘前探测远程音频自带的总时长（Range 拉头部解析，不完整下载；逐跳执行 SSRF 与加密容器校验）
  * @param {string} url
- * @param {{ timeoutMs?: number, maxBytes?: number, source?: string, quality?: string, headers?: Record<string, string> }} [opts]
+ * @param {{ timeoutMs?: number, maxBytes?: number, maxRedirects?: number, source?: string, quality?: string, headers?: Record<string, string>, assertUrlFn?: (url: string) => Promise<any> }} [opts]
  */
 export async function probeRemoteAudioDurationSeconds(url, {
   timeoutMs = 12000,
   maxBytes = 512 * 1024,
+  maxRedirects = 5,
   source = '',
   quality = '',
   headers: extraHeaders = {},
+  assertUrlFn = assertPublicHttpUrl,
 } = {}) {
   if (!url || typeof url !== 'string') return 0
-  if (!/^https?:\/\//i.test(url)) return 0
+  const cap = Math.max(64 * 1024, maxBytes)
+  const reqHeaders = buildMusicCdnHeaders(source, {
+    Range: `bytes=0-${cap - 1}`,
+    ...extraHeaders,
+  })
+
+  let current = await assertSafeDownloadUrl(url, { assertUrlFn })
+  let finalResp = null
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    let resp
+    try {
+      resp = await fetchProbeHop(current, {
+        headers: reqHeaders,
+        timeoutMs,
+        maxBytes: cap,
+      })
+    } catch {
+      return 0
+    }
+    const status = resp.statusCode || 0
+    if (status >= 300 && status < 400) {
+      if (!resp.redirectTo) {
+        throw new SafeHttpUrlError('重定向缺少 Location')
+      }
+      if (hop >= maxRedirects) {
+        throw new SafeHttpUrlError('重定向次数过多')
+      }
+      let nextUrl
+      try {
+        nextUrl = new URL(resp.redirectTo, current).href
+      } catch {
+        throw new SafeHttpUrlError('重定向目标 URL 无效')
+      }
+      current = await assertSafeDownloadUrl(nextUrl, { assertUrlFn })
+      continue
+    }
+    finalResp = resp
+    break
+  }
+
+  if (!finalResp) return 0
+  const status = finalResp.statusCode || 0
+  if (status !== 200 && status !== 206) return 0
 
   try {
-    const resp = await needle('get', url, null, {
-      headers: buildMusicCdnHeaders(source, {
-        Range: `bytes=0-${Math.max(64 * 1024, maxBytes) - 1}`,
-        ...extraHeaders,
-      }),
-      follow_max: 5,
-      open_timeout: timeoutMs,
-      response_timeout: timeoutMs,
-      read_timeout: timeoutMs,
-      parse_response: false,
-      compressed: true,
-    })
-
-    const status = resp.statusCode || 0
-    if (status !== 200 && status !== 206) return 0
-
-    let buf = Buffer.isBuffer(resp.body)
-      ? resp.body
-      : Buffer.from(resp.body == null ? '' : String(resp.body))
-    if (!buf.length) return 0
-    if (buf.length > maxBytes) buf = buf.subarray(0, maxBytes)
+    const buf = finalResp.body
+    if (!buf?.length) return 0
 
     const { parseBuffer } = await import('music-metadata')
     const metadata = await parseBuffer(buf, {
-      mimeType: guessMimeFromUrl(url, resp.headers?.['content-type'], quality),
+      mimeType: guessMimeFromUrl(current, finalResp.headers?.['content-type'], quality),
       size: buf.length,
       duration: true,
     })
     const d = Number(metadata?.format?.duration) || 0
     return d > 0 ? d : 0
-  } catch {
+  } catch (e) {
+    if (e instanceof SafeHttpUrlError || e?.code === 'ENCRYPTED_AUDIO_URL') throw e
     return 0
   }
 }

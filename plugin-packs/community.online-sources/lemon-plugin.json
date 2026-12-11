@@ -1,0 +1,30 @@
+{
+  "id": "community.online-sources",
+  "name": "在线音源",
+  "version": "0.1.3",
+  "description": "复刻了老版本音源功能，包括音源导入，搜索 试听 下载；0.1.3 对齐落雪 QQ Desktop 搜歌（UA/退避重试，缓解偶发 2001 空结果）",
+  "engines": { "lemonPlugin": 1 },
+  "main": "index.js",
+  "permissions": [
+    "net",
+    "routes",
+    "ui.routes",
+    "library.read",
+    "settings.read",
+    "settings.write"
+  ],
+  "contributes": {
+    "capabilities": [
+      "onlineSearch",
+      "discover",
+      "playUrlResolve",
+      "onlineDownload",
+      "sourceManage",
+      "onlineSubsonic"
+    ]
+  },
+  "marketing": {
+    "lemonOfficial": false,
+    "storeBadge": "第三方功能包"
+  }
+}

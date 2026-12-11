@@ -53,15 +53,18 @@ export function withStreamAuth(url) {
   if (/[?&]ticket=/.test(String(resolved))) return resolved
   const token = getToken()
   if (!token) return resolved
-  if (/[?&]token=/.test(String(resolved))) {
-    // 已有 token：若与当前一致则原样返回，避免 URLSearchParams 把空格改成 +
-    try {
-      const u = new URL(resolved, window.location.origin)
-      if (u.searchParams.get('token') === token) return String(resolved)
-    } catch {
-      return resolved
-    }
+  try {
+    const u = new URL(resolved, window.location.origin)
+    // 替换旧 token，避免重复键被 Express 解析成数组导致 401
+    u.searchParams.set('token', token)
+    const qs = []
+    u.searchParams.forEach((value, key) => {
+      qs.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    })
+    return `${u.pathname}${qs.length ? `?${qs.join('&')}` : ''}${u.hash || ''}`
+  } catch {
+    const stripped = String(resolved).replace(/([?&])token=[^&]*/g, '$1').replace(/[?&]$/, '').replace(/\?&/, '?')
+    const sep = stripped.includes('?') ? '&' : '?'
+    return `${stripped}${sep}token=${encodeURIComponent(token)}`
   }
-  const sep = String(resolved).includes('?') ? '&' : '?'
-  return `${resolved}${sep}token=${encodeURIComponent(token)}`
 }

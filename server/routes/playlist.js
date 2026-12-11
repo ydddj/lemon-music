@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { AVAILABLE_SOURCES, fetchPlaylist, fetchRecommendPlaylists } from '../plugin/onlineMediaRegistry.js'
+import { requireOnlineMediaCapability } from '../plugin/guards.js'
 import { fetchPluginSheet } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from '../utils/activeSources.js'
 import { getDisplaySources } from '../utils/displaySources.js'
@@ -12,6 +13,7 @@ import {
 } from '../utils/discoverFeedCache.js'
 
 export const playlistRouter = Router()
+playlistRouter.use(requireOnlineMediaCapability())
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 const playlistLimiter = createLimiter(3)

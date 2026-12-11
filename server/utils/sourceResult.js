@@ -32,11 +32,60 @@ export function isPlaceholderMusicUrl(url = '') {
   return false
 }
 
+/**
+ * 平台专有加密音频容器扩展名：浏览器与常规播放器无法直接解码播放，取链阶段直接拦截并自动换源。
+ */
+const ENCRYPTED_AUDIO_EXT_RE = /\.(?:mgg|mflac|qmc0|qmc3|qmcflac|qmcogg|kgm|kgma|vpr|ncm|kwm|tm0|tm2|tm3|tm6)$/i
+
+function decodePathnameSafe(rawPath) {
+  let cur = String(rawPath || '')
+  for (let i = 0; i < 2; i += 1) {
+    let next = cur
+    try {
+      next = decodeURIComponent(cur)
+    } catch {
+      next = cur.replace(/%([0-9a-fA-F]{2})/g, (m, hex) => {
+        try {
+          return decodeURIComponent(m)
+        } catch {
+          return String.fromCharCode(parseInt(hex, 16))
+        }
+      })
+    }
+    if (next === cur) break
+    cur = next
+  }
+  return cur.trim()
+}
+
+export function isEncryptedAudioUrl(url = '') {
+  const raw = String(url || '').trim()
+  if (!raw) return false
+  try {
+    const u = new URL(raw, 'http://lemon.local')
+    if (u.pathname === '/api/play/proxy' || u.pathname === '/api/v1/play/proxy') {
+      const inner = u.searchParams.get('url')
+      if (inner && inner !== raw) return isEncryptedAudioUrl(inner)
+    }
+    const decodedPath = decodePathnameSafe(u.pathname).replace(/\/+$/, '')
+    return ENCRYPTED_AUDIO_EXT_RE.test(decodedPath)
+  } catch {
+    const pathPart = raw.split(/[?#]/)[0]
+    const decodedPath = decodePathnameSafe(pathPart).replace(/\/+$/, '')
+    return ENCRYPTED_AUDIO_EXT_RE.test(decodedPath)
+  }
+}
+
 export function assertMusicUrl(data) {
   const url = extractMusicUrl(data)
   if (!url) throw new Error('未获取到URL')
   if (isPlaceholderMusicUrl(url)) {
     throw new Error('音源返回了无效占位链接（密钥可能失效、额度用尽，或该源拒绝当前客户端）。请在设置中检查音源密钥，或换其它音源重试')
+  }
+  if (isEncryptedAudioUrl(url)) {
+    const err = new Error('音源返回了平台加密音频容器（如 mgg/mflac/qmc/ncm 等），无法直接播放，将自动尝试其它音源')
+    err.code = 'ENCRYPTED_AUDIO_URL'
+    throw err
   }
   return url
 }

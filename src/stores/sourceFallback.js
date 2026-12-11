@@ -25,6 +25,11 @@ export function notifySourceSwitch(info = {}) {
 
 export function askSourceFallback(offer, context = {}) {
   return new Promise((resolve) => {
+    // 并发弹窗：结束旧 Promise，避免调用方永久挂起
+    const prev = sourceFallbackPrompt.value
+    if (prev?.resolve) {
+      try { prev.resolve(null) } catch {}
+    }
     sourceFallbackPrompt.value = { offer, context, resolve }
   })
 }

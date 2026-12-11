@@ -22,6 +22,7 @@ import {
   deleteUserSessions,
   completeDefaultAdminCredentials,
   ensureDefaultAdmin,
+  findPendingDefaultAdmin,
   hasPendingDefaultAdmin,
 } from '../utils/auth.js'
 import {
@@ -42,8 +43,20 @@ import {
   setDownloadAllowed,
   isDownloadAllowedForUser,
 } from '../utils/downloadPermission.js'
+import {
+  getGlobalActiveSourceIds,
+  getUnionActiveSourceIds,
+  getUserSourceAccessSummary,
+  getUserSourcePolicy,
+  normalizeSourcePolicy,
+  setUserSourcePolicy,
+} from '../utils/activeSources.js'
+import {
+  validateExistingSourceIds,
+  syncSourceSandboxes,
+} from '../utils/sourcePolicySync.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
-import { createAuthToken, consumeAuthToken } from '../utils/authTokens.js'
+import { createAuthToken, consumeAuthToken, peekAuthToken } from '../utils/authTokens.js'
 import { setAuthCookie, clearAuthCookie } from '../utils/authCookie.js'
 import {
   isMailConfigured,
@@ -99,6 +112,20 @@ function checkLoginRateLimit(req) {
   return true
 }
 
+function pruneAttemptMap(map, windowMs, maxSize = 2000) {
+  const now = Date.now()
+  for (const [k, v] of map) {
+    if (!v || now - v.start > windowMs) map.delete(k)
+  }
+  if (map.size <= maxSize) return
+  const overflow = map.size - maxSize
+  let i = 0
+  for (const k of map.keys()) {
+    map.delete(k)
+    if (++i >= overflow) break
+  }
+}
+
 function recordLoginAttempt(req, success) {
   const key = getClientKey(req)
   if (success) {
@@ -109,9 +136,10 @@ function recordLoginAttempt(req, success) {
   const record = loginAttempts.get(key)
   if (!record || now - record.start > LOGIN_WINDOW_MS) {
     loginAttempts.set(key, { start: now, count: 1 })
-    return
+  } else {
+    record.count += 1
   }
-  record.count += 1
+  pruneAttemptMap(loginAttempts, LOGIN_WINDOW_MS)
 }
 
 function checkForgotRateLimit(req) {
@@ -131,9 +159,10 @@ function recordForgotAttempt(req) {
   const record = forgotAttempts.get(key)
   if (!record || now - record.start > FORGOT_WINDOW_MS) {
     forgotAttempts.set(key, { start: now, count: 1 })
-    return
+  } else {
+    record.count += 1
   }
-  record.count += 1
+  pruneAttemptMap(forgotAttempts, FORGOT_WINDOW_MS)
 }
 
 async function trySendVerification(req, user) {
@@ -355,9 +384,41 @@ authRouter.post('/complete-default-account', requireAuth, (req, res) => {
     const user = completeDefaultAdminCredentials(req.user.id, {
       username: req.body?.username,
       password: req.body?.password,
+      confirmPassword: req.body?.confirmPassword,
       displayName: req.body?.displayName,
     })
     res.json({ ok: true, user: toPublicUser(user) })
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+/**
+ * 首次安装：无需先用默认账号登录，直接创建管理员用户名/密码并签发会话。
+ * 仅在 must_change_password 待初始化时可用。
+ */
+authRouter.post('/bootstrap-admin', (req, res) => {
+  try {
+    ensureDefaultAdmin()
+    const pending = findPendingDefaultAdmin()
+    if (!pending) {
+      return res.status(400).json({ error: '系统已完成管理员初始化，请直接登录' })
+    }
+    const user = completeDefaultAdminCredentials(pending.id, {
+      username: req.body?.username,
+      password: req.body?.password,
+      confirmPassword: req.body?.confirmPassword,
+      displayName: req.body?.displayName,
+    })
+    const remember = req.body?.remember !== false
+    const session = createSession(user.id, remember)
+    setAuthCookie(res, session.token, session.ttl || Math.max(0, session.expiresAt - Math.floor(Date.now() / 1000)))
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: toPublicUser(user),
+    })
   } catch (e) {
     res.status(e.status || 400).json({ error: e.message })
   }
@@ -382,13 +443,46 @@ function withUserAccessFlags(user) {
   const publicUser = toPublicUser(user)
   const policy = getDownloadPathPolicy(publicUser.id)
   const allowDownload = isDownloadAllowedForUser(publicUser)
+  const srcSummary = getUserSourceAccessSummary(publicUser.id)
   return {
     ...publicUser,
     downloadPathPolicy: policy,
     pathsAccessPolicy: policy,
     allowDownload,
     downloadAllowed: allowDownload,
+    sourcePolicy: srcSummary.sourcePolicy,
+    isFollowingDefault: srcSummary.isFollowingDefault,
+    activeSourceCount: srcSummary.effectiveSourceCount,
+    customSourceIds: srcSummary.customSourceIds,
+    effectiveSourceIds: srcSummary.effectiveSourceIds,
   }
+}
+
+function parseAdminSourcePolicyUpdate(body = {}, targetRole = 'user') {
+  const hasPolicyField = body.sourcePolicy != null
+  const hasIdsField = body.sourceIds != null || body.customSourceIds != null
+  if (!hasPolicyField && !hasIdsField) return null
+
+  const rawPolicy = hasPolicyField ? body.sourcePolicy : 'custom'
+  const policy = normalizeSourcePolicy(rawPolicy, null)
+  if (!policy) {
+    const err = new Error('无效的音源策略，仅支持 default / custom / disabled')
+    err.status = 400
+    err.code = 'INVALID_SOURCE_POLICY'
+    throw err
+  }
+  if (targetRole === 'admin' && policy === 'disabled') {
+    const err = new Error('管理员账号不可禁用在线音源')
+    err.status = 400
+    err.code = 'ADMIN_SOURCE_DISABLE_FORBIDDEN'
+    throw err
+  }
+  let validIds = null
+  if (policy === 'custom') {
+    const rawIds = body.sourceIds != null ? body.sourceIds : body.customSourceIds
+    validIds = rawIds != null ? validateExistingSourceIds(rawIds) : []
+  }
+  return { policy, validIds }
 }
 
 /** @deprecated 使用 withUserAccessFlags */
@@ -397,17 +491,27 @@ function withDownloadPathPolicy(user) {
 }
 
 authRouter.get('/users', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ users: listUsers().map((u) => {
-    const policy = getDownloadPathPolicy(u.id)
-    const allowDownload = u.role === 'admin' ? true : getDownloadAllowed(u.id)
-    return {
-      ...u,
-      downloadPathPolicy: policy,
-      pathsAccessPolicy: policy,
-      allowDownload,
-      downloadAllowed: allowDownload,
-    }
-  }) })
+  const globalDefaultSourceIds = getGlobalActiveSourceIds()
+  res.json({
+    globalDefaultSourceIds,
+    users: listUsers().map((u) => {
+      const policy = getDownloadPathPolicy(u.id)
+      const allowDownload = u.role === 'admin' ? true : getDownloadAllowed(u.id)
+      const srcSummary = getUserSourceAccessSummary(u.id)
+      return {
+        ...u,
+        downloadPathPolicy: policy,
+        pathsAccessPolicy: policy,
+        allowDownload,
+        downloadAllowed: allowDownload,
+        sourcePolicy: srcSummary.sourcePolicy,
+        isFollowingDefault: srcSummary.isFollowingDefault,
+        activeSourceCount: srcSummary.effectiveSourceCount,
+        customSourceIds: srcSummary.customSourceIds,
+        effectiveSourceIds: srcSummary.effectiveSourceIds,
+      }
+    }),
+  })
 })
 
 authRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
@@ -417,11 +521,15 @@ authRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
       downloadPathPolicy, pathsAccessPolicy,
       allowDownload, downloadAllowed,
     } = req.body || {}
+    const normalizedRole = role === 'admin' ? 'admin' : 'user'
+    const sourcePolicyUpdate = parseAdminSourcePolicyUpdate(req.body || {}, normalizedRole)
+
     const user = createUser({
       username,
       password,
       displayName,
-      role: role === 'admin' ? 'admin' : 'user',
+      role: normalizedRole,
+      email: email || '',
     })
     const policy = normalizePathsAccessPolicy(pathsAccessPolicy || downloadPathPolicy)
     setPathsAccessPolicy(user.id, policy)
@@ -431,18 +539,27 @@ authRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
     } else {
       setDownloadAllowed(user.id, true)
     }
-    res.json({ ok: true, user: withUserAccessFlags(user), verificationSent: false })
+    let loadErrors = []
+    if (sourcePolicyUpdate) {
+      const prevUnion = getUnionActiveSourceIds()
+      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy, sourcePolicyUpdate.validIds)
+      const synced = await syncSourceSandboxes(prevUnion)
+      loadErrors = synced.loadErrors
+    }
+    res.json({ ok: true, user: withUserAccessFlags(user), verificationSent: false, ...(loadErrors.length ? { loadErrors } : {}) })
   } catch (e) {
-    res.status(400).json({ error: e.message })
+    res.status(e.status || 400).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
   }
 })
 
-authRouter.delete('/users/:id', requireAuth, requireAdmin, (req, res) => {
+authRouter.delete('/users/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
     if (req.params.id === req.user.id) {
       return res.status(400).json({ error: '不能删除当前登录账号' })
     }
+    const prevUnion = getUnionActiveSourceIds()
     deleteUser(req.params.id)
+    await syncSourceSandboxes(prevUnion)
     res.json({ ok: true })
   } catch (e) {
     res.status(400).json({ error: e.message })
@@ -460,8 +577,36 @@ authRouter.post('/users/:id/reset-password', requireAuth, requireAdmin, (req, re
   }
 })
 
-authRouter.patch('/users/:id', requireAuth, requireAdmin, (req, res) => {
+authRouter.put('/users/:id/source-policy', requireAuth, requireAdmin, async (req, res) => {
   try {
+    const target = findUserById(req.params.id)
+    if (!target) return res.status(404).json({ error: '用户不存在' })
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const parsed = parseAdminSourcePolicyUpdate(body, target.role)
+    if (!parsed) {
+      return res.status(400).json({ error: '请提供有效的音源策略（default / custom / disabled）' })
+    }
+    const prevUnion = getUnionActiveSourceIds()
+    setUserSourcePolicy(target.id, parsed.policy, parsed.validIds)
+    const { loadErrors } = await syncSourceSandboxes(prevUnion)
+    res.json({ ok: true, user: withUserAccessFlags(target), loadErrors })
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+  }
+})
+
+authRouter.patch('/users/:id', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const existing = findUserById(req.params.id)
+    if (!existing) return res.status(404).json({ error: '用户不存在' })
+    const nextRole = req.body?.role === 'admin'
+      ? 'admin'
+      : (req.body?.role === 'user' ? 'user' : existing.role)
+    const sourcePolicyUpdate = parseAdminSourcePolicyUpdate(req.body || {}, nextRole)
+
+    const prevUnion = getUnionActiveSourceIds()
+    const prevPolicy = getUserSourcePolicy(existing.id)
+
     const user = updateUserByAdmin(req.params.id, {
       displayName: req.body?.displayName,
       email: req.body?.email,
@@ -476,9 +621,20 @@ authRouter.patch('/users/:id', requireAuth, requireAdmin, (req, res) => {
     } else if (user.role === 'admin') {
       setDownloadAllowed(user.id, true)
     }
-    res.json({ ok: true, user: withUserAccessFlags(user) })
+
+    let loadErrors = []
+    if (sourcePolicyUpdate) {
+      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy, sourcePolicyUpdate.validIds)
+      const synced = await syncSourceSandboxes(prevUnion)
+      loadErrors = synced.loadErrors
+    } else if (user.role === 'admin' && prevPolicy === 'disabled') {
+      const synced = await syncSourceSandboxes(prevUnion)
+      loadErrors = synced.loadErrors
+    }
+
+    res.json({ ok: true, user: withUserAccessFlags(user), ...(loadErrors.length ? { loadErrors } : {}) })
   } catch (e) {
-    res.status(400).json({ error: e.message })
+    res.status(e.status || 400).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
   }
 })
 
@@ -519,6 +675,13 @@ authRouter.post('/forgot-password', async (req, res) => {
 authRouter.post('/reset-password', (req, res) => {
   try {
     const { token, password } = req.body || {}
+    // 先校验密码，避免错误输入直接烧掉邮件令牌
+    if (!password || String(password).length < 6) {
+      return res.status(400).json({ error: '密码至少 6 个字符' })
+    }
+    if (!peekAuthToken(token, 'password_reset')) {
+      return res.status(400).json({ error: '链接无效或已过期，请重新申请' })
+    }
     const consumed = consumeAuthToken(token, 'password_reset')
     if (!consumed) return res.status(400).json({ error: '链接无效或已过期，请重新申请' })
     updateUserPassword(consumed.userId, password)

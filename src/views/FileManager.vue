@@ -490,7 +490,9 @@
       <div class="org-form">
         <h3>迁移目标</h3>
         <p class="org-desc">
-          按「目标目录 / 专辑艺术家 / 专辑 / 歌曲文件」整理。无专辑艺术家时用歌手。
+          {{ organizeGroupByInitial
+            ? '按「目标目录 / 拼音首字母(A–Z或#) / 专辑艺术家 / 专辑 / 歌曲文件」整理。无专辑艺术家时用歌手。'
+            : '按「目标目录 / 专辑艺术家 / 专辑 / 歌曲文件」整理。无专辑艺术家时用歌手。' }}
           迁移后目标目录会自动加入音乐库扫描。
         </p>
         <div class="org-field">
@@ -505,6 +507,17 @@
             <option value="various">多歌手归档到「群星 (Various Artists)」</option>
           </select>
           <p class="org-hint">例如「A和B」合唱且专辑属于 A：选「取第一位」会进 A/专辑/，而不会单独建「A和B」或进群星。</p>
+        </div>
+        <div class="org-field">
+          <label class="org-checkbox-label">
+            <input
+              v-model="organizeGroupByInitial"
+              type="checkbox"
+              :disabled="organizing"
+            />
+            <span>按歌手拼音首字母分层（A–Z / #）</span>
+          </label>
+          <p class="org-hint">开启后会在歌手目录前增加一层首字母目录（如 Z/周杰伦/七里香/），并支持在同一受控曲库根下原地按首字母重排（已在目标位置的文件自动跳过）。</p>
         </div>
         <div class="org-field">
           <label for="org-target">目标目录</label>
@@ -1277,6 +1290,7 @@ async function deleteFakeSelected() {
 /* ---------- 整理 ---------- */
 const ORG_TARGET_KEY = 'lemon.fileManager.organizeTarget'
 const ORG_ARTIST_MODE_KEY = 'lemon.fileManager.organizeArtistMode'
+const ORG_GROUP_BY_INITIAL_KEY = 'lemon.fileManager.organizeGroupByInitial'
 function loadOrganizeTarget() {
   try {
     return String(localStorage.getItem(ORG_TARGET_KEY) || '').trim()
@@ -1304,13 +1318,27 @@ function persistOrganizeArtistMode(value) {
     localStorage.setItem(ORG_ARTIST_MODE_KEY, value === 'various' ? 'various' : 'primary')
   } catch {}
 }
+function loadOrganizeGroupByInitial() {
+  try {
+    return localStorage.getItem(ORG_GROUP_BY_INITIAL_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+function persistOrganizeGroupByInitial(value) {
+  try {
+    localStorage.setItem(ORG_GROUP_BY_INITIAL_KEY, value ? 'true' : 'false')
+  } catch {}
+}
 const organizeTarget = ref(loadOrganizeTarget())
 const organizeArtistMode = ref(loadOrganizeArtistMode())
+const organizeGroupByInitial = ref(loadOrganizeGroupByInitial())
 const organizing = ref(false)
 const organizeResult = ref(null)
 
 watch(organizeTarget, (v) => persistOrganizeTarget(v))
 watch(organizeArtistMode, (v) => persistOrganizeArtistMode(v))
+watch(organizeGroupByInitial, (v) => persistOrganizeGroupByInitial(v))
 
 // 仅文件模式：勾选文件整理
 
@@ -1472,9 +1500,12 @@ async function startOrganize() {
   const modeLabel = organizeArtistMode.value === 'various'
     ? '多歌手进「群星」'
     : '多歌手取第一位（合唱归主唱）'
+  const structureLabel = organizeGroupByInitial.value
+    ? '目标目录/首字母(A-Z或#)/专辑艺术家/专辑/歌曲'
+    : '目标目录/专辑艺术家/专辑/歌曲'
   const ok = await appConfirm({
     title: '按歌手整理',
-    message: `将 ${scopeLabel} 中的歌曲迁移到：\n${target}\n\n结构：目标目录/专辑艺术家/专辑/歌曲\n归属：${modeLabel}`,
+    message: `将 ${scopeLabel} 中的歌曲迁移到：\n${target}\n\n结构：${structureLabel}\n归属：${modeLabel}`,
     hint: '建议先备份重要文件。此操作会物理移动文件。',
     confirmText: '开始整理',
   })
@@ -1486,6 +1517,7 @@ async function startOrganize() {
       scope: 'files',
       filePaths,
       artistMode: organizeArtistMode.value,
+      groupByInitial: organizeGroupByInitial.value,
     })
     organizeResult.value = res?.data || {}
     alert(`整理完成：迁移 ${organizeResult.value.moved || 0} 首，跳过 ${organizeResult.value.skipped || 0} 首${organizeResult.value.failed ? `，失败 ${organizeResult.value.failed} 首` : ''}${organizeResult.value.cleanedDirs ? `，清理空目录 ${organizeResult.value.cleanedDirs} 个` : ''}`)
@@ -2172,6 +2204,19 @@ async function startOrganize() {
   font-size: 13px;
   color: var(--text);
   font-weight: 500;
+}
+.org-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.org-checkbox-label input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .org-field .input {
   width: 100%;

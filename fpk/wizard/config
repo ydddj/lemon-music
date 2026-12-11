@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "可填写本机绝对路径（文件管理 → 右键 → 详细信息 → 复制原始路径），或到「可访问文件」用系统文件夹选择器添加目录。<br>在「可访问文件」添加/修改路径后，请<strong>停用再启用</strong>本应用，新路径才会生效。<br>飞牛桌面/App 经统一网关 <b>/app/lemon-music</b> 打开；下方端口供 Subsonic / Amcfy 等局域网直连，默认双栈监听。范围 1024–65535；占用时保存会提示更换。"
+        "helpText": "可填写本机绝对路径（文件管理 → 右键 → 详细信息 → 复制原始路径），或到「访问权限」用系统文件夹选择器添加目录。<br>飞牛桌面/App 经统一网关 <b>/app/lemon-music</b> 在<strong>系统浏览器</strong>打开（公网/IPv6 走飞牛反代，无需单独开应用端口）。下方端口供 Subsonic / Amcfy 等局域网直连，默认双栈监听。范围 1024–65535。"
       },
       {
         "type": "text",
@@ -12,21 +12,21 @@
         "label": "服务端口",
         "initValue": "",
         "placeholder": "1024–65535，留空则保持当前端口",
-        "helpText": "范围 1024–65535。供 Subsonic / 第三方 App 直连；网页入口走统一网关。留空不改端口；占用时请换空闲端口。"
+        "helpText": "范围 1024–65535。供 Subsonic / 第三方 App 直连；网页入口走统一网关，不依赖此端口公网可达。留空不改端口。"
       },
       {
         "type": "text",
         "field": "wizard_music_path",
         "label": "音乐库目录",
         "initValue": "",
-        "placeholder": "例如 /vol1/1000/Music，可留空改用可访问文件"
+        "placeholder": "例如 /vol1/1000/Music，可留空改用访问权限"
       },
       {
         "type": "text",
         "field": "wizard_downloads_path",
         "label": "下载目录",
         "initValue": "",
-        "placeholder": "例如 /vol1/1000/Downloads，可留空改用可访问文件"
+        "placeholder": "例如 /vol1/1000/Downloads，可留空改用访问权限"
       }
     ]
   }

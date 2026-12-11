@@ -7,7 +7,7 @@ import { pipeline } from 'stream/promises'
 import { Transform } from 'stream'
 import { compareVersion, getAppVersion } from '../utils/version.js'
 import { getAppLogInfo, readLogTail } from '../utils/appPaths.js'
-import { peekFpkUpdateDir, getFpkUpdateDir } from '../utils/fpkUpdatePath.js'
+import { peekFpkUpdateDir, getFpkUpdateDir, getInAppInstallStagingDir } from '../utils/fpkUpdatePath.js'
 import {
   detectHostArch,
   getBootId,
@@ -508,7 +508,7 @@ function buildInstallHints(version, fpkAssets = []) {
   const ver = String(version || '').replace(/^v/i, '')
   if (!ver) return null
   return {
-    fpkHint: '点「加速保存」将先对各加速节点短测速，再按最快源把 FPK 拉到「下载目录/柠檬音乐更新」（失败自动换源，最后回落 GitHub 直连）。完成后到飞牛「应用中心」→「手动安装」，直接选该目录下的安装包覆盖安装即可。',
+    fpkHint: '官方签名包支持应用内静默更新：点「立即更新」后自动加速下载并交由飞牛应用中心覆盖安装，无需再到下载目录手动导入。仅当环境不支持自动安装时，才需「加速保存」到「下载目录/柠檬音乐更新」后到应用中心手动安装。',
     fpkAssets,
   }
 }
@@ -559,7 +559,7 @@ function readAutoUpdateState() {
     }
     // 进程已重启但版本未变：说明升级没有生效
     if (last.bootId && last.bootId !== getBootId()) {
-      const next = { ...last, status: 'error', message: '升级未生效，请重试或到应用中心手动安装' }
+      const next = { ...last, status: 'error', message: '静默升级未生效，请重试「立即更新」' }
       writeLastUpdateState(next)
       return next
     }
@@ -653,10 +653,10 @@ aboutRouter.get('/', async (_req, res) => {
     autoUpdateDisabledReason: !UPDATE_CHECK_ENABLED
       ? '版本检测与应用内更新已关闭。'
       : (!isFnOSHost()
-        ? '当前环境不支持应用内自动安装（仅飞牛 fnOS 原生应用可用）；可保存安装包后到应用中心手动安装。'
+        ? '当前环境不支持应用内静默安装（仅飞牛 fnOS 官方签名原生应用可用）；可先保存安装包，再到应用中心手动安装。'
         : (isInAppUpdateAllowed()
           ? ''
-          : '已通过环境变量关闭应用内自动安装；可保存安装包后到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。')),
+          : '已通过环境变量关闭应用内静默安装；可先保存安装包到「应用中心 → 手动安装」，或去掉 LEMON_ALLOW_INAPP_UPDATE=0。')),
     lastAutoUpdate: UPDATE_CHECK_ENABLED ? readAutoUpdateState() : null,
     installHints: UPDATE_CHECK_ENABLED && latestVersion ? buildInstallHints(latestVersion, fpkAssets) : null,
     publishedAt,
@@ -721,7 +721,7 @@ aboutRouter.get('/diagnostics', (_req, res) => {
 })
 
 /**
- * 服务端拉取 FPK 到「下载目录/柠檬音乐更新」（异步任务，经 WS / 轮询看进度）
+ * 回退：服务端拉取 FPK 到「下载目录/柠檬音乐更新」（异步任务，经 WS / 轮询看进度）
  * body: { arch?: 'x86'|'arm', name?: string, mirror?: boolean }
  */
 aboutRouter.post('/download-fpk', requireAdmin, async (req, res) => {
@@ -820,11 +820,11 @@ aboutRouter.post('/install-update', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: '版本检测与应用内更新已关闭' })
     }
     if (!isFnOSHost()) {
-      return res.status(400).json({ error: '当前环境不支持应用内升级，请保存安装包后到应用中心手动安装' })
+      return res.status(400).json({ error: '当前环境不支持应用内静默升级（需飞牛官方签名原生应用）' })
     }
     if (!isInAppUpdateAllowed()) {
       return res.status(400).json({
-        error: '应用内升级已关闭（LEMON_ALLOW_INAPP_UPDATE=0）。请保存 FPK 后到应用中心手动安装，或去掉该环境变量。',
+        error: '应用内静默升级已关闭（LEMON_ALLOW_INAPP_UPDATE=0）。可去掉该环境变量后重试。',
       })
     }
     const arch = detectHostArch()
@@ -847,7 +847,8 @@ aboutRouter.post('/install-update', requireAdmin, async (req, res) => {
       return res.status(409).json({ error: '正在更新，请稍候', data: publicFpkJob(existing) })
     }
 
-    const dir = getFpkUpdateDir()
+    // 静默升级暂存到系统临时目录，不占用「下载目录/柠檬音乐更新」，也无需用户手动导入
+    const dir = getInAppInstallStagingDir()
     const { fileName, dest, part } = allocateUniqueFpkPath(dir, asset.name)
 
     const job = {

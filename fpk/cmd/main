@@ -9,7 +9,7 @@ PID_FILE="${TRIM_PKGVAR}/lemon-music.pid"
 APP_LOG="${TRIM_PKGVAR}/log/app.log"
 ENV_FILE="${TRIM_PKGETC}/app.env"
 GATEWAY_SOCKET="${TRIM_APPDEST}/app.sock"
-# 飞牛 App/桌面经统一网关；TCP 端口另供 Subsonic / 局域网
+# 对齐 1.2.21：公网经统一网关，无需单独开应用端口
 GATEWAY_PREFIX="/app/lemon-music"
 
 write_app_env() {
@@ -32,7 +32,7 @@ write_app_env() {
   mkdir -p "${music}" "${downloads}" "${config}" "${TRIM_PKGETC}" 2>/dev/null || true
   local listen_port
   listen_port="$(resolve_service_port)"
-  # 双栈 ::；网页入口走网关，端口供第三方直连
+  # 双栈 ::（对齐 1.2.21）；飞牛入口走统一网关，公网不依赖直连端口
   cat > "${ENV_FILE}" <<EOF
 PORT=${listen_port}
 LISTEN_HOST=::
@@ -173,11 +173,11 @@ start_service() {
   local listen_port="${PORT:-$(read_saved_service_port)}"
   local listen_host="${LISTEN_HOST:-::}"
   if port_blocked_by_others "${listen_port}"; then
-    echo "端口 ${listen_port} 已被占用。请到「应用设置 → 常规 → 访问端口」改为 1024–65535 内的空闲端口后再启用。" > "${TRIM_TEMP_LOGFILE}"
+    echo "端口 ${listen_port} 已被占用。请到「应用设置」改为 1024–65535 内的空闲端口后再启用。" > "${TRIM_TEMP_LOGFILE}"
     return 1
   fi
 
-  # 局域网第三方（Subsonic）需要时放行；飞牛 App 网页走统一网关
+  # 局域网第三方（Subsonic）需要时放行；公网网页走统一网关，不依赖此口
   case "${listen_host}" in
     0.0.0.0|::)
       open_service_port "${listen_port}" || true

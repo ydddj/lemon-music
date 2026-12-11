@@ -29,8 +29,21 @@ function pathsPayload(userId) {
 }
 
 const STATS_CACHE_TTL_MS = 60_000
+const STATS_CACHE_MAX = 200
 /** @type {Map<string, { at: number, data: object }>} */
 const statsCache = new Map()
+
+function clearStatsCache() {
+  statsCache.clear()
+}
+
+function setStatsCache(key, data) {
+  if (statsCache.size >= STATS_CACHE_MAX) {
+    const first = statsCache.keys().next().value
+    if (first != null) statsCache.delete(first)
+  }
+  statsCache.set(key, { at: Date.now(), data })
+}
 
 function getMusicLibraryStats(roots, { probeDisk = false } = {}) {
   const musicPaths = roots || getSharedMusicPaths()
@@ -78,7 +91,7 @@ pathsRouter.get('/stats', (req, res) => {
     return res.json({ ok: true, data: hit.data })
   }
   const data = getMusicLibraryStats(roots, { probeDisk })
-  statsCache.set(cacheKey, { at: Date.now(), data })
+  setStatsCache(cacheKey, data)
   res.json({ ok: true, data })
 })
 
@@ -110,6 +123,7 @@ pathsRouter.post('/', (req, res) => {
       }
       data = addMusicPath(dirPath, { fromPicker: Boolean(fromPicker) })
     }
+    clearStatsCache()
     const info = pathsPayload(user?.id)
     res.json({ ok: true, data: wantPersonal ? data : data, musicPaths: info.musicPaths, ...info })
   } catch (e) {
@@ -128,7 +142,7 @@ pathsRouter.put('/', (req, res) => {
     if (wantPersonal) {
       if (!user?.id) return res.status(401).json({ error: '未登录' })
       data = updatePersonalMusicPath(user.id, oldPath, newPath, { fromPicker: Boolean(fromPicker) })
-      onMusicPathUpdated(oldPath, newPath)
+      // 个人路径不联动全局 autoDirs
     } else {
       if (user?.role !== 'admin') {
         return res.status(403).json({ error: '仅管理员可修改共用音乐库路径' })
@@ -136,6 +150,7 @@ pathsRouter.put('/', (req, res) => {
       data = updateMusicPath(oldPath, newPath, { fromPicker: Boolean(fromPicker) })
       onMusicPathUpdated(oldPath, newPath)
     }
+    clearStatsCache()
     const info = pathsPayload(user?.id)
     res.json({ ok: true, data, musicPaths: info.musicPaths, ...info })
   } catch (e) {
@@ -154,7 +169,7 @@ pathsRouter.delete('/', (req, res) => {
     if (wantPersonal) {
       if (!user?.id) return res.status(401).json({ error: '未登录' })
       data = removePersonalMusicPath(user.id, dirPath)
-      onMusicPathRemoved(dirPath)
+      // 个人路径不联动全局 autoDirs
     } else {
       if (user?.role !== 'admin') {
         return res.status(403).json({ error: '仅管理员可修改共用音乐库路径' })
@@ -162,6 +177,7 @@ pathsRouter.delete('/', (req, res) => {
       data = removeMusicPath(dirPath)
       onMusicPathRemoved(dirPath)
     }
+    clearStatsCache()
     const info = pathsPayload(user?.id)
     res.json({ ok: true, data, musicPaths: info.musicPaths, ...info })
   } catch (e) {

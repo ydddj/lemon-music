@@ -5,11 +5,13 @@
 import { Router } from 'express'
 import {
   createSession,
+  deleteSession,
   findUserByUsername,
   getSession,
   toPublicUser,
   verifyPassword,
 } from '../utils/auth.js'
+import { hasCapability } from '../plugin/capabilityRegistry.js'
 import { authenticateSubsonic } from '../utils/subsonicAuth.js'
 import {
   getEpisodeForUser,
@@ -44,6 +46,63 @@ export const absStreamRouter = Router()
 
 /** @type {Map<string, { userId: string, libraryItemId: string, episodeId: string, lemonEpisodeId: string, updatedAt: number }>} */
 const playSessions = new Map()
+const PLAY_SESSION_TTL_MS = 6 * 60 * 60 * 1000
+const ABS_LOGIN_WINDOW_MS = 60_000
+const ABS_LOGIN_MAX_ATTEMPTS = 8
+const absLoginAttempts = new Map()
+
+function prunePlaySessions(now = Date.now()) {
+  for (const [id, sess] of playSessions) {
+    if (!sess?.updatedAt || now - sess.updatedAt > PLAY_SESSION_TTL_MS) {
+      playSessions.delete(id)
+    }
+  }
+}
+
+function getAbsClientKey(req) {
+  return req.ip || req.socket?.remoteAddress || 'unknown'
+}
+
+function checkAbsLoginRateLimit(req) {
+  const key = getAbsClientKey(req)
+  const now = Date.now()
+  const record = absLoginAttempts.get(key)
+  if (!record || now - record.start > ABS_LOGIN_WINDOW_MS) {
+    absLoginAttempts.set(key, { start: now, count: 0 })
+    return true
+  }
+  return record.count < ABS_LOGIN_MAX_ATTEMPTS
+}
+
+function recordAbsLoginAttempt(req, success) {
+  const key = getAbsClientKey(req)
+  if (success) {
+    absLoginAttempts.delete(key)
+    return
+  }
+  const now = Date.now()
+  const record = absLoginAttempts.get(key)
+  if (!record || now - record.start > ABS_LOGIN_WINDOW_MS) {
+    absLoginAttempts.set(key, { start: now, count: 1 })
+    return
+  }
+  record.count += 1
+  if (absLoginAttempts.size > 2000) {
+    for (const [k, v] of absLoginAttempts) {
+      if (now - v.start > ABS_LOGIN_WINDOW_MS) absLoginAttempts.delete(k)
+    }
+  }
+}
+
+function assertAbsPodcastCapability(res) {
+  if (hasCapability('podcast')) return true
+  res.status(403).json({
+    error: '播客插件已停用，请在插件商店启用',
+    code: 'PLUGIN_CAPABILITY_DISABLED',
+    capabilityId: 'podcast',
+  })
+  return false
+}
 
 function extractBearer(req) {
   const header = req.headers.authorization || ''
@@ -150,21 +209,29 @@ function saveBookProgress(userId, libraryItemId, absoluteSec, isFinished = false
 
 absRootRouter.post('/login', (req, res) => {
   try {
+    if (!checkAbsLoginRateLimit(req)) {
+      return res.status(429).json({ error: 'Too many login attempts' })
+    }
+    if (!assertAbsPodcastCapability(res)) return undefined
+
     const username = String(req.body?.username || '').trim()
     const password = String(req.body?.password || '')
     if (!password && !username) {
+      recordAbsLoginAttempt(req, false)
       return res.status(401).json({ error: 'Unauthorized' })
     }
 
     if (!username || username.toLowerCase() === 'apikey' || username.toLowerCase() === 'token') {
       const byKey = tryLoginWithApiKey(password)
       if (byKey) {
+        recordAbsLoginAttempt(req, true)
         const session = createSession(byKey.id, true)
         return res.json(loginResponse(toPublicUser(byKey), session.token))
       }
     }
 
     if (!username || !password) {
+      recordAbsLoginAttempt(req, false)
       return res.status(401).json({ error: 'Unauthorized' })
     }
 
@@ -172,9 +239,11 @@ absRootRouter.post('/login', (req, res) => {
     if (!user) {
       const byKey = tryLoginWithApiKey(password)
       if (byKey) {
+        recordAbsLoginAttempt(req, true)
         const session = createSession(byKey.id, true)
         return res.json(loginResponse(toPublicUser(byKey), session.token))
       }
+      recordAbsLoginAttempt(req, false)
       return res.status(401).json({ error: 'Unauthorized' })
     }
 
@@ -186,11 +255,14 @@ absRootRouter.post('/login', (req, res) => {
     if (!ok) {
       const byKey = tryLoginWithApiKey(password)
       if (byKey) {
+        recordAbsLoginAttempt(req, true)
         const session = createSession(byKey.id, true)
         return res.json(loginResponse(toPublicUser(byKey), session.token))
       }
+      recordAbsLoginAttempt(req, false)
       return res.status(401).json({ error: 'Unauthorized' })
     }
+    recordAbsLoginAttempt(req, true)
     const session = createSession(user.id, true)
     return res.json(loginResponse(toPublicUser(user), session.token))
   } catch (e) {
@@ -198,7 +270,12 @@ absRootRouter.post('/login', (req, res) => {
   }
 })
 
-absRootRouter.post('/logout', (_req, res) => res.json({}))
+absRootRouter.post('/logout', (req, res) => {
+  const token = extractBearer(req)
+  if (token) deleteSession(token)
+  prunePlaySessions()
+  res.json({})
+})
 
 absRootRouter.get('/status', (_req, res) => {
   res.json({
@@ -215,6 +292,11 @@ absRootRouter.get('/ping', (_req, res) => {
 // ——— /api/* ———
 
 absApiRouter.use(claimAbsApiPaths)
+absApiRouter.use((req, res, next) => {
+  if (!assertAbsPodcastCapability(res)) return undefined
+  prunePlaySessions()
+  return next()
+})
 
 absApiRouter.get('/authorize', (req, res) => {
   res.json(loginResponse(req.user, req.absToken))
@@ -318,6 +400,7 @@ absApiRouter.post('/items/:id/play', (req, res) => {
     currentTime: prog?.currentTime || 0,
     token: req.absToken,
   })
+  prunePlaySessions()
   playSessions.set(session.id, {
     userId: req.user.id,
     libraryItemId: itemId,
@@ -342,6 +425,7 @@ absApiRouter.post('/items/:id/play/:episodeId', (req, res) => {
     currentTime: p?.positionSec || 0,
     token: req.absToken,
   })
+  prunePlaySessions()
   playSessions.set(session.id, {
     userId: req.user.id,
     libraryItemId: itemId,
@@ -390,11 +474,13 @@ absApiRouter.post('/session/:id/sync', (req, res) => {
 })
 
 absApiRouter.post('/session/:id/close', (req, res) => {
+  prunePlaySessions()
   const sess = playSessions.get(req.params.id)
-  if (!sess || sess.userId === req.user.id) {
-    syncSessionProgress(req.user.id, sess || null, req.body || {})
+  if (!sess || sess.userId !== req.user.id) {
+    return res.status(404).json({ error: 'Session not found' })
   }
-  if (sess) playSessions.delete(req.params.id)
+  syncSessionProgress(req.user.id, sess, req.body || {})
+  playSessions.delete(req.params.id)
   res.json({})
 })
 

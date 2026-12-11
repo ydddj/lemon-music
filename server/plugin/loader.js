@@ -16,36 +16,19 @@ import { createPluginServices } from './pluginServices.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const hostRequire = createRequire(path.join(__dirname, '../../package.json'))
 
-/**
- * 缓存已激活的插件模块实例与上下文，确保停用/卸载/覆盖升级时对原实例调用 deactivate()。
- * @type {Map<string, { pluginId: string, dir: string, manifest: object, mod: object, api: object, ctx: object, hadOnlineMedia: boolean, boundOnlineMedia: boolean }>}
- */
-const activePluginInstances = new Map()
-
-const ONLINE_MEDIA_CAPS = new Set([
-  'onlineSearch',
-  'discover',
-  'playUrlResolve',
-  'onlineDownload',
-  'onlineSubsonic',
-  'sourceManage',
-])
-
-function manifestHasOnlineMediaCap(manifest) {
-  const caps = manifest?.contributes?.capabilities || []
-  return caps.some((c) => ONLINE_MEDIA_CAPS.has(c))
-}
+/** 已激活插件模块实例（停用须对同一实例调 deactivate，禁止重新 import） */
+const activePluginModules = new Map()
 
 export function isPluginActive(pluginId) {
-  return activePluginInstances.has(String(pluginId || '').trim())
+  return activePluginModules.has(String(pluginId || '').trim())
 }
 
 export function getActivePluginInstance(pluginId) {
-  return activePluginInstances.get(String(pluginId || '').trim()) || null
+  return activePluginModules.get(String(pluginId || '').trim()) || null
 }
 
 export function listActivePluginIds() {
-  return [...activePluginInstances.keys()]
+  return [...activePluginModules.keys()]
 }
 
 /** 插件常装在 CONFIG_PATH（仓库外），裸 import 解析不到宿主 node_modules */
@@ -130,6 +113,9 @@ export function readPluginManifest(pluginDir) {
   const name = String(raw.name || id || '').trim()
   const version = String(raw.version || '').trim()
   const main = String(raw.main || 'index.js').trim()
+  if (!main || main.includes('..') || path.isAbsolute(main) || main.includes('\\')) {
+    throw Object.assign(new Error('清单 main 路径非法'), { code: 'MANIFEST_INVALID' })
+  }
   const engines = raw.engines && typeof raw.engines === 'object' ? raw.engines : {}
   const lemonPlugin = Number(engines.lemonPlugin)
   if (!id) throw Object.assign(new Error('清单缺少 id'), { code: 'MANIFEST_INVALID' })
@@ -165,12 +151,22 @@ export function readPluginManifest(pluginDir) {
  * @param {string} pluginDir
  * @param {{ source?: 'preset'|'installed'|'import' }} [meta]
  */
+function resolvePluginEntry(pluginDir, main) {
+  const root = path.resolve(pluginDir)
+  const entry = path.resolve(root, main)
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`
+  if (entry === root || !entry.startsWith(prefix)) {
+    throw Object.assign(new Error(`入口越界：${main}`), { code: 'ENTRY_OUTSIDE' })
+  }
+  if (!fs.existsSync(entry)) {
+    throw Object.assign(new Error(`入口不存在：${main}`), { code: 'ENTRY_MISSING' })
+  }
+  return entry
+}
+
 export async function activatePluginDir(pluginDir, meta = {}) {
   const manifest = readPluginManifest(pluginDir)
-  const entry = path.resolve(pluginDir, manifest.main)
-  if (!fs.existsSync(entry)) {
-    throw Object.assign(new Error(`入口不存在：${manifest.main}`), { code: 'ENTRY_MISSING' })
-  }
+  const entry = resolvePluginEntry(pluginDir, manifest.main)
   // 配置目录在仓库外时，保证 ESM 能加载 export activate，并挂上宿主依赖
   const pkgPath = path.join(pluginDir, 'package.json')
   if (!fs.existsSync(pkgPath)) {
@@ -178,17 +174,16 @@ export async function activatePluginDir(pluginDir, meta = {}) {
   }
   ensureHostPackageLinks(pluginDir)
 
-  // 若该插件已有活跃实例（重复启用或覆盖升级），先对原实例调用 deactivate() 并清理旧注册项
-  const prevActive = activePluginInstances.get(manifest.id)
-  if (prevActive) {
-    await deactivatePluginModule(prevActive.dir, manifest.id)
+  // 覆盖启用前先停旧实例，避免定时器/句柄泄漏
+  if (activePluginModules.has(manifest.id)) {
+    await deactivatePluginModule(null, manifest.id)
   } else {
     unregisterPlugin(manifest.id)
   }
 
   let mod
   try {
-    mod = await import(`${pathToFileURL(entry).href}?t=${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+    mod = await import(`${pathToFileURL(entry).href}?t=${Date.now()}`)
   } catch (e) {
     throw wrapPluginLoadError(e)
   }
@@ -199,19 +194,17 @@ export async function activatePluginDir(pluginDir, meta = {}) {
 
   const allowed = new Set(manifest.contributes.capabilities)
   const permissions = new Set(manifest.permissions)
-  const stateRef = { boundOnlineMedia: false }
-  const log = {
-    info: (...args) => console.log(`[plugin:${manifest.id}]`, ...args),
-    warn: (...args) => console.warn(`[plugin:${manifest.id}]`, ...args),
-    error: (...args) => console.error(`[plugin:${manifest.id}]`, ...args),
-  }
   const services = createPluginServices({ pluginId: manifest.id, permissions })
-
+  let boundOnlineMedia = false
   const api = {
     pluginId: manifest.id,
     pluginApiVersion: PLUGIN_API_VERSION,
     permissions,
-    log,
+    log: {
+      info: (...args) => console.log(`[plugin:${manifest.id}]`, ...args),
+      warn: (...args) => console.warn(`[plugin:${manifest.id}]`, ...args),
+      error: (...args) => console.error(`[plugin:${manifest.id}]`, ...args),
+    },
     registerCapabilities(payload) {
       const caps = payload?.capabilities && typeof payload.capabilities === 'object'
         ? payload.capabilities
@@ -233,12 +226,12 @@ export async function activatePluginDir(pluginDir, meta = {}) {
       if (!allowed.has('playUrlResolve') && !allowed.has('onlineSearch') && !allowed.has('discover')) {
         throw Object.assign(new Error('当前插件无权绑定在线媒体实现'), { code: 'ONLINE_MEDIA_FORBIDDEN' })
       }
+      boundOnlineMedia = true
       bindOnlineMedia(impl)
-      stateRef.boundOnlineMedia = true
     },
     unbindOnlineMedia() {
+      boundOnlineMedia = false
       unbindOnlineMedia()
-      stateRef.boundOnlineMedia = false
     },
     registerHttpRouter(router) {
       if (!api.permissions.has('routes')) {
@@ -254,75 +247,70 @@ export async function activatePluginDir(pluginDir, meta = {}) {
       registerPluginUi(manifest.id, contribution || {})
     },
     on(eventName, handler) {
-      return subscribePluginEvent(manifest.id, api.permissions, eventName, handler)
+      return subscribePluginEvent(manifest.id, permissions, eventName, handler)
     },
     services,
   }
 
   const ctx = {
     pluginId: manifest.id,
-    pluginApiVersion: PLUGIN_API_VERSION,
+    pluginDir,
+    unbindOnlineMedia,
     api,
-    log,
-    unbindOnlineMedia() {
-      unbindOnlineMedia()
-      stateRef.boundOnlineMedia = false
-    },
   }
 
   rememberPluginDir(manifest.id, pluginDir)
   try {
     await activate(api)
   } catch (err) {
-    if (stateRef.boundOnlineMedia) {
+    if (boundOnlineMedia) {
       try { unbindOnlineMedia() } catch {}
     }
     unregisterPlugin(manifest.id)
     throw err
   }
-
-  activePluginInstances.set(manifest.id, {
-    pluginId: manifest.id,
-    dir: pluginDir,
-    manifest,
+  activePluginModules.set(manifest.id, {
     mod,
     api,
     ctx,
-    hadOnlineMedia: manifestHasOnlineMediaCap(manifest),
-    get boundOnlineMedia() {
-      return stateRef.boundOnlineMedia
-    },
+    dir: pluginDir,
+    activatedAt: Date.now(),
+    hadOnlineMedia: boundOnlineMedia || [...allowed].some((c) => (
+      c === 'onlineSearch' || c === 'discover' || c === 'playUrlResolve'
+      || c === 'onlineDownload' || c === 'onlineSubsonic' || c === 'sourceManage'
+    )),
   })
   return { ...manifest, source: meta.source || 'installed', dir: pluginDir }
 }
 
 export async function deactivatePluginModule(pluginDir, pluginId) {
   const id = String(pluginId || '').trim()
-  const active = id ? activePluginInstances.get(id) : null
-  if (id) activePluginInstances.delete(id)
-
-  let hadOnlineMedia = Boolean(active?.hadOnlineMedia || active?.boundOnlineMedia)
-  if (!hadOnlineMedia && pluginDir) {
-    try {
-      const manifest = readPluginManifest(pluginDir)
-      hadOnlineMedia = manifestHasOnlineMediaCap(manifest)
-    } catch {}
-  }
-
-  // 严格复用已激活的原模块实例与 ctx，绝不重新 import(?t=...) 创建新实例
-  if (active?.mod) {
-    try {
-      const deactivate = active.mod.deactivate || active.mod.default?.deactivate
+  const cached = activePluginModules.get(id)
+  let hadOnlineMedia = Boolean(cached?.hadOnlineMedia)
+  try {
+    if (cached?.mod) {
+      const deactivate = cached.mod.deactivate || cached.mod.default?.deactivate
       if (typeof deactivate === 'function') {
-        await deactivate(active.ctx || { pluginId: id, unbindOnlineMedia })
+        await deactivate(cached.ctx || { pluginId: id, pluginDir: cached.dir, unbindOnlineMedia, api: cached.api })
       }
-    } catch (e) {
-      console.warn(`[plugins] deactivate 失败 (${id}):`, e?.message || e)
+    } else if (pluginDir) {
+      // 兜底：无缓存时读清单判断是否需解绑在线媒体（不再对 deactivate 重新 import）
+      try {
+        const manifest = readPluginManifest(pluginDir)
+        const caps = manifest.contributes?.capabilities || []
+        hadOnlineMedia = caps.some((c) => (
+          c === 'onlineSearch' || c === 'discover' || c === 'playUrlResolve'
+          || c === 'onlineDownload' || c === 'onlineSubsonic' || c === 'sourceManage'
+        ))
+      } catch {}
     }
+  } catch (e) {
+    console.warn(`[plugins] deactivate(${id}) 异常:`, e?.message || e)
+  } finally {
+    activePluginModules.delete(id)
+    if (hadOnlineMedia) {
+      try { unbindOnlineMedia() } catch {}
+    }
+    unregisterPlugin(id)
   }
-
-  if (hadOnlineMedia) {
-    try { unbindOnlineMedia() } catch {}
-  }
-  if (id) unregisterPlugin(id)
 }

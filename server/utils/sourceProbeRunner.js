@@ -1,18 +1,18 @@
 /**
  * 周期 / 手动探针：对激活音源×平台做 search → musicUrl，记录耗时与成败。
+ * 判定偏保守：多关键词 / 多候选曲 / 音质回退，减少「其它 App 能播、这里判挂」的误报。
  */
 import { searchMusic, AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
-import { getActiveSources, requestSourceWithMeta } from '../sourceManager.js'
+import {
+  getActiveSources,
+  requestSourceWithMeta,
+  searchPluginMedia,
+  hasPluginSource,
+} from '../sourceManager.js'
 import { buildMusicInfo } from './musicInfo.js'
-import { getUnionActiveSourceIds } from './activeSources.js'
+import { getUnionActiveSourceIds, listUserIdsUsingSource } from './activeSources.js'
 import { getDB } from '../db.js'
 import { isValidPlatformKey, PLATFORM_LABELS, CORE_PLATFORM_ORDER } from './platformCatalog.js'
-
-const PROBEABLE_PLATFORMS = new Set([
-  ...CORE_PLATFORM_ORDER,
-  ...Object.keys(AVAILABLE_SOURCES || {}),
-  ...Object.keys(PLATFORM_LABELS || {}),
-])
 import {
   getProbeConfig,
   setProbeConfig,
@@ -24,8 +24,28 @@ import {
 import { applyPreviewAutoClose } from './enabledPlatforms.js'
 import { logRuntime } from './runtimeLog.js'
 
-const PROBE_KEYWORDS = ['晴天', '告白气球', '海阔天空', '夜曲']
-const PROBE_TIMEOUT_MS = 18000
+const PROBEABLE_PLATFORMS = new Set([
+  ...CORE_PLATFORM_ORDER,
+  ...Object.keys(AVAILABLE_SOURCES || {}),
+  ...Object.keys(PLATFORM_LABELS || {}),
+])
+
+/** 中英混搭，避免单曲目/单语种搜空就判死 */
+const PROBE_KEYWORDS = [
+  '晴天',
+  '告白气球',
+  '海阔天空',
+  '夜曲',
+  '稻香',
+  '演员',
+  'Shape of You',
+  'Someone Like You',
+]
+const PROBE_QUALITY_ORDER = ['128k', '320k', 'flac', 'flac24bit']
+const PROBE_TIMEOUT_MS = 25000
+const MAX_KEYWORD_TRIES = 3
+const MAX_TRACK_TRIES = 3
+const MAX_QUALITY_TRIES = 2
 const CONCURRENCY = 2
 
 let timer = null
@@ -47,24 +67,13 @@ function withTimeout(promise, ms, message) {
   ])
 }
 
-function pickKeyword() {
-  const i = Math.floor(Date.now() / 60000) % PROBE_KEYWORDS.length
-  return PROBE_KEYWORDS[i]
+function rotateKeywords() {
+  const start = Math.floor(Date.now() / 60000) % PROBE_KEYWORDS.length
+  return [...PROBE_KEYWORDS.slice(start), ...PROBE_KEYWORDS.slice(0, start)]
 }
 
 function listUsersWithSource(sourceId) {
-  const sid = String(sourceId || '')
-  const rows = getDB().prepare(
-    `SELECT user_id, value FROM user_settings WHERE key = 'source.active'`,
-  ).all()
-  const out = []
-  for (const row of rows) {
-    try {
-      const ids = JSON.parse(row.value || '[]')
-      if (Array.isArray(ids) && ids.map(String).includes(sid)) out.push(row.user_id)
-    } catch {}
-  }
-  return out
+  return listUserIdsUsingSource(sourceId)
 }
 
 function collectProbeTargets() {
@@ -91,53 +100,130 @@ function collectProbeTargets() {
   return targets
 }
 
-async function probeOne({ sourceId, platform }) {
-  const keyword = pickKeyword()
-  const t0 = Date.now()
-  try {
-    const search = await withTimeout(
-      searchMusic(keyword, platform, 1, 4, { allowedSourceIds: [sourceId] }),
-      PROBE_TIMEOUT_MS,
-      '搜索超时',
-    )
-    const track = Array.isArray(search?.list) ? search.list.find((t) => t && (t.songId || t.songmid || t.hash || t.id)) : null
-    if (!track) {
-      const ms = Date.now() - t0
-      return recordAndMaybeDisable(sourceId, platform, {
-        ok: false,
-        ms,
-        error: `搜索无结果（${keyword}）`,
-      })
-    }
-    const musicInfo = buildMusicInfo({
-      ...track,
-      source: platform,
-      quality: '128k',
-    })
-    await withTimeout(
-      requestSourceWithMeta(platform, 'musicUrl', {
-        type: '128k',
-        quality: '128k',
-        musicInfo,
-      }, {
-        preferredSourceId: sourceId,
-        allowedSourceIds: [sourceId],
-        fallbackMode: 'ask',
-        userId: null,
-      }),
-      PROBE_TIMEOUT_MS,
-      '取链超时',
-    )
-    const ms = Date.now() - t0
-    return recordAndMaybeDisable(sourceId, platform, { ok: true, ms })
-  } catch (e) {
-    const ms = Date.now() - t0
-    return recordAndMaybeDisable(sourceId, platform, {
-      ok: false,
-      ms,
-      error: e?.message || String(e) || '探针失败',
-    })
+function pickQualities(sourceId, platform) {
+  const entry = getActiveSources().find((s) => s?.id === sourceId)
+  const declared = entry?.sources?.[platform]?.qualitys
+  const list = Array.isArray(declared) && declared.length
+    ? declared.map(String).filter(Boolean)
+    : ['128k', '320k']
+  const ordered = [
+    ...PROBE_QUALITY_ORDER.filter((q) => list.includes(q)),
+    ...list.filter((q) => !PROBE_QUALITY_ORDER.includes(q)),
+  ]
+  const uniq = [...new Set(ordered)]
+  return (uniq.length ? uniq : ['128k']).slice(0, MAX_QUALITY_TRIES)
+}
+
+function collectTracks(search) {
+  const list = Array.isArray(search?.list) ? search.list : []
+  return list
+    .filter((t) => t && (t.songId || t.songmid || t.hash || t.id || t.rid))
+    .slice(0, MAX_TRACK_TRIES)
+}
+
+/**
+ * 与正式搜索路由一致：内置平台走 online media，MusicFree 走插件搜索。
+ */
+async function searchForProbe(platform, keyword, sourceId) {
+  const allow = [sourceId]
+  if (AVAILABLE_SOURCES[platform]) {
+    return searchMusic(keyword, platform, 1, 8, { allowedSourceIds: allow })
   }
+  if (hasPluginSource(platform, allow)) {
+    return searchPluginMedia(platform, keyword, 1, 8, 'music', allow)
+  }
+  if (CORE_PLATFORM_ORDER.includes(platform)) {
+    return searchMusic(keyword, platform, 1, 8, { allowedSourceIds: allow })
+  }
+  const err = new Error('该平台无搜索能力（仅取链），无法用搜歌判定；不按失效处理')
+  err.code = 'PROBE_NO_SEARCH'
+  throw err
+}
+
+function isSoftProbeError(message = '', code = '') {
+  if (code === 'PROBE_NO_SEARCH') return true
+  const msg = String(message || '')
+  return /无搜索能力|仅取链|仅提供播放取链|不支持搜索|搜索无结果|没有可用的插件音源/i.test(msg)
+}
+
+async function tryMusicUrl(sourceId, platform, track, quality) {
+  const musicInfo = buildMusicInfo({
+    ...track,
+    source: platform,
+    quality,
+  })
+  await withTimeout(
+    requestSourceWithMeta(platform, 'musicUrl', {
+      type: quality,
+      quality,
+      musicInfo,
+    }, {
+      preferredSourceId: sourceId,
+      allowedSourceIds: [sourceId],
+      fallbackMode: 'ask',
+      userId: null,
+    }),
+    PROBE_TIMEOUT_MS,
+    '取链超时',
+  )
+}
+
+async function probeOne({ sourceId, platform }) {
+  const t0 = Date.now()
+  let lastError = ''
+  let soft = false
+  const qualities = pickQualities(sourceId, platform)
+  const keywords = rotateKeywords().slice(0, MAX_KEYWORD_TRIES)
+
+  for (let ki = 0; ki < keywords.length; ki++) {
+    const keyword = keywords[ki]
+    let search
+    try {
+      search = await withTimeout(
+        searchForProbe(platform, keyword, sourceId),
+        PROBE_TIMEOUT_MS,
+        '搜索超时',
+      )
+    } catch (e) {
+      lastError = e?.message || String(e) || '搜索失败'
+      soft = isSoftProbeError(lastError, e?.code)
+      if (e?.code === 'PROBE_NO_SEARCH') break
+      // 搜超时/瞬时错误：换词再试
+      if (ki < keywords.length - 1) await sleep(150)
+      continue
+    }
+
+    const tracks = collectTracks(search)
+    if (!tracks.length) {
+      lastError = `搜索无结果（${keyword}）`
+      soft = true
+      if (ki < keywords.length - 1) await sleep(150)
+      continue
+    }
+
+    // 已搜到候选：后续取链失败算硬失败（可自动关闭）
+    soft = false
+    for (const track of tracks) {
+      for (const quality of qualities) {
+        try {
+          await tryMusicUrl(sourceId, platform, track, quality)
+          const ms = Date.now() - t0
+          return recordAndMaybeDisable(sourceId, platform, { ok: true, ms })
+        } catch (e) {
+          lastError = e?.message || String(e) || '取链失败'
+        }
+      }
+    }
+    if (ki < keywords.length - 1) await sleep(150)
+  }
+
+  const ms = Date.now() - t0
+  return recordAndMaybeDisable(sourceId, platform, {
+    ok: false,
+    ms,
+    error: lastError || '探针失败',
+    soft,
+  })
 }
 
 function recordAndMaybeDisable(sourceId, platform, result) {

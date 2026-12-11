@@ -1,13 +1,17 @@
 import path from 'path'
 import { Router } from 'express'
 import { isAllowedMediaPath, getMusicPathsForUser, getDownloadSavePath } from '../utils/filePaths.js'
+import { getAllCachedTracks } from '../utils/libraryCache.js'
 import { hasActiveSource } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { isPlaceholderName } from '../utils/filenameParse.js'
 import {
   scanLossyLibraryTracks,
   matchQualityUpgradeTracks,
   buildUpgradeDownloadTasks,
   getUpgradeTargetSourceSupport,
+  inspectUpgradeTagFilenameConflict,
+  isArtistConsistentForUpgrade,
   QUALITY_UPGRADE_PLAYLIST_ID,
 } from '../utils/libraryQualityUpgrade.js'
 import {
@@ -19,8 +23,21 @@ import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
 } from '../utils/downloadPermission.js'
+import { requireOnlineDownloadCapability } from '../plugin/guards.js'
 
 export const qualityUpgradeRouter = Router()
+
+qualityUpgradeRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  if (!isDownloadAllowedForUser(req.user)) {
+    return res.status(403).json(downloadForbiddenPayload())
+  }
+  return next()
+})
+qualityUpgradeRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  return requireOnlineDownloadCapability()(req, res, next)
+})
 
 /** 保留原文件时的归档子目录（位于下载目录下） */
 const ORIGINAL_ARCHIVE_SUBDIR = 'lemon-originals'
@@ -142,14 +159,85 @@ qualityUpgradeRouter.post('/start', (req, res) => {
     if (!matched.length) return res.status(400).json({ error: '没有可升级的匹配结果' })
     if (matched.length > 2000) return res.status(400).json({ error: '单次最多 2000 首' })
 
+    const cachedByPath = new Map(
+      (getAllCachedTracks(getMusicPathsForUser(userId)) || [])
+        .map((t) => [path.resolve(String(t.filePath || '')), t]),
+    )
     const safeMatched = []
+    const skipped = []
     for (const row of matched) {
       const filePath = String(row?.filePath || '').trim()
-      if (!filePath || !isAllowedMediaPath(filePath, { allowMissing: true, userId })) continue
-      if (!row?.onlineItem && !(row?.songId || row?.id)) continue
-      safeMatched.push({ ...row, filePath })
+      if (!filePath || !isAllowedMediaPath(filePath, { allowMissing: true, userId })) {
+        skipped.push({
+          filePath,
+          code: 'INVALID_PATH',
+          reason: '文件路径无效或不在允许的音乐库目录内',
+        })
+        continue
+      }
+      if (!row?.onlineItem && !(row?.songId || row?.id)) {
+        skipped.push({
+          filePath,
+          code: 'INVALID_ONLINE_ITEM',
+          reason: '缺少有效的在线候选信息',
+        })
+        continue
+      }
+
+      // 二次复验错标冲突与候选歌手一致性，防绕过 /match 直接下发 replacePath 覆盖
+      const cached = cachedByPath.get(path.resolve(filePath)) || null
+      const localTitle = String(cached?.title || row?.title || row?.name || '').trim()
+      const localArtist = String(cached?.artist || row?.artist || row?.singer || '').trim()
+      const localFileName = path.basename(filePath)
+
+      const guard = inspectUpgradeTagFilenameConflict({
+        filePath,
+        fileName: localFileName,
+        title: localTitle,
+        artist: localArtist,
+      })
+      if (guard.blocked) {
+        skipped.push({
+          filePath,
+          title: localTitle,
+          artist: localArtist,
+          code: guard.code || 'TAG_FILENAME_CONFLICT',
+          reason: guard.reason || '标签与文件名冲突，疑似错标，已拦截升级',
+        })
+        continue
+      }
+
+      const effectiveLocalArtist = guard.effectiveArtist || (isPlaceholderName(localArtist) ? '' : localArtist)
+      const onlineSinger = String(row?.onlineItem?.singer || row?.onlineItem?.artist || row?.singer || '').trim()
+      if (effectiveLocalArtist && !isArtistConsistentForUpgrade(effectiveLocalArtist, onlineSinger)) {
+        skipped.push({
+          filePath,
+          title: localTitle,
+          artist: effectiveLocalArtist,
+          code: 'ARTIST_MISMATCH',
+          reason: `在线候选歌手「${onlineSinger || '未知'}」与本地歌手「${effectiveLocalArtist}」不一致，已拦截防串歌`,
+        })
+        continue
+      }
+
+      safeMatched.push({
+        ...row,
+        filePath,
+        title: guard.effectiveTitle || row.title,
+        artist: effectiveLocalArtist || row.artist,
+      })
     }
-    if (!safeMatched.length) return res.status(400).json({ error: '匹配结果无效或路径不在音乐库内' })
+    if (!safeMatched.length) {
+      const firstBlocked = skipped.find((s) => s.code === 'TAG_FILENAME_CONFLICT' || s.code === 'ARTIST_MISMATCH')
+      if (firstBlocked) {
+        return res.status(400).json({
+          error: firstBlocked.reason,
+          code: firstBlocked.code,
+          skipped,
+        })
+      }
+      return res.status(400).json({ error: '匹配结果无效或路径不在音乐库内', skipped })
+    }
 
     const existing = findActiveJobForPlaylist(userId, QUALITY_UPGRADE_PLAYLIST_ID)
     if (existing) {
@@ -184,6 +272,8 @@ qualityUpgradeRouter.post('/start', (req, res) => {
       ok: true,
       job,
       matchedCount: tasks.length,
+      skippedCount: skipped.length,
+      ...(skipped.length ? { skipped } : {}),
       dirs: getMusicPathsForUser(userId)?.length || 0,
     })
   } catch (e) {

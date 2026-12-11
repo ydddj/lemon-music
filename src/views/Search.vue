@@ -13,6 +13,9 @@
           ref="searchInputRef"
           v-model="searchState.keyword"
           :history-key="SEARCH_HISTORY_KEYS.online"
+          :history-merge-prefix="`${SEARCH_HISTORY_KEYS.online}:`"
+          history-show-all
+          :max-history="20"
           variant="bar"
           show-search-icon
           input-wrap-class="search-bar"
@@ -1113,7 +1116,7 @@ function switchSource(key) {
   searchState.artistInfo = null
   searchState.playlistInfo = null
   searchState.playlistImportId = ''
-  searchState.results = []
+  // 切平台先保留旧列表，等新结果回来再替换，避免 QQ 风控等待时长时间空白
   searchState.songBookResults = []
   searchState.savedSongResults = []
   searchState.albumResults = []
@@ -1122,6 +1125,8 @@ function switchSource(key) {
   searchState.playlistTotal = 0
   clearSelection()
   closeMenus()
+  // 历史为全平台共享，切源后刷新面板数据
+  searchInputRef.value?.refreshHistory?.()
   if (searchState.keyword.trim()) doSearch()
 }
 
@@ -1338,13 +1343,20 @@ async function doSearch({ keepPage = false } = {}) {
     searchState.songBookResults = books
     searchState.results = songs
     searchState.totalPages = totalPages
+    // QQ 风控空结果单独提示；其它平台成功但空列表走页面空态即可
+    if (!songs.length && !books.length && source === 'tx') {
+      showToast('QQ 搜索暂时受限，请稍后再试', 'info')
+    }
   } catch (e) {
     if (isAbortedError(e)) return
     if (seq !== searchSeq) return
-    searchState.results = []
-    searchState.songBookResults = []
-    searchState.totalPages = 1
-    showToast(e.message, 'error')
+    // 切平台失败时保留上一平台列表，避免整页被清空成「暂无搜索结果」
+    if (!prevSongList.length) {
+      searchState.results = []
+      searchState.songBookResults = []
+      searchState.totalPages = 1
+    }
+    showToast(e.message || '搜索失败，请稍后重试', 'error')
   } finally {
     if (songSearchAbort === controller) songSearchAbort = null
     if (seq === searchSeq) searchState.loading = false

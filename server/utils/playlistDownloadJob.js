@@ -283,6 +283,7 @@ export function pausePlaylistDownloadJob(userId, jobId) {
 
 /** 从暂停恢复，并立即入队下一批 */
 export function continuePlaylistDownloadJob(userId, jobId) {
+  if (!deps?.enqueueDownloadTasks) throw new Error('下载队列未就绪')
   ensurePlaylistDownloadJobsTable()
   const row = getDB().prepare('SELECT * FROM playlist_download_jobs WHERE id = ?').get(jobId)
   if (!row || row.user_id !== userId) return null

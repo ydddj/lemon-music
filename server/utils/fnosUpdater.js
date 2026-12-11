@@ -125,28 +125,11 @@ function normalizeApiScope(raw) {
   return out
 }
 
-/** mounts.json 条目 → 绝对路径字符串（禁止 String({host,container}) → [object Object]） */
-function mountEntryToPath(entry) {
-  if (entry == null) return ''
-  if (typeof entry === 'string') {
-    const s = entry.trim()
-    if (!s || s === '[object Object]') return ''
-    if ((s.startsWith('{') || s.startsWith('['))) {
-      try { return mountEntryToPath(JSON.parse(s)) } catch { return '' }
-    }
-    return s.startsWith('/') ? s : ''
-  }
-  if (typeof entry === 'object') {
-    return mountEntryToPath(entry.host ?? entry.path ?? entry.value ?? entry.container ?? '')
-  }
-  return ''
-}
-
 /** 从本机已保存路径兜底补齐向导参数（升级向导仅 tips 时 info 常给空数组） */
 function fallbackCustomParametersFromDisk() {
   const out = []
   const push = (key, value) => {
-    const v = mountEntryToPath(value)
+    const v = String(value || '').trim()
     if (!v) return
     if (out.some((x) => x.key === key)) return
     out.push({ key, value: v })
@@ -162,30 +145,17 @@ function fallbackCustomParametersFromDisk() {
     const mountsPath = path.join(base, 'config', 'mounts.json')
     if (fs.existsSync(mountsPath)) {
       const mounts = JSON.parse(fs.readFileSync(mountsPath, 'utf8'))
-      push('wizard_music_path', mounts?.music || mounts?.musicPath || mounts?.music_path)
-      push('wizard_downloads_path', mounts?.downloads || mounts?.downloadsPath || mounts?.downloads_path)
+      const musicPath = mounts?.music?.host || mounts?.music?.path || mounts?.music || mounts?.musicPath || mounts?.music_path
+      const downloadsPath = mounts?.downloads?.host || mounts?.downloads?.path || mounts?.downloads || mounts?.downloadsPath || mounts?.downloads_path
+      push('wizard_music_path', typeof musicPath === 'object' ? (musicPath?.path || musicPath?.host || '') : musicPath)
+      push('wizard_downloads_path', typeof downloadsPath === 'object' ? (downloadsPath?.path || downloadsPath?.host || '') : downloadsPath)
     }
     const accessible = path.join(base, 'accessible_paths')
     if (fs.existsSync(accessible)) {
-      const text = fs.readFileSync(accessible, 'utf8').trim()
-      if (text.startsWith('[')) {
-        try {
-          const list = JSON.parse(text)
-          if (Array.isArray(list)) {
-            const paths = list.map(mountEntryToPath).filter(Boolean)
-            if (paths[0]) push('wizard_music_path', paths[0])
-            if (paths[1] || paths[0]) push('wizard_downloads_path', paths[1] || paths[0])
-          }
-        } catch {}
-      } else if (text.includes(':') || text.startsWith('/')) {
-        const parts = text.split(':').map((s) => s.trim()).filter(Boolean)
-        if (parts[0]) push('wizard_music_path', parts[0])
-        if (parts[1] || parts[0]) push('wizard_downloads_path', parts[1] || parts[0])
-      } else {
-        for (const line of text.split(/\r?\n/)) {
-          const m = line.match(/^\s*(wizard_music_path|wizard_downloads_path)\s*[=:]\s*(.+)\s*$/)
-          if (m) push(m[1], m[2])
-        }
+      const text = fs.readFileSync(accessible, 'utf8')
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^\s*(wizard_music_path|wizard_downloads_path)\s*[=:]\s*(.+)\s*$/)
+        if (m) push(m[1], m[2])
       }
     }
   } catch {}

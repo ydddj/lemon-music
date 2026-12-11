@@ -1,4 +1,4 @@
-import needle from 'needle'
+import { assertPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from './safeHttpUrl.js'
 
 const FETCH_TIMEOUT_MS = 60000
 /** 喜马拉雅等长专辑 RSS 常超过 8MB；苹果播客可订阅，这里放宽。单集数量不截断，以完整入库为准 */
@@ -135,9 +135,14 @@ export async function fetchPodcastFeed(feedUrl) {
   const url = String(feedUrl || '').trim()
   if (!/^https?:\/\//i.test(url)) throw new Error('请填写 http(s) 播客 RSS 地址')
   if (isLikelyWebPageUrl(url)) throw new Error(WEB_PAGE_HINT)
-  const res = await needle('get', url, {
+  try {
+    await assertPublicHttpUrl(url)
+  } catch (e) {
+    if (e instanceof SafeHttpUrlError) throw new Error(`订阅源地址不安全：${e.message}`)
+    throw e
+  }
+  const res = await safeNeedleGet(url, {
     parse_response: false,
-    follow_max: 5,
     timeout: FETCH_TIMEOUT_MS,
     headers: {
       Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',

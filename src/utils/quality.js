@@ -1,4 +1,5 @@
 export const QUALITY_LABELS = {
+  original: '原音质',
   '128k': '128K',
   '320k': '320K',
   flac: 'FLAC',
@@ -8,6 +9,9 @@ export const QUALITY_LABELS = {
   atmos_plus: '杜比全景声 Plus',
   master: '超清母带',
 }
+
+/** 试听偏好：按曲目可用最高档取链（源站给什么听什么），非真实音质档位 */
+export const PLAY_QUALITY_ORIGINAL = 'original'
 
 /** 常见音质对应封装格式（无源数据时的默认） */
 export const QUALITY_FORMATS = {

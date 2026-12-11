@@ -1,9 +1,11 @@
 ﻿import { Router } from 'express'
 import { searchAlbums, fetchAlbum } from '../plugin/onlineMediaRegistry.js'
+import { requireOnlineMediaCapability } from '../plugin/guards.js'
 import { getDisplaySources } from '../utils/displaySources.js'
 import { formatUserError } from '../utils/userError.js'
 
 export const albumRouter = Router()
+albumRouter.use(requireOnlineMediaCapability())
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 

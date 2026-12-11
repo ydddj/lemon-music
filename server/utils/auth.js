@@ -1,5 +1,6 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 import { getDB } from '../db.js'
+import { getUserSourcePolicy, setUserSourcePolicy } from './activeSources.js'
 import { publicAvatarFields, removeAvatarFilesForUser } from './userAvatar.js'
 
 export const DEFAULT_ADMIN_USERNAME = 'admin123'
@@ -37,6 +38,42 @@ export function hasPendingDefaultAdmin() {
   const db = getDB()
   if (!db) return false
   return Boolean(db.prepare('SELECT 1 FROM users WHERE must_change_password = 1 LIMIT 1').get())
+}
+
+export function findPendingDefaultAdmin() {
+  const db = getDB()
+  if (!db) return null
+  return db.prepare(`
+    SELECT * FROM users
+    WHERE must_change_password = 1
+    ORDER BY created_at ASC
+    LIMIT 1
+  `).get() || null
+}
+
+/** 初始化管理员：用户名仅字母和数字 */
+export function assertAdminInitUsername(username) {
+  const name = String(username || '').trim()
+  if (!name || name.length < 2) throw new Error('用户名至少 2 个字符')
+  if (name.length > 32) throw new Error('用户名最多 32 个字符')
+  if (!/^[a-zA-Z0-9]+$/.test(name)) throw new Error('用户名仅支持字母和数字')
+  if (name.toLowerCase() === DEFAULT_ADMIN_USERNAME.toLowerCase()) {
+    throw new Error('请设置新用户名，不要使用默认账号')
+  }
+  return name
+}
+
+/** 初始化管理员：密码支持字母、数字、常见符号 */
+export function assertAdminInitPassword(password) {
+  const pwd = String(password ?? '')
+  if (pwd.length < 6) throw new Error('密码至少 6 个字符')
+  if (pwd.length > 128) throw new Error('密码过长')
+  if (/\s/.test(pwd)) throw new Error('密码不能包含空格')
+  if (!/^[A-Za-z0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]+$/.test(pwd)) {
+    throw new Error('密码仅支持字母、数字和常见符号')
+  }
+  if (pwd === DEFAULT_ADMIN_PASSWORD) throw new Error('请设置新密码，不要继续使用默认密码')
+  return pwd
 }
 
 export function findUserByUsername(username) {
@@ -267,21 +304,28 @@ export function updateUserProfile(userId, { displayName, username } = {}) {
   return findUserById(userId)
 }
 
-export function completeDefaultAdminCredentials(userId, { username, password, displayName } = {}) {
+export function completeDefaultAdminCredentials(userId, { username, password, displayName, confirmPassword } = {}) {
   const user = findUserById(userId)
   if (!user) throw new Error('用户不存在')
   if (!Number(user.must_change_password)) throw new Error('当前账号无需此操作')
-  if (!password || password.length < 6) throw new Error('密码至少 6 个字符')
-  if (password === DEFAULT_ADMIN_PASSWORD) throw new Error('请设置新密码，不要继续使用默认密码')
 
-  const name = normalizeUsername(username || user.username)
-  if (name === DEFAULT_ADMIN_USERNAME) throw new Error('请修改默认用户名')
-  const shown = String(displayName || name).trim()
-  updateUserProfile(userId, { username: name, displayName: shown })
-  updateUserPassword(userId, password)
+  const pwd = assertAdminInitPassword(password)
+  if (confirmPassword != null && String(confirmPassword) !== pwd) {
+    throw new Error('两次输入的密码不一致')
+  }
+  const name = assertAdminInitUsername(username || user.username)
+  const taken = findUserByUsername(name)
+  if (taken && taken.id !== userId) throw new Error('用户名已存在')
+  const shown = String(displayName || name).trim() || name
+
+  // 直接写库：跳过 normalizeUsername 的中文/下划线规则，统一用初始化字母数字规则
   const db = getDB()
-  db.prepare('UPDATE users SET must_change_password = 0, updated_at = ? WHERE id = ?')
-    .run(Math.floor(Date.now() / 1000), userId)
+  const now = Math.floor(Date.now() / 1000)
+  db.prepare(`
+    UPDATE users
+    SET username = ?, display_name = ?, password_hash = ?, must_change_password = 0, updated_at = ?
+    WHERE id = ?
+  `).run(name, shown, hashPassword(pwd), now, userId)
   return findUserById(userId)
 }
 
@@ -328,6 +372,9 @@ export function updateUserByAdmin(userId, { displayName, email, role } = {}) {
     }
     db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?')
       .run(nextRole, Math.floor(Date.now() / 1000), userId)
+    if (nextRole === 'admin' && getUserSourcePolicy(userId) === 'disabled') {
+      setUserSourcePolicy(userId, 'default')
+    }
   }
 
   return findUserById(userId)
@@ -343,7 +390,22 @@ export function deleteUser(userId) {
   }
   deleteUserSessions(userId)
   removeAvatarFilesForUser(userId)
-  db.prepare('DELETE FROM user_settings WHERE user_id = ?').run(userId)
+  const runSafe = (sql) => {
+    try { db.prepare(sql).run(userId) } catch {}
+  }
+  runSafe('DELETE FROM user_settings WHERE user_id = ?')
+  runSafe('DELETE FROM auth_tokens WHERE user_id = ?')
+  runSafe('DELETE FROM playlist_download_jobs WHERE user_id = ?')
+  runSafe('DELETE FROM radio_stations WHERE user_id = ?')
+  runSafe('DELETE FROM podcast_progress WHERE user_id = ?')
+  runSafe('DELETE FROM podcast_favorites WHERE user_id = ?')
+  try {
+    const feeds = db.prepare('SELECT id FROM podcast_feeds WHERE user_id = ?').all(userId)
+    for (const f of feeds) {
+      try { db.prepare('DELETE FROM podcast_episodes WHERE feed_id = ?').run(f.id) } catch {}
+    }
+  } catch {}
+  runSafe('DELETE FROM podcast_feeds WHERE user_id = ?')
   db.prepare("UPDATE download_tasks SET user_id = '' WHERE user_id = ?").run(userId)
   db.prepare('DELETE FROM users WHERE id = ?').run(userId)
 }

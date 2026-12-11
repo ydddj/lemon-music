@@ -1,12 +1,16 @@
 import { Router } from 'express'
 import {
+  INTERNAL_SETTING_KEYS,
   getMergedSettings,
   getGlobalSettings,
+  isAdminOnlyUserSettingKey,
   isGlobalSettingKey,
+  isInternalSettingKey,
   isUserSettingKey,
   setGlobalSettings,
   setUserSettings,
 } from '../utils/userSettings.js'
+import { getStoredActiveSourceIds, getUserSourcePolicy } from '../utils/activeSources.js'
 import { requireAdmin } from '../middleware/auth.js'
 import {
   getFfmpegRuntimeStatus,
@@ -45,7 +49,7 @@ function buildSubsonicServerUrls(req) {
   const runtime = getRuntimeListenHost()
   const lanIp = pickLanIpv4()
   const tcpHost = lanIp || '127.0.0.1'
-  // 第三方 App 与飞牛桌面均认 host:port
+  // 第三方 App 认 host:port；网页入口走统一网关
   const serverUrl = `http://${tcpHost}:${port}`
   const restBaseUrl = `${serverUrl}/rest`
   const hostHdr = String(req.get('host') || '').split(',')[0].trim()
@@ -60,15 +64,18 @@ function buildSubsonicServerUrls(req) {
     lanIp: lanIp || '',
     native: isNativeRuntime(),
     gatewayHint: isNativeRuntime()
-      ? '飞牛桌面/App 经统一网关 /app/lemon-music 打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
+      ? '飞牛桌面/App 经统一网关 /app/lemon-music 在系统浏览器打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
       : '',
   }
 }
 
 const SENSITIVE_KEYS = new Set(['mail.smtp.pass', 'subsonic.appPassword'])
 
-function sanitizeSettings(settings) {
+export function sanitizeSettings(settings) {
   const out = { ...settings }
+  for (const key of INTERNAL_SETTING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(out, key)) delete out[key]
+  }
   if (out['mail.smtp.pass']) out['mail.smtp.pass'] = '********'
   if (out['subsonic.appPassword']) out['subsonic.appPassword'] = '********'
   // 访客凭证仅通过 /settings/subsonic 返回，避免混入通用设置接口
@@ -79,6 +86,9 @@ function sanitizeSettings(settings) {
 
 settingsRouter.get('/', (req, res) => {
   const settings = sanitizeSettings(getMergedSettings(req.user.id))
+  const effectiveSourceIds = getStoredActiveSourceIds(req.user.id)
+  settings['source.policy'] = getUserSourcePolicy(req.user.id)
+  settings['source.active'] = effectiveSourceIds.length ? JSON.stringify(effectiveSourceIds) : '[]'
   res.json({
     ...settings,
     _meta: {
@@ -96,6 +106,8 @@ settingsRouter.put('/', (req, res) => {
   const globalEntries = {}
   const userEntries = {}
   const denied = []
+  const deniedSourceManaged = []
+  const deniedLibraryRevision = []
   const ignored = []
   const skippedSensitive = []
 
@@ -105,12 +117,37 @@ settingsRouter.put('/', (req, res) => {
       continue
     }
 
+    if (isInternalSettingKey(key)) {
+      denied.push(key)
+      continue
+    }
+
+    if (key === 'source.policy' || key === 'source.active') {
+      // 音源策略与激活列表必须通过专用接口维护，所有角色（含管理员）一律禁止经 PUT /api/settings 直写
+      denied.push(key)
+      deniedSourceManaged.push(key)
+      continue
+    }
+
+    if (key === 'library.userDataRevision') {
+      // 用户数据版本号必须通过 /api/library/user-data 专用接口维护，所有角色（含管理员）一律禁止经 PUT /api/settings 直写
+      denied.push(key)
+      deniedLibraryRevision.push(key)
+      continue
+    }
+
     if (isGlobalSettingKey(key)) {
       if (req.user.role !== 'admin') {
         denied.push(key)
         continue
       }
       globalEntries[key] = value
+    } else if (isAdminOnlyUserSettingKey(key)) {
+      if (req.user.role !== 'admin') {
+        denied.push(key)
+        continue
+      }
+      userEntries[key] = value
     } else if (isUserSettingKey(key)) {
       userEntries[key] = value
     } else {
@@ -120,8 +157,14 @@ settingsRouter.put('/', (req, res) => {
   }
 
   if (denied.length) {
+    const onlySourceManaged = deniedSourceManaged.length === denied.length
+    const onlyLibraryRevision = deniedLibraryRevision.length === denied.length
     return res.status(403).json({
-      error: '以下设置需要管理员权限',
+      error: onlySourceManaged
+        ? '音源策略与激活列表请通过 /api/source/* 或 /api/auth/users/:id/source-policy 专用接口修改'
+        : (onlyLibraryRevision
+          ? '用户数据版本号请通过 /api/library/user-data 专用接口维护'
+          : '以下设置需要管理员权限'),
       keys: denied,
       code: 'FORBIDDEN',
       ignored,
@@ -255,9 +298,9 @@ settingsRouter.delete('/subsonic/credentials/:id', (req, res) => {
   }
 })
 
-/** 管理员读取纯全局设置 */
+/** 管理员读取纯全局设置（已脱敏，不含内部密钥与明文密码） */
 settingsRouter.get('/global', requireAdmin, (_req, res) => {
-  res.json(getGlobalSettings())
+  res.json(sanitizeSettings(getGlobalSettings()))
 })
 
 /** ffmpeg 状态：是否已安装、是否已启用、安装进度 */

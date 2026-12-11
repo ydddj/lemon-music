@@ -169,6 +169,10 @@ import {
   updateUserByAdmin,
   updateUserPassword,
 } from '../utils/auth.js'
+import { getUnionActiveSourceIds } from '../utils/activeSources.js'
+import { syncSourceSandboxes } from '../utils/sourcePolicySync.js'
+import { hasCapability } from '../plugin/capabilityRegistry.js'
+import { isDownloadAllowedForUser } from '../utils/downloadPermission.js'
 import { queryMoodCatalog, queryMoodSongsPage } from '../utils/moodCatalog.js'
 import {
   addChatMessage,
@@ -705,7 +709,7 @@ function pushChildSong(songs, seen, child) {
   songs.push(child)
 }
 
-function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '') {
+function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '', userId = '') {
   const local = resolveLocalTrack(dirs, ref)
   if (local) {
     pushChildSong(songs, seen, toChildSong(local))
@@ -714,7 +718,7 @@ function pushLocalOrOnline(songs, seen, dirs, ref, keyHint = '') {
   const key = String(keyHint || ref?.key || (typeof ref === 'string' ? ref : '') || '').trim()
   if (!key || key.startsWith('local:')) return
   const snap = (ref && typeof ref === 'object') ? ref : { key }
-  pushChildSong(songs, seen, toChildOnlineSong({ ...snap, key }, key))
+  pushChildSong(songs, seen, toChildOnlineSong({ ...snap, key }, key, { userId }))
 }
 
 function playlistSongs(userId, playlist) {
@@ -726,10 +730,10 @@ function playlistSongs(userId, playlist) {
     : {}
   for (const key of playlist?.trackKeys || []) {
     const snap = snaps[key]
-    pushLocalOrOnline(songs, seen, dirs, snap ? { ...snap, key } : key, key)
+    pushLocalOrOnline(songs, seen, dirs, snap ? { ...snap, key } : key, key, userId)
   }
   for (const item of playlist?.tracks || playlist?.songs || []) {
-    pushLocalOrOnline(songs, seen, dirs, item, item?.key || '')
+    pushLocalOrOnline(songs, seen, dirs, item, item?.key || '', userId)
   }
   return songs
 }
@@ -739,7 +743,7 @@ function favoriteSongs(userId, favorites = []) {
   const songs = []
   const seen = new Set()
   for (const fav of favorites) {
-    pushLocalOrOnline(songs, seen, dirs, fav, fav?.key || '')
+    pushLocalOrOnline(songs, seen, dirs, fav, fav?.key || '', userId)
   }
   return songs
 }
@@ -796,6 +800,16 @@ function toSubsonicPlaylist(userId, pl, { includeSongs = false, owner = '' } = {
     coverArt: plId,
     entry: includeSongs ? songs : undefined,
   }
+}
+
+function denySubsonicCapability(res, req, capabilityId, message) {
+  return sendSubsonicError(res, req, 50, message || `Plugin capability disabled: ${capabilityId}`)
+}
+
+function requireSubsonicCapability(req, res, capabilityId, message) {
+  if (hasCapability(capabilityId)) return true
+  denySubsonicCapability(res, req, capabilityId, message)
+  return false
 }
 
 const handlers = {
@@ -978,7 +992,7 @@ const handlers = {
       } catch (e) {
         console.warn('[subsonic] enrich getSong', e?.message || e)
       }
-      const song = toChildOnlineSong(snap || { key }, key)
+      const song = toChildOnlineSong(snap || { key }, key, { userId: req.user.id })
       if (!song) return sendSubsonicError(res, req, 70, 'Song not found')
       return sendSubsonicOk(res, req, { song: withUserRatings(req.user.id, [song])[0] })
     }
@@ -1298,8 +1312,9 @@ const handlers = {
     })
   },
 
-  async stream(req, res) {
-    const id = String(mergeParams(req).id || '')
+  async stream(req, res, opts = {}) {
+    const params = mergeParams(req)
+    const id = String(params.id || '')
     if (isPodcastEpisodeId(id)) {
       const result = await streamPodcastEpisode(req, res, id)
       if (result?.ok) return undefined
@@ -1311,7 +1326,10 @@ const handlers = {
       return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Station not found')
     }
     if (isOnlineTrackId(id)) {
-      const result = await streamOnlineTrack(req, res, id)
+      const result = await streamOnlineTrack(req, res, id, {
+        params,
+        isDownload: Boolean(opts?.isDownload),
+      })
       if (result?.ok) return undefined
       return sendSubsonicError(res, req, result?.code || 70, result?.message || 'Song not found')
     }
@@ -1329,7 +1347,10 @@ const handlers = {
   },
 
   async download(req, res) {
-    return handlers.stream(req, res)
+    if (!isDownloadAllowedForUser(req.user)) {
+      return sendSubsonicError(res, req, 50, 'Download not allowed for this user')
+    }
+    return handlers.stream(req, res, { isDownload: true })
   },
 
   async getCoverArt(req, res) {
@@ -2673,6 +2694,7 @@ handlers.startScan = (req, res) => {
 }
 
 handlers.getPodcasts = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const params = mergeParams(req)
   const includeEpisodes = String(params.includeEpisodes ?? 'true').toLowerCase() !== 'false'
   const id = String(params.id || '').trim()
@@ -2687,6 +2709,7 @@ handlers.getPodcasts = (req, res) => {
 
 /** OpenSubsonic 扩展：按单集 id 返回 podcastEpisode（见 getOpenSubsonicExtensions → getPodcastEpisode） */
 handlers.getPodcastEpisode = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const podcastEpisode = getPodcastEpisodeChild(req.user.id, id)
@@ -2695,12 +2718,14 @@ handlers.getPodcastEpisode = (req, res) => {
 }
 
 handlers.getNewestPodcasts = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const count = Number(mergeParams(req).count) || 20
   const episode = listNewestPodcastEpisodes(req.user.id, count)
   return sendSubsonicOk(res, req, { newestPodcasts: { episode } })
 }
 
 handlers.createPodcastChannel = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const url = String(mergeParams(req).url || '').trim()
   if (!url) return sendSubsonicError(res, req, 10, 'Required parameter is missing: url')
   try {
@@ -2712,6 +2737,7 @@ handlers.createPodcastChannel = async (req, res) => {
 }
 
 handlers.deletePodcastChannel = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const ok = deletePodcastChannel(req.user.id, id)
@@ -2720,6 +2746,7 @@ handlers.deletePodcastChannel = (req, res) => {
 }
 
 handlers.refreshPodcasts = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'podcast', 'Podcast plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   try {
     await refreshPodcastChannels(req.user.id, id)
@@ -2761,6 +2788,7 @@ handlers.deleteBookmark = (req, res) => {
 
 /** OpenSubsonic / Subsonic 网络电台（映射柠檬「我的电台」） */
 handlers.getInternetRadioStations = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const internetRadioStation = listInternetRadioStations(req.user.id)
   return sendSubsonicOk(res, req, {
     internetRadioStations: { internetRadioStation },
@@ -2768,6 +2796,7 @@ handlers.getInternetRadioStations = (req, res) => {
 }
 
 handlers.createInternetRadioStation = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const streamUrl = String(params.streamUrl || '').trim()
   const name = String(params.name || '').trim()
@@ -2813,6 +2842,7 @@ handlers.createInternetRadioStation = async (req, res) => {
 }
 
 handlers.updateInternetRadioStation = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const id = String(params.id || '').trim()
   const streamUrl = String(params.streamUrl || '').trim()
@@ -2847,6 +2877,7 @@ handlers.updateInternetRadioStation = async (req, res) => {
 }
 
 handlers.deleteInternetRadioStation = (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const id = String(mergeParams(req).id || '').trim()
   if (!id) return sendSubsonicError(res, req, 10, 'Required parameter is missing: id')
   const ok = deleteInternetRadioStation(req.user.id, id)
@@ -2863,6 +2894,7 @@ handlers.deleteInternetRadioStation = (req, res) => {
  * 参数：scope=hot|cn（默认 hot）；size（默认 40，最大 100）；offset（换页）
  */
 handlers.getPublicRadioStations = async (req, res) => {
+  if (!requireSubsonicCapability(req, res, 'radio', 'Radio plugin disabled')) return undefined
   const params = mergeParams(req)
   const scope = String(params.scope || 'hot').toLowerCase() === 'cn' ? 'cn' : 'hot'
   const size = Math.min(100, Math.max(1, Number(params.size || params.limit) || 40))
@@ -3262,7 +3294,7 @@ handlers.createUser = (req, res) => {
   }
 }
 
-handlers.updateUser = (req, res) => {
+handlers.updateUser = async (req, res) => {
   if (req.user.role !== 'admin') {
     return sendSubsonicError(res, req, 50, 'Admin role required')
   }
@@ -3281,7 +3313,11 @@ handlers.updateUser = (req, res) => {
     if (params.adminRole !== undefined) {
       patch.role = parseBoolParam(params.adminRole, false) ? 'admin' : 'user'
     }
-    if (Object.keys(patch).length) updateUserByAdmin(target.id, patch)
+    if (Object.keys(patch).length) {
+      const prevUnion = getUnionActiveSourceIds()
+      updateUserByAdmin(target.id, patch)
+      await syncSourceSandboxes(prevUnion)
+    }
     const rolePatch = {}
     for (const key of [
       'settingsRole', 'streamRole', 'jukeboxRole', 'downloadRole', 'uploadRole',
@@ -3299,7 +3335,7 @@ handlers.updateUser = (req, res) => {
   }
 }
 
-handlers.deleteUser = (req, res) => {
+handlers.deleteUser = async (req, res) => {
   if (req.user.role !== 'admin') {
     return sendSubsonicError(res, req, 50, 'Admin role required')
   }
@@ -3311,7 +3347,9 @@ handlers.deleteUser = (req, res) => {
     return sendSubsonicError(res, req, 0, 'Cannot delete the current user')
   }
   try {
+    const prevUnion = getUnionActiveSourceIds()
     deleteUser(target.id)
+    await syncSourceSandboxes(prevUnion)
     return sendSubsonicOk(res, req, {})
   } catch (e) {
     return sendSubsonicError(res, req, 0, e?.message || 'deleteUser failed')

@@ -2,7 +2,6 @@
  * PWA：注册 Service Worker，并暴露「添加到桌面」状态。
  * 兼容 Chromium / Safari / 鸿蒙浏览器（后者常无 beforeinstallprompt）。
  */
-import { getBaseUrl, withBase } from './appBase.js'
 import { isHarmonyOsDevice, isHarmonyOsNext, isIosLikeDevice } from './device.js'
 
 let deferredInstallPrompt = null
@@ -131,10 +130,8 @@ export function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return
 
   const start = () => {
-    // 与 Vite base 对齐（端口入口为 /；若子路径部署则挂在同一前缀）
-    const scope = getBaseUrl()
     navigator.serviceWorker
-      .register(withBase('/sw.js'), { scope, updateViaCache: 'none' })
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((reg) => {
         // 鸿蒙 / 部分 WebKit：进入页面时主动检查更新
         try { reg.update() } catch {}

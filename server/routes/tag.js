@@ -3,13 +3,14 @@ import fs from 'fs'
 import path from 'path'
 import { readMeta, readMetaLite, batchWriteMeta, writeMeta, readEmbeddedCover } from '../meta.js'
 import { matchByFilename, matchByArtistTitle, fetchMatchMeta, normalizeTagSource } from '../utils/tagMatch.js'
-import { parseFilename } from '../utils/filenameParse.js'
+import { parseFilename, isPlaceholderName, isTruePlaceholderTitledTrack } from '../utils/filenameParse.js'
 import { detectImageMime, fetchPicBuffer } from '../utils/fetchPic.js'
 import {
   buildLocalCoverCacheKey,
   getCachedCover,
   setCachedCover,
 } from '../utils/coverCache.js'
+import { requireAdmin } from '../middleware/auth.js'
 import { getMusicPaths, getMusicPathsForUser, addMusicPath, removeMusicPath, isUnderConfiguredMusicDir, isAllowedMediaPath } from '../utils/filePaths.js'
 import { listAudioFiles, listDirEntries, probeDir } from '../utils/audioScan.js'
 import { mapWithConcurrency } from '../utils/asyncPool.js'
@@ -189,7 +190,7 @@ tagRouter.get('/dirs', (req, res) => {
   res.json({ ok: true, data: getMusicPathsForUser(req.user?.id) })
 })
 
-tagRouter.post('/dirs', (req, res) => {
+tagRouter.post('/dirs', requireAdmin, (req, res) => {
   try {
     const data = addMusicPath(req.body.dirPath)
     res.json({ ok: true, data })
@@ -198,7 +199,7 @@ tagRouter.post('/dirs', (req, res) => {
   }
 })
 
-tagRouter.delete('/dirs', (req, res) => {
+tagRouter.delete('/dirs', requireAdmin, (req, res) => {
   try {
     const data = removeMusicPath(req.body.dirPath)
     res.json({ ok: true, data })
@@ -211,6 +212,9 @@ tagRouter.post('/read', async (req, res) => {
   try {
     const { filePath } = req.body
     if (!filePath || !fs.existsSync(filePath)) return res.status(400).json({ error: '文件不存在' })
+    if (!isAllowedMediaPath(filePath, { userId: req.user?.id })) {
+      return res.status(403).json({ error: '无权访问该文件' })
+    }
     const meta = await readMeta(filePath)
     recordTagVolume(1)
     res.json({ ok: true, data: meta })
@@ -230,13 +234,18 @@ tagRouter.post('/read-batch', async (req, res) => {
       return res.status(400).json({ error: '单次最多读取 100 个文件' })
     }
 
+    const allowedPaths = filePaths.filter((fp) => isAllowedMediaPath(fp, { userId: req.user?.id }))
+    if (!allowedPaths.length) {
+      return res.status(403).json({ error: '无权访问这些文件' })
+    }
+
     if (lite) {
-      const data = await readBatchFromCacheOrScan(filePaths)
-      recordTagVolume(filePaths.length)
+      const data = await readBatchFromCacheOrScan(allowedPaths)
+      recordTagVolume(allowedPaths.length)
       return res.json({ ok: true, data })
     }
 
-    const results = await mapWithConcurrency(filePaths, 4, async (filePath) => {
+    const results = await mapWithConcurrency(allowedPaths, 4, async (filePath) => {
       if (!filePath || !fs.existsSync(filePath)) {
         return { filePath, ok: false, error: '文件不存在' }
       }
@@ -254,7 +263,7 @@ tagRouter.post('/read-batch', async (req, res) => {
       }
       return { filePath, ok: false, error: lastErr?.message || '读取失败' }
     })
-    recordTagVolume(filePaths.length)
+    recordTagVolume(allowedPaths.length)
     res.json({ ok: true, data: results })
   } catch (e) {
     res.status(500).json({ error: e.message })
@@ -265,6 +274,9 @@ tagRouter.post('/write', async (req, res) => {
   try {
     const { filePath, meta } = req.body
     if (!filePath || !fs.existsSync(filePath)) return res.status(400).json({ error: '文件不存在' })
+    if (!isAllowedMediaPath(filePath, { userId: req.user?.id })) {
+      return res.status(403).json({ error: '无权访问该文件' })
+    }
 
     const ext = path.extname(filePath).toLowerCase()
     const writeData = { ...meta }
@@ -292,12 +304,16 @@ tagRouter.post('/write-batch', async (req, res) => {
 
     const prepared = []
     for (const f of files) {
+      if (!isAllowedMediaPath(f.filePath, { userId: req.user?.id })) continue
       const meta = { ...f.meta }
       if (meta.picUrl && !meta.pic) {
         const pic = await fetchPicBuffer(meta.picUrl)
         if (pic) meta.pic = pic
       }
       prepared.push({ filePath: f.filePath, meta })
+    }
+    if (!prepared.length) {
+      return res.status(403).json({ error: '无权访问这些文件' })
     }
 
     const results = await batchWriteMeta(prepared)
@@ -399,7 +415,16 @@ tagRouter.post('/match', async (req, res) => {
     const { fileName, keyword, artist, title, album, source = 'wy' } = req.body
 
     if (artist !== undefined || title !== undefined || album !== undefined) {
-      const matches = await matchByArtistTitle(artist || '', title || '', source, 8, null, album || '')
+      const matches = await matchByArtistTitle(
+        artist || '',
+        title || '',
+        source,
+        8,
+        null,
+        album || '',
+        '',
+        { allowArtistOnly: true },
+      )
       return res.json({
         ok: true,
         data: matches,
@@ -469,29 +494,62 @@ tagRouter.post('/match-batch', async (req, res) => {
     const results = await mapWithConcurrency(files, concurrency, async (file) => {
       try {
         const cached = cacheMap.get(path.resolve(String(file.filePath || ''))) || {}
-        const parsedName = parseFilename(file.fileName || path.basename(file.filePath || ''))
-        const existArtist = String(file.artist || cached.artist || '').trim()
-        const existTitle = String(file.title || cached.title || '').trim()
-        const existAlbum = String(file.album || cached.album || '').trim()
+        const baseFileName = file.fileName || path.basename(file.filePath || '')
+        const parsedName = parseFilename(baseFileName)
+        const rawExistArtist = String(file.artist || cached.artist || '').trim()
+        const rawExistTitle = String(file.title || cached.title || '').trim()
+        const rawExistAlbum = String(file.album || cached.album || '').trim()
         const parsedArtist = String(parsedName.artist || '').trim()
         const parsedTitle = String(parsedName.title || '').trim()
+
+        // 保护本身真歌名即「未知 / Unknown」且文件名与标签一致的真歌；否则将占位词视为空值
+        const keepTruePlaceholderTitle = isTruePlaceholderTitledTrack({
+          filePath: file.filePath || '',
+          fileName: baseFileName,
+          title: rawExistTitle,
+          artist: rawExistArtist,
+        })
+        const rawTitleUsable = Boolean(rawExistTitle && (!isPlaceholderName(rawExistTitle) || keepTruePlaceholderTitle))
+        let existTitle = rawTitleUsable ? rawExistTitle : ''
+        let existArtist = (rawExistArtist && !isPlaceholderName(rawExistArtist)) ? rawExistArtist : ''
+        let existAlbum = (rawExistAlbum && !isPlaceholderName(rawExistAlbum)) ? rawExistAlbum : ''
+
+        const usableParsedArtist = (parsedArtist && !isPlaceholderName(parsedArtist)) ? parsedArtist : ''
+        const usableParsedTitle = (
+          parsedTitle
+          && !/^\d{1,3}$/.test(parsedTitle)
+          && (!isPlaceholderName(parsedTitle) || keepTruePlaceholderTitle)
+        ) ? parsedTitle : ''
+
+        // 内嵌标题缺失或为占位词，且文件名可解析出明确「歌手 - 歌名」→ 整段信文件名，丢弃可能错标的内嵌歌手/专辑
+        const fellBackToFilename = Boolean(!rawTitleUsable && usableParsedArtist && usableParsedTitle)
+        if (fellBackToFilename) {
+          existArtist = ''
+          existAlbum = ''
+        }
+
         const folderAlbum = preferFolderAlbum ? albumHintFromFilePath(file.filePath) : ''
         // 整理标签：与右侧「网络获取」一致——文件名与已有歌名/歌手合并搜索，避免只认文件名点到无风格条目
         const artist = rewriteAll
-          ? (useExistingTags ? (existArtist || parsedArtist) : (parsedArtist || existArtist))
-          : existArtist
+          ? (useExistingTags ? (existArtist || usableParsedArtist) : (usableParsedArtist || existArtist))
+          : (fellBackToFilename ? usableParsedArtist : existArtist)
         const title = rewriteAll
-          ? (useExistingTags ? (existTitle || parsedTitle) : (parsedTitle || existTitle))
-          : existTitle
+          ? (useExistingTags ? (existTitle || usableParsedTitle) : (usableParsedTitle || existTitle))
+          : (fellBackToFilename ? usableParsedTitle : (existTitle || usableParsedTitle))
         const taggedAlbum = rewriteAll ? (existAlbum || '') : existAlbum
         const album = taggedAlbum || folderAlbum
+        if (!title) {
+          return { filePath: file.filePath, ok: false, error: '缺少有效歌名，已跳过盲搜' }
+        }
         let matches
         if (rewriteAll) {
-          const byName = await matchByFilename(file.fileName, sdkSource, 8, taggedAlbum, folderAlbum)
-          const tagArtist = existArtist || parsedArtist
-          const tagTitle = existTitle || parsedTitle
-          // 只要本地已有歌名/歌手，就并入标签搜索（与右侧手动检测同源）
-          if (tagArtist || tagTitle) {
+          const byName = usableParsedTitle
+            ? await matchByFilename(baseFileName, sdkSource, 8, taggedAlbum, folderAlbum)
+            : []
+          const tagArtist = existArtist || usableParsedArtist
+          const tagTitle = existTitle || usableParsedTitle
+          // 只要本地已有有效歌名，就并入标签搜索（与右侧手动检测同源）
+          if (tagTitle) {
             const byTags = await matchByArtistTitle(
               tagArtist,
               tagTitle,
@@ -506,9 +564,7 @@ tagRouter.post('/match-batch', async (req, res) => {
             matches = byName
           }
         } else {
-          matches = (title || artist || album)
-            ? await matchByArtistTitle(artist, title, sdkSource, 8, null, taggedAlbum, folderAlbum)
-            : await matchByFilename(file.fileName, sdkSource, 8, taggedAlbum, folderAlbum)
+          matches = await matchByArtistTitle(artist, title, sdkSource, 8, null, taggedAlbum, folderAlbum)
         }
         if (!matches.length) {
           return { filePath: file.filePath, ok: false, error: '未找到匹配' }
@@ -551,9 +607,9 @@ tagRouter.post('/match-batch', async (req, res) => {
         }
         if (fillMissingOnly) {
           meta = mergeMatchMetaFillMissing({
-            title: cached.title || title,
-            artist: cached.artist || artist,
-            albumArtist: cached.albumArtist || '',
+            title: keepTruePlaceholderTitle ? rawExistTitle : existTitle,
+            artist: existArtist,
+            albumArtist: fellBackToFilename ? '' : (cached.albumArtist || ''),
             album: taggedAlbum,
             year: cached.year || '',
             genre: cached.genre || '',
@@ -561,7 +617,7 @@ tagRouter.post('/match-batch', async (req, res) => {
             lyric: cached.lyric || '',
             hasPicture: Boolean(cached.hasPicture),
             picUrl: cached.picUrl || '',
-          }, meta)
+          }, meta, { preserveTitle: keepTruePlaceholderTitle })
         } else if (!taggedAlbum && folderAlbum && !String(meta.album || '').trim()) {
           meta.album = folderAlbum
         }

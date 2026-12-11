@@ -18,9 +18,12 @@ const ALLOWED_EXT = {
   'image/svg+xml': '.svg',
 }
 
+/** 未设置自定义头像时使用的默认预设（透明耳机） */
+export const DEFAULT_AVATAR_PRESET_ID = 'lemon'
+
 /** @type {{ id: string, name: string }[]} */
 export const AVATAR_PRESETS = [
-  { id: 'lemon', name: '柠檬' },
+  { id: 'lemon', name: '耳机' },
   { id: 'melody', name: '旋律' },
   { id: 'wave', name: '声波' },
   { id: 'vinyl', name: '唱片' },
@@ -118,7 +121,7 @@ export function resolvePresetAvatarPath(presetId, { preferRaster = false } = {})
 }
 
 /** 预设图换资源后 bump，避免浏览器仍显示旧 SVG/PNG */
-const PRESET_ASSET_VER = 'headphones-clear-1'
+const PRESET_ASSET_VER = 'headphones-clear-2'
 
 function presetPublicUrl(presetId) {
   const id = String(presetId || '').trim().toLowerCase()
@@ -185,7 +188,9 @@ export function buildAvatarEtag(buffer, versionMs = 0, avatarKey = '') {
 
 export function resolveUserAvatarFile(user, { preferRaster = false } = {}) {
   const raw = String(user?.avatar || '').trim()
-  if (!raw) return null
+  if (!raw) {
+    return resolvePresetAvatarPath(DEFAULT_AVATAR_PRESET_ID, { preferRaster })
+  }
   const presetId = parsePresetId(raw)
   if (presetId) return resolvePresetAvatarPath(presetId, { preferRaster })
   const abs = absoluteAvatarPath(raw)
@@ -305,11 +310,14 @@ export function publicAvatarFields(user) {
   const presetId = parsePresetId(raw)
   const file = resolveUserAvatarFile(user)
   const hasAvatar = Boolean(file)
+  const hasCustomAvatar = Boolean(raw)
   const version = Number(user?.updated_at) || 0
   const ext = file ? path.extname(file).replace('.', '') : ''
   return {
     hasAvatar,
-    avatarPreset: presetId || '',
+    /** 已上传或显式选过预设；空则表示正在用默认耳机图 */
+    hasCustomAvatar,
+    avatarPreset: presetId || (hasCustomAvatar ? '' : DEFAULT_AVATAR_PRESET_ID),
     avatarUrl: hasAvatar && user?.id
       ? `/api/auth/avatar/${encodeURIComponent(user.id)}?v=${version}&ext=${ext || 'img'}`
       : '',

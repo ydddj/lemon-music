@@ -76,18 +76,20 @@ function summarizeCell(cell) {
   const okCount = outcomes.filter((x) => x && x.ok).length
   const failCount = sampleCount - okCount
   const okRatio = sampleCount ? okCount / sampleCount : 0
-  const recentOk = outcomes.length ? Boolean(outcomes[outcomes.length - 1]?.ok) : null
+  const last = outcomes.length ? outcomes[outcomes.length - 1] : null
+  const recentOk = last != null ? Boolean(last.ok) : null
+  const recentSoft = Boolean(last && !last.ok && last.soft)
   const latencies = outcomes.filter((x) => x?.ok && Number(x.ms) > 0).map((x) => Number(x.ms))
   const avgMs = latencies.length
     ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
     : 0
-  const lastMs = outcomes.length ? Number(outcomes[outcomes.length - 1]?.ms) || 0 : 0
-  const lastError = outcomes.length && !outcomes[outcomes.length - 1]?.ok
-    ? String(outcomes[outcomes.length - 1]?.error || '')
-    : ''
+  const lastMs = last ? Number(last.ms) || 0 : 0
+  const lastError = last && !last.ok ? String(last.error || '') : ''
   let level = 'unknown'
   if (sampleCount >= 1) {
     if (recentOk === false && (cell?.failStreak || 0) >= FAIL_STREAK_DISABLE) level = 'down'
+    // 搜索空 / 无搜索能力等软失败：标观察，避免和「取链真挂了」混为一谈
+    else if (recentOk === false && recentSoft) level = 'watch'
     else if (recentOk === false) level = 'fail'
     else if (okRatio >= 0.7) level = 'ok'
     else if (okRatio >= 0.4) level = 'watch'
@@ -113,8 +115,11 @@ function summarizeCell(cell) {
   }
 }
 
-/** 记录一次探针结果；返回是否刚达到应自动关闭的连续失败阈值 */
-export function recordProbeOutcome(sourceId, platform, { ok, ms = 0, error = '' } = {}) {
+/**
+ * 记录一次探针结果；返回是否刚达到应自动关闭的连续失败阈值。
+ * soft=true：仍记失败供展示，但不累加连续失败（搜索空/无搜索能力等易误判，勿自动关平台）。
+ */
+export function recordProbeOutcome(sourceId, platform, { ok, ms = 0, error = '', soft = false } = {}) {
   const sid = String(sourceId || '').trim()
   const plat = String(platform || '').trim().toLowerCase()
   if (!sid || !plat) return { shouldDisable: false, summary: null }
@@ -128,10 +133,12 @@ export function recordProbeOutcome(sourceId, platform, { ok, ms = 0, error = '' 
     ms: Math.max(0, Math.round(Number(ms) || 0)),
     at: new Date().toISOString(),
     error: ok ? '' : String(error || '').slice(0, 200),
+    soft: !ok && soft ? 1 : 0,
   })
   while (outcomes.length > WINDOW) outcomes.shift()
 
-  const failStreak = ok ? 0 : (Number(prev.failStreak) || 0) + 1
+  const prevStreak = Number(prev.failStreak) || 0
+  const failStreak = ok ? 0 : (soft ? prevStreak : prevStreak + 1)
   const cell = {
     outcomes,
     failStreak,
@@ -141,7 +148,7 @@ export function recordProbeOutcome(sourceId, platform, { ok, ms = 0, error = '' 
   writeRaw(data)
 
   const summary = summarizeCell(cell)
-  const crossed = !ok && failStreak >= FAIL_STREAK_DISABLE && (Number(prev.failStreak) || 0) < FAIL_STREAK_DISABLE
+  const crossed = !ok && !soft && failStreak >= FAIL_STREAK_DISABLE && prevStreak < FAIL_STREAK_DISABLE
   return { shouldDisable: crossed, summary, failStreak }
 }
 

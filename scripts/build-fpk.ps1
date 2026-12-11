@@ -115,7 +115,7 @@ if ($SkipFrontendBuild) {
 } else {
   Write-Host ">>> npm run build (VITE_BASE=/app/lemon-music/)" -ForegroundColor Cyan
   Set-Location $Root
-  # 统一网关前缀；飞牛 App/桌面经反代打开
+  # 统一网关前缀；公网经飞牛反代打开，无需单独开应用端口
   $env:VITE_BASE = "/app/lemon-music/"
   if (-not (Test-Path (Join-Path $Root "node_modules"))) {
     npm.cmd ci

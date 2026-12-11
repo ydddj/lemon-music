@@ -135,6 +135,8 @@ function versionTagsConflict(a, b) {
 }
 
 export function parseTrackDurationSec(track) {
+  const rawMs = Number(track?.durationMs)
+  if (Number.isFinite(rawMs) && rawMs > 0) return rawMs / 1000
   const raw = track?.duration ?? track?.interval ?? 0
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw > 10000 ? raw / 1000 : raw

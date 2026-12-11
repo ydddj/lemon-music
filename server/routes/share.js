@@ -53,17 +53,16 @@ shareRouter.get('/:id/stream/:entryId', async (req, res) => {
   try {
     const { getTrackById } = await import('../utils/libraryCache.js')
     const { userMusicDirs } = await import('../utils/subsonicCatalog.js')
-    const { createReadStream, statSync } = await import('fs')
+    const { sendFileStream } = await import('../utils/safeFileStream.js')
     const dirs = userMusicDirs(share.userId)
     const track = getTrackById(entryId, dirs)
     if (!track?.filePath) {
       return res.status(404).type('text').send('Track file not available for public share (online/podcast not supported)')
     }
-    const st = statSync(track.filePath)
-    res.setHeader('Content-Type', 'application/octet-stream')
-    res.setHeader('Content-Length', st.size)
-    res.setHeader('Accept-Ranges', 'bytes')
-    createReadStream(track.filePath).pipe(res)
+    sendFileStream(req, res, track.filePath, {
+      contentType: 'application/octet-stream',
+      acceptRanges: true,
+    })
   } catch (e) {
     res.status(500).type('text').send(e?.message || 'stream error')
   }

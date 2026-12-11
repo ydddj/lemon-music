@@ -15,18 +15,21 @@ import { getAppCacheSubdir } from '../utils/appPaths.js'
 import { getMergedSettings } from '../utils/userSettings.js'
 import { fetchTrackLyric, fetchTrackCover } from '../utils/trackMeta.js'
 import { resolveDownloadEmbedMeta } from '../utils/downloadEmbedMeta.js'
-import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
+import { isPlatformEnabled, platformsDeclaredBySource } from '../utils/enabledPlatforms.js'
 import { AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import {
   getNextLowerQuality,
   isNoActiveSourceError,
   isRetryableDownloadError,
+  isSourceExhaustedError,
+  assertSafeDownloadUrl,
   downloadRetryDelayMs,
   qualityLabel,
   formatMissingQualityError,
   sleep,
 } from '../utils/downloadQuality.js'
 import {
+  findCrossPlatformMatch,
   findNextCrossPlatformMatch,
   isCrossPlatformSupplementEnabled,
   listOnlinePlatforms,
@@ -34,16 +37,19 @@ import {
 } from '../utils/crossPlatformMatch.js'
 import {
   parseDurationSeconds,
+  resolveExpectedDurationSeconds,
   probeFileDurationSeconds,
   probeRemoteAudioDurationSeconds,
   assertNotPreviewClip,
 } from '../utils/audioDuration.js'
+import { verifyDownloadedAudioFile } from '../utils/downloadAudioVerify.js'
 import { recordDownloadFail, recordDownloadOk } from '../utils/featureUsage.js'
 import {
   assertLosslessContentType,
   assertLosslessFile,
   detectAudioContainer,
   extForAudioContainer,
+  inspectLosslessFirstChunk,
   isLosslessQuality,
   isM4aQuality,
 } from '../utils/audioFormat.js'
@@ -51,22 +57,36 @@ import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
 import { formatUserError } from '../utils/userError.js'
 import { buildSourceFallbackOffer } from '../utils/sourceFallback.js'
 import { extractMusicUrl } from '../utils/sourceResult.js'
+import { assertPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { notifyLibraryChanged, notifyLibraryRemoved } from '../utils/libraryNotify.js'
 import { scanBatchAndCache, removeCachePaths } from '../utils/libraryCache.js'
 import { bumpLibraryIndexRevision } from '../utils/libraryIndexState.js'
-import { resolveDownloadGroupDir, resolveDownloadGroupMode } from '../utils/downloadPath.js'
+import {
+  resolveDownloadGroupDir,
+  resolveDownloadGroupMode,
+  resolveUpgradeReplaceTarget,
+  cleanupEmptyPlaceholderDirs,
+} from '../utils/downloadPath.js'
 import { isPlaceholderName } from '../utils/filenameParse.js'
 import {
   resolveExistFileMode,
   findExistingSameNameFiles,
   pickBestExistingFile,
+  probeLocalFileQuality,
   buildExistFileOffer,
   isSameAudioBaseName,
   allocateCoexistFilePath,
+  normalizeQualityFloor,
+  evaluateVerifiedQualityFloor,
 } from '../utils/downloadExist.js'
-import { recordSourceHealthOutcome } from '../utils/sourceHealth.js'
+import {
+  recordSourceHealthOutcome,
+  recordDownloadSourceFeedback,
+  getDownloadSourceScore,
+} from '../utils/sourceHealth.js'
 import {
   startPlaylistDownloadScheduler,
+  stopPlaylistDownloadScheduler,
   createPlaylistDownloadJob,
   listPlaylistDownloadJobs,
   getPlaylistDownloadJob,
@@ -79,6 +99,7 @@ import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
 } from '../utils/downloadPermission.js'
+import { requireOnlineDownloadCapability } from '../plugin/guards.js'
 
 export const downloadRouter = Router()
 
@@ -87,6 +108,12 @@ downloadRouter.use((req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
   if (isDownloadAllowedForUser(req.user)) return next()
   return res.status(403).json(downloadForbiddenPayload())
+})
+
+/** 网络下载依赖在线音源能力 */
+downloadRouter.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next()
+  return requireOnlineDownloadCapability()(req, res, next)
 })
 
 const activeDownloads = new Map()
@@ -98,6 +125,56 @@ const existSummaryNotifiedKeys = new Set()
 /** 队列泵单飞：避免多次 processQueue 重入导致并发突破上限 */
 let queuePumpRunning = false
 let queuePumpQueued = false
+/** 启动就绪门控：等待插件与音源恢复后再拉起队列，防止重启瞬间误报无音源失败 */
+const DEFAULT_BOOT_READY_TIMEOUT_MS = 20000
+let downloadBootReady = true
+let downloadQueueShuttingDown = false
+let downloadBootReadyTimer = null
+let downloadBootReadyPromise = Promise.resolve()
+let resolveDownloadBootReady = null
+
+function resolveBootTimeoutMs(overrideMs) {
+  const raw = overrideMs ?? process.env.LEMON_DOWNLOAD_BOOT_WAIT_MS ?? DEFAULT_BOOT_READY_TIMEOUT_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_BOOT_READY_TIMEOUT_MS
+  return Math.min(Math.max(Math.floor(n), 50), 120000)
+}
+
+function clearBootReadyTimer() {
+  if (downloadBootReadyTimer) {
+    clearTimeout(downloadBootReadyTimer)
+    downloadBootReadyTimer = null
+  }
+}
+
+function armDownloadBootGate(bootTimeoutMs) {
+  clearBootReadyTimer()
+  downloadBootReady = false
+  downloadBootReadyPromise = new Promise((resolve) => {
+    resolveDownloadBootReady = resolve
+  })
+  const timeoutMs = resolveBootTimeoutMs(bootTimeoutMs)
+  downloadBootReadyTimer = setTimeout(() => {
+    downloadBootReadyTimer = null
+    if (!downloadBootReady && !downloadQueueShuttingDown) {
+      console.warn(`[下载] 启动就绪门控超时（${timeoutMs}ms），自动放行下载队列`)
+      markDownloadQueueBootReady({ reason: 'timeout' })
+    }
+  }, timeoutMs)
+  if (typeof downloadBootReadyTimer.unref === 'function') downloadBootReadyTimer.unref()
+}
+
+export function getDownloadQueueBootState() {
+  return {
+    bootReady: downloadBootReady,
+    shuttingDown: downloadQueueShuttingDown,
+    activeCount: activeDownloads.size,
+  }
+}
+
+export function waitForDownloadQueueBootReady() {
+  return downloadBootReady ? Promise.resolve() : downloadBootReadyPromise
+}
 
 export function getDownloadQueueStats() {
   try {
@@ -208,6 +285,7 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         copyrightId: t.copyrightId || '',
         albumAudioId: t.albumAudioId || '',
         duration: t.duration || '',
+        durationMs: Number(t.durationMs) > 0 ? Math.round(Number(t.durationMs)) : 0,
         musicId: t.musicId || '',
         rid: t.rid || '',
         dcTargetId: t.dcTargetId || '',
@@ -224,6 +302,7 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         preferredQuality: t.preferredQuality || t.quality || '320k',
         qualityPolicy: t.qualityPolicy || '',
         qualityFloor: t.qualityFloor || '',
+        upgradeBelowFloor: Boolean(t.upgradeBelowFloor),
         autoCascade: Boolean(t.autoCascade) || t.qualityPolicy === 'cascade',
         deferExistAsk: Boolean(t.deferExistAsk),
         batchId: t.batchId || '',
@@ -239,6 +318,9 @@ export function enqueueDownloadTasks(userId, tasks, { broadcastAdded = true } = 
         forceOverwrite: Boolean(t.forceOverwrite || replacePath),
         keepOriginal: t.keepOriginal === true,
         sourceApiId: String(t.sourceApiId || '').trim(),
+        ...(String(t.lockedSourceApiId || '').trim()
+          ? { lockedSourceApiId: String(t.lockedSourceApiId || '').trim() }
+          : {}),
       })
       insert.run(id, t.name, t.singer || t.albumArtist || '', t.source || '', t.album || '', t.interval || '', quality, meta, userId)
       added.push(id)
@@ -392,13 +474,13 @@ downloadRouter.post('/resume/:id', (req, res) => {
 })
 
 downloadRouter.post('/pause-all', (req, res) => {
-  const ids = normalizeTaskIds(req.body?.ids)
+  const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
   const count = pauseTasks(ids)
   res.json({ ok: true, count })
 })
 
 downloadRouter.post('/resume-all', (req, res) => {
-  const ids = normalizeTaskIds(req.body?.ids)
+  const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
   const count = resumeTasks(ids)
   res.json({ ok: true, count })
 })
@@ -521,7 +603,7 @@ downloadRouter.post('/confirm-source/:id', (req, res) => {
     }
     delete meta.sourceFallbackOffer
 
-    cleanupTaskDownloadArtifacts(row, meta, taskSettings(row))
+    cleanupTaskDownloadArtifacts(row, meta, taskSettings(row), { onlyTracked: true })
     clearTaskStoredFilePath(row.id)
     meta.forceRedownload = true
     getDB().prepare(`
@@ -580,7 +662,7 @@ downloadRouter.delete('/:id', (req, res) => {
 /** 移出下载列表，不删除已下载文件 */
 downloadRouter.post('/dismiss', (req, res) => {
   try {
-    const ids = normalizeTaskIds(req.body?.ids)
+    const ids = filterTaskIdsForUser(req.user, normalizeTaskIds(req.body?.ids))
     if (!ids?.length) return res.status(400).json({ error: '请选择要清理的任务' })
     const count = dismissDownloadTasks(ids)
     res.json({ ok: true, count })
@@ -614,6 +696,13 @@ function normalizeTaskIds(ids) {
   return ids.map(id => String(id)).filter(Boolean)
 }
 
+/** 批量操作仅作用于当前用户可见任务；未传 ids 时对可见范围内全部生效 */
+function filterTaskIdsForUser(user, ids) {
+  const allowed = new Set(listTasksQuery(user).map((r) => String(r.id)))
+  if (!ids?.length) return [...allowed]
+  return ids.filter((id) => allowed.has(String(id)))
+}
+
 function dismissDownloadTask(id) {
   return removeDownloadTask(id, { deleteFile: false })
 }
@@ -639,14 +728,20 @@ function removeDownloadTask(id, { deleteFile = false } = {}) {
 
   const row = getDB().prepare('SELECT * FROM download_tasks WHERE id = ?').get(taskId)
   if (!row) throw new Error('任务不存在')
+  const ownerId = row.user_id || null
 
   if (deleteFile) {
     const settings = taskSettings(row)
     const meta = parseTaskMeta(row)
-    cleanupTaskDownloadArtifacts(row, meta, settings)
+    if (meta.reusedExistingFile) {
+      cleanupTaskDownloadArtifacts(row, meta, settings, { exceptPath: row.file_path || '', onlyTracked: true })
+    } else {
+      cleanupTaskDownloadArtifacts(row, meta, settings)
+    }
   }
   getDB().prepare('DELETE FROM download_tasks WHERE id = ?').run(taskId)
-  dlBroadcast('download:removed', { id: taskId })
+  // 删除前已取 user_id，避免广播回落成全站推送
+  dlBroadcast('download:removed', { id: taskId }, ownerId)
   return true
 }
 
@@ -677,7 +772,7 @@ function reconcileStaleDownloads() {
   }
 }
 
-function pauseTask(id) {
+export function pauseTask(id) {
   const dl = activeDownloads.get(id)
   if (dl?.abort) dl.abort.abort()
   const row = getDB().prepare("SELECT id FROM download_tasks WHERE id = ? AND status IN ('waiting', 'downloading')").get(id)
@@ -689,9 +784,10 @@ function pauseTask(id) {
 }
 
 function pauseTasks(ids = null) {
-  const rows = ids?.length
-    ? getDB().prepare(`SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('waiting', 'downloading')`).all(...ids)
-    : getDB().prepare("SELECT id FROM download_tasks WHERE status IN ('waiting', 'downloading')").all()
+  if (!ids?.length) return 0
+  const rows = getDB().prepare(
+    `SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('waiting', 'downloading')`,
+  ).all(...ids)
   let count = 0
   for (const row of rows) {
     if (pauseTask(row.id)) count++
@@ -711,7 +807,11 @@ function requeueTask(id, {
   const forceRedownload = ['error', 'await_confirm', 'await_exist'].includes(row.status)
   // 手动继续 / 续传：保留 .part 与进度，不要当成失败重下
   const shouldCleanup = cleanupFiles && !preserveProgress
-  const { meta } = prepareTaskForRetry(row, { cleanupFiles: shouldCleanup, forceRedownload: forceRedownload && !preserveProgress })
+  const { meta, restoredSource } = prepareTaskForRetry(row, {
+    cleanupFiles: shouldCleanup,
+    forceRedownload: forceRedownload && !preserveProgress,
+    preserveResume: preserveProgress,
+  })
   if (row.status === 'await_exist') {
     meta.existFileConfirmed = true
     delete meta.existFileOffer
@@ -725,12 +825,13 @@ function requeueTask(id, {
   const progress = preserveProgress
     ? (total > 0 ? Math.min(1, downloaded / total) : (Number(row.progress) || 0))
     : 0
+  const nextSource = restoredSource || row.source
 
   getDB().prepare(`
     UPDATE download_tasks
-    SET status = 'waiting', error = NULL, progress = ?, downloaded_size = ?, file_path = NULL, meta = ?
+    SET status = 'waiting', source = ?, error = NULL, progress = ?, downloaded_size = ?, file_path = NULL, meta = ?
     WHERE id = ?
-  `).run(progress, downloaded, JSON.stringify(meta), id)
+  `).run(nextSource, progress, downloaded, JSON.stringify(meta), id)
   dlBroadcast('download:status', {
     id,
     status: 'waiting',
@@ -775,11 +876,15 @@ function confirmExistOverwrite(row) {
   confirmExistKeepAndDownload(row)
 }
 
-function completeTaskWithExistingFile(row) {
+function completeTaskWithExistingFile(row, {
+  preserveBatchTerminal = false,
+  verifiedFilePath = '',
+  verifiedQuality = '',
+} = {}) {
   const settings = taskSettings(row)
   const meta = parseTaskMeta(row)
   const offer = meta.existFileOffer
-  const filePath = offer?.filePath || findExistingSameNameFiles(row, settings)[0] || ''
+  const filePath = verifiedFilePath || offer?.filePath || findExistingSameNameFiles(row, settings)[0] || ''
   delete meta.existFileOffer
   meta.existFileSkipped = true
   if (!filePath) {
@@ -794,8 +899,37 @@ function completeTaskWithExistingFile(row) {
     })
     return
   }
-  // 跳过：不占用「已完成」位、不顶到列表前；直接移出下载队列，本地文件不动
   cleanupTaskDownloadArtifacts(row, meta, settings, { exceptPath: filePath, onlyTracked: true })
+
+  // CS-R4-P2-1：带 batchId 的门槛升级任务复用本地已确证达标文件时，保留 download_tasks 终态（status='completed', progress=1），
+  // 供插件批次续刷（hostBridge.inspectDownloadBatch）与前端完成态口径保持一致；普通手动/非批次 skip 维持原移出队列行为。
+  if (preserveBatchTerminal) {
+    meta.reusedExistingFile = true
+    if (verifiedQuality) meta.verifiedQuality = verifiedQuality
+    delete meta.existFileConfirmed
+    delete meta.keepOtherFormats
+    delete meta.activeAttemptSourceId
+    delete meta.originalTrackIdentity
+    getDB().prepare(`
+      UPDATE download_tasks
+      SET status = 'completed', file_path = ?, progress = 1, error = NULL, meta = ?
+      WHERE id = ?
+    `).run(filePath, JSON.stringify(meta), row.id)
+    dlBroadcast('download:status', {
+      id: row.id,
+      status: 'completed',
+      progress: 1,
+      filePath,
+      quality: verifiedQuality || row.quality,
+      source: row.source,
+      tip: '',
+      existFileOffer: null,
+      reusedExistingFile: true,
+    })
+    return
+  }
+
+  // 跳过：不占用「已完成」位、不顶到列表前；直接移出下载队列，本地文件不动
   try {
     removeDownloadTask(row.id, { deleteFile: false })
   } catch {
@@ -816,14 +950,15 @@ function confirmPendingExistForUser(userId, { exceptId, action } = {}) {
   }
 }
 
-function resumeTask(id) {
+export function resumeTask(id) {
   return requeueTask(id, { cleanupFiles: false, preserveProgress: true })
 }
 
 function resumeTasks(ids = null) {
-  const rows = ids?.length
-    ? getDB().prepare(`SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'paused'`).all(...ids)
-    : getDB().prepare("SELECT id FROM download_tasks WHERE status = 'paused'").all()
+  if (!ids?.length) return 0
+  const rows = getDB().prepare(
+    `SELECT id FROM download_tasks WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'paused'`,
+  ).all(...ids)
   let count = 0
   for (const row of rows) {
     // 批量续传：只改状态，最后统一泵一次，避免每条都 processQueue 重入
@@ -833,10 +968,87 @@ function resumeTasks(ids = null) {
   return count
 }
 
-export function initDownloadQueue() {
+export function initDownloadQueue({ deferPump = false, bootTimeoutMs } = {}) {
+  downloadQueueShuttingDown = false
   reconcileStaleDownloads()
+  if (deferPump) {
+    armDownloadBootGate(bootTimeoutMs)
+    return
+  }
+  clearBootReadyTimer()
+  downloadBootReady = true
+  if (resolveDownloadBootReady) {
+    const done = resolveDownloadBootReady
+    resolveDownloadBootReady = null
+    done()
+  }
   processQueue()
   startPlaylistDownloadScheduler({ enqueueDownloadTasks })
+}
+
+/** 插件与音源恢复完成（或门控超时兜底）后放行下载队列与歌单循序调度器 */
+export function markDownloadQueueBootReady({ reason = 'ready' } = {}) {
+  clearBootReadyTimer()
+  const wasPending = !downloadBootReady
+  downloadBootReady = true
+  if (resolveDownloadBootReady) {
+    const done = resolveDownloadBootReady
+    resolveDownloadBootReady = null
+    done(reason)
+  }
+  if (downloadQueueShuttingDown) return false
+  startPlaylistDownloadScheduler({ enqueueDownloadTasks })
+  processQueue()
+  return wasPending
+}
+
+/** 优雅停机：阻止新任务抢占、中止进行中传输流并保留 .part 将状态复位回 waiting */
+export function shutdownDownloadQueue() {
+  downloadQueueShuttingDown = true
+  clearBootReadyTimer()
+  try { stopPlaylistDownloadScheduler() } catch {}
+
+  const activeIds = [...activeDownloads.keys()]
+  for (const [, entry] of activeDownloads.entries()) {
+    try { entry?.abort?.abort() } catch {}
+  }
+
+  let resetCount = 0
+  try {
+    const db = getDB()
+    if (db) {
+      const rows = db.prepare("SELECT * FROM download_tasks WHERE status = 'downloading'").all()
+      for (const row of rows) {
+        const partBytes = partFileSize(getTaskPartPath(row.id))
+        const total = Number(row.total_size) || 0
+        const downloaded = partBytes > 0 ? partBytes : (Number(row.downloaded_size) || 0)
+        const progress = total > 0 ? Math.min(1, downloaded / total) : (Number(row.progress) || 0)
+        const changed = db.prepare(`
+          UPDATE download_tasks
+          SET status = 'waiting', downloaded_size = ?, progress = ?, error = NULL
+          WHERE id = ? AND status = 'downloading'
+        `).run(downloaded, progress, row.id)
+        if (changed?.changes > 0) {
+          resetCount += 1
+          try {
+            dlBroadcast('download:status', {
+              id: row.id,
+              status: 'waiting',
+              progress,
+              downloaded,
+              total,
+              tip: partBytes > 0 ? '服务正在重启，已保留断点进度…' : '服务正在重启，等待恢复…',
+              error: '',
+            }, row.user_id || null)
+          } catch {}
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[下载] 停机复位下载任务状态异常:', e?.message || e)
+  }
+
+  return { abortedCount: activeIds.length, resetCount }
 }
 
 function getSettings(userId = null) {
@@ -943,12 +1155,12 @@ function applyCrossPlatformDownloadHit(task, meta, hit, quality) {
   meta.types = Array.isArray(hit.types) ? hit.types : meta.types
   meta.qualitys = Array.isArray(hit.qualitys) ? hit.qualitys : meta.qualitys
   meta.duration = hit.duration ?? hit.interval ?? meta.duration
-  // 跨平台仍锁定当前音源插件；仅在换音源时才放开
+  if (Number(hit.durationMs) > 0) meta.durationMs = Math.round(Number(hit.durationMs))
+  // 跨平台切换仅在显式锁源或调用方明确传入 lockedSourceId 时保留单源约束
+  delete meta.sourceApiId
   if (!meta.lockedSourceApiId) {
-    delete meta.sourceApiId
     delete meta.skipSourceIds
   } else {
-    delete meta.sourceApiId
     meta.skipSourceIds = []
   }
   meta.lastPlatformSwitch = {
@@ -983,20 +1195,27 @@ function applyCrossPlatformDownloadHit(task, meta, hit, quality) {
   return true
 }
 
-async function tryCrossPlatformSameQuality(task, meta, quality, settings) {
+async function tryCrossPlatformSameQuality(task, meta, quality, settings, abort = null, { lockedSourceId = '' } = {}) {
   if (!isCrossPlatformSupplementEnabled(settings)) return false
+  if (downloadQueueShuttingDown || abort?.signal?.aborted) return false
   const from = String(meta.source || task.source || '').trim()
   rememberTriedPlatform(meta, from)
   const exclude = [...(meta.skipPlatforms || [])]
-  const lockedId = String(meta.lockedSourceApiId || '').trim() || null
-  // 锁源时只在该音源支持的平台里继续找，避免跳到其它脚本
+  const lockedId = String(lockedSourceId || meta.lockedSourceApiId || '').trim() || null
+  const knownSinger = String(task.singer || meta.albumArtist || '').trim()
+  const hasKnownArtist = Boolean(knownSinger && !isPlaceholderName(knownSinger))
+  const requireArtistMatch = Boolean(meta.replacePath) || hasKnownArtist
+  // 锁源时只在该音源支持的平台里继续找，避免跳到其它脚本；存在明确歌手（含音质升级任务）时强制歌手一致防串歌
   const hit = await findNextCrossPlatformMatch({
     name: task.name,
-    singer: task.singer,
+    singer: hasKnownArtist ? knownSinger : task.singer,
     userId: task.user_id,
     excludePlatforms: exclude,
     sourceId: lockedId,
+    allowedSourceIds: lockedId ? [lockedId] : null,
+    requireArtistMatch,
   })
+  if (downloadQueueShuttingDown || abort?.signal?.aborted) return false
   if (!hit) {
     meta.crossPlatformExhausted = true
     saveTaskMeta(task.id, meta)
@@ -1010,11 +1229,20 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
   const n = `${attempt}/${SAME_QUALITY_ATTEMPTS}`
   const msg = String(lastError?.message || '')
   const code = lastError?.code || ''
+  if (code === 'RANGE_RESET') {
+    return `断点偏移失效，正在重新下载（${n}）…`
+  }
   if (code === 'FAKE_LOSSLESS' || /假无损|不是有效 FLAC|不是 FLAC/i.test(msg)) {
     return `文件校验失败（假无损），换源重试（${n}）…`
   }
+  if (code === 'QUALITY_FLOOR_NOT_MET' || /实测音质未达到门槛/i.test(msg)) {
+    return `实测音质未达到门槛，换源重试（${n}）…`
+  }
   if (code === 'PREVIEW_CLIP' || /试听片段|时长不完整/i.test(msg)) {
     return `检测到试听片段，换源重试（${n}）…`
+  }
+  if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(msg)) {
+    return `检测到上游返回错曲，换源重试（${n}）…`
   }
   if (/HTTP\s*40[134]|下载响应异常 HTTP 40/i.test(msg)) {
     return `链接失效，换链重试（${n}）…`
@@ -1028,20 +1256,42 @@ function downloadRetryTip(attempt, lastError, partBytes = 0) {
   return `下载失败，重试中（${n}）…`
 }
 
-function shouldSkipSourceAfterError(error) {
+export function shouldSkipSourceAfterError(error) {
   const message = error?.message || String(error || '')
   const code = error?.code || ''
-  if (code === 'FAKE_LOSSLESS' || code === 'PREVIEW_CLIP') return true
-  if (/假无损|试听片段|时长不完整|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
+  if (code === 'RANGE_RESET' || code === 'STREAM_TRUNCATED') return false
+  if (code === 'URL_NOT_PUBLIC' || code === 'ENCRYPTED_AUDIO_URL' || error instanceof SafeHttpUrlError) return true
+  if (code === 'FAKE_LOSSLESS' || code === 'QUALITY_FLOOR_NOT_MET' || code === 'PREVIEW_CLIP' || code === 'WRONG_AUDIO') return true
+  if (/假无损|实测音质未达到门槛|试听片段|时长不完整|疑似错曲|上游返回错曲|HTTP\s*40[134]|拒绝访问|下载响应异常/i.test(message)) return true
   return false
+}
+
+function classifyDownloadFailureReason(error) {
+  const message = error?.message || String(error || '')
+  const code = error?.code || ''
+  if (code === 'URL_NOT_PUBLIC' || error instanceof SafeHttpUrlError) return 'blocked_url'
+  if (code === 'FAKE_LOSSLESS' || /假无损|假 FLAC|不是有效 FLAC|不是 FLAC/i.test(message)) return 'fake_lossless'
+  if (code === 'QUALITY_FLOOR_NOT_MET' || /实测音质未达到门槛/i.test(message)) return 'quality_floor_not_met'
+  if (code === 'WRONG_AUDIO' || /疑似错曲|上游返回错曲/i.test(message)) return 'wrong_audio'
+  if (code === 'PREVIEW_CLIP' || /试听片段|时长不完整/i.test(message)) return 'preview_clip'
+  if (isSourceExhaustedError(error)) return 'exhausted'
+  if (code === 'ETIMEDOUT' || /timeout|timed out|请求超时/i.test(message)) return 'timeout'
+  if (/HTTP\s*[45]\d\d|下载响应异常/i.test(message)) return 'http_error'
+  return 'error'
 }
 
 function applyQualityDowngrade(row, toQuality, { autoCascade = false, reason = '' } = {}) {
   const meta = parseTaskMeta(row)
   delete meta.downgradeOffer
-  // 换音质后重新按激活音源顺序尝试，不锁死在上一档用过的音源 / 平台
+  let nextSource = row.source
+  if (meta.originalTrackIdentity && typeof meta.originalTrackIdentity === 'object') {
+    restoreTrackIdentity(row, meta, meta.originalTrackIdentity)
+    nextSource = row.source || meta.source || nextSource
+  }
+  // 换音质后清空调度临时状态，重新尝试；保留用户显式锁源 meta.lockedSourceApiId
   delete meta.sourceApiId
-  delete meta.lockedSourceApiId
+  delete meta.activeAttemptSourceId
+  delete meta.originalTrackIdentity
   delete meta.skipSourceIds
   delete meta.skipPlatforms
   delete meta.crossPlatformExhausted
@@ -1052,14 +1302,25 @@ function applyQualityDowngrade(row, toQuality, { autoCascade = false, reason = '
     at: new Date().toISOString(),
     reason: String(reason || '').slice(0, 300),
   }
-  cleanupTaskDownloadArtifacts(row, meta, taskSettings(row))
+  // CS-R5-P1-1：降档清理仅处理本任务自身跟踪产物与暂存/半成品，严禁扫描删除下载分组目录内原有同名文件
+  cleanupTaskDownloadArtifacts(row, meta, taskSettings(row), { onlyTracked: true })
+  cleanupStagingDir(row.id)
   clearTaskStoredFilePath(row.id)
-  meta.forceRedownload = true
+  const isReplaceTask = Boolean(String(meta.replacePath || '').trim()) || meta.forceOverwrite === true
+  if (!isReplaceTask) {
+    // 非显式覆盖原文件任务：降档重跑一律保持并存保留语义，绝不删除或覆写目录内原有旧文件（异后缀/同后缀均保留）
+    meta.keepOtherFormats = true
+  }
+  if (isReplaceTask || meta.existFileConfirmed || !meta.upgradeBelowFloor) {
+    meta.forceRedownload = true
+  } else {
+    delete meta.forceRedownload
+  }
   getDB().prepare(`
     UPDATE download_tasks
-    SET quality = ?, meta = ?, status = 'waiting', error = NULL, progress = 0, downloaded_size = 0, file_path = NULL
+    SET quality = ?, source = ?, meta = ?, status = 'waiting', error = NULL, progress = 0, downloaded_size = 0, file_path = NULL
     WHERE id = ?
-  `).run(toQuality, JSON.stringify(meta), row.id)
+  `).run(toQuality, nextSource, JSON.stringify(meta), row.id)
   dlBroadcast('download:status', {
     id: row.id,
     status: 'waiting',
@@ -1118,6 +1379,7 @@ function claimNextWaitingTask() {
 }
 
 function processQueue() {
+  if (downloadQueueShuttingDown || !downloadBootReady) return
   if (queuePumpRunning) {
     queuePumpQueued = true
     return
@@ -1153,14 +1415,22 @@ function processQueue() {
   }
 }
 
-async function resolveDownloadUrl(source, quality, musicInfo, settings, meta = {}, userId = null) {
+let downloadUrlValidator = assertPublicHttpUrl
+
+/** 仅限单测进程内注入受控本地测试地址校验器；传 null 恢复生产严格 assertPublicHttpUrl */
+export function setDownloadUrlValidatorForTest(fn) {
+  downloadUrlValidator = typeof fn === 'function' ? fn : assertPublicHttpUrl
+}
+
+export async function resolveDownloadUrl(source, quality, musicInfo, settings, meta = {}, userId = null, opts = {}) {
   if (!isPlatformEnabled(userId, source)) {
     const name = AVAILABLE_SOURCES[source]?.name || source
     throw new Error(`平台「${name}」已关闭，请在设置 → 音源管理中开启`)
   }
   // 锁定音源时：只打当前插件（换平台后再换其它插件）
   // 未锁定时：同平台按激活音源顺序全量尝试
-  const lockedId = String(meta.lockedSourceApiId || '').trim() || null
+  const lockedId = String(opts.lockedSourceId || meta.lockedSourceApiId || '').trim() || null
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : downloadUrlValidator
   const result = await requestSourceWithMeta(source, 'musicUrl', {
     type: quality,
     quality,
@@ -1172,8 +1442,9 @@ async function resolveDownloadUrl(source, quality, musicInfo, settings, meta = {
     allowedSourceIds: getStoredActiveSourceIds(userId),
     userId,
   })
-  const url = extractMusicUrl(result.data)
-  if (!url) throw new Error(`获取 ${qualityLabel(quality)} 音质下载链接失败，请尝试其他音质`)
+  const rawUrl = extractMusicUrl(result.data)
+  if (!rawUrl) throw new Error(`获取 ${qualityLabel(quality)} 音质下载链接失败，请尝试其他音质`)
+  const url = await assertSafeDownloadUrl(rawUrl, { assertUrlFn })
   return { url, sourceInfo: result }
 }
 
@@ -1181,9 +1452,62 @@ async function resolveDownloadUrl(source, quality, musicInfo, settings, meta = {
 const DOWNLOAD_RESPONSE_TIMEOUT_MS = 90000
 /** 无数据到达才算卡住；有进度的慢速大文件不中断 */
 const DOWNLOAD_IDLE_TIMEOUT_MS = 3 * 60 * 1000
+/** 首包魔数早停缓冲上限（字节）：覆盖 ID3v2 小头跳过与常规容器头 */
+const FIRST_CHUNK_INSPECT_LIMIT = 256
 
-async function streamToFile(url, partPath, taskId, abort, quality = '', source = '') {
+function parseContentLengthHeader(rawHeader) {
+  const s = String(rawHeader ?? '').trim()
+  if (!/^\d+$/.test(s)) return null
+  const n = Number(s)
+  return Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+function parseContentRangeHeader(rawHeader) {
+  const cr = String(rawHeader || '').trim()
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr)
+  if (!match) return { raw: cr, valid: false }
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const hasTotal = match[3] !== '*'
+  const total = hasTotal ? Number(match[3]) : 0
+  // 206 必须声明明确的完整总长（拒绝 bytes start-end/*），否则无法确认当前分片已到达文件真实末尾
+  const valid = hasTotal
+    && Number.isSafeInteger(start)
+    && Number.isSafeInteger(end)
+    && Number.isSafeInteger(total)
+    && start >= 0
+    && end >= start
+    && total > 0
+    && end < total
+  return {
+    raw: cr,
+    valid,
+    start,
+    end,
+    total,
+    hasTotal,
+    length: valid ? (end - start + 1) : 0,
+  }
+}
+
+export async function streamToFile(url, partPath, taskId, abort, quality = '', source = '', opts = {}) {
+  const createAbortError = () => {
+    const err = new Error('下载已中止')
+    err.name = 'AbortError'
+    return err
+  }
+
+  if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+    throw createAbortError()
+  }
+
   const { default: needlePkg } = await import('needle')
+  if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+    throw createAbortError()
+  }
+
+  const assertUrlFn = typeof opts.assertUrlFn === 'function' ? opts.assertUrlFn : downloadUrlValidator
+  const maxRedirects = Number.isInteger(opts.maxRedirects) && opts.maxRedirects >= 0 ? opts.maxRedirects : 5
 
   let existing = 0
   try {
@@ -1204,159 +1528,381 @@ async function streamToFile(url, partPath, taskId, abort, quality = '', source =
     })
   }
 
-  const headers = buildMusicCdnHeaders(source, existing > 0 ? { Range: `bytes=${existing}-` } : {})
-  const stream = needlePkg.get(url, {
-    follow_max: 5,
-    signal: abort.signal,
-    open_timeout: 30000,
-    response_timeout: DOWNLOAD_RESPONSE_TIMEOUT_MS,
-    // 0 = 不限制总传输时长（避免母带下到一半被 read timeout 掐断后从头重下）
-    read_timeout: 0,
-    headers,
-  })
+  let currentUrl = await assertSafeDownloadUrl(url, { assertUrlFn })
 
-  let writer = null
-  let downloaded = existing
-  let total = 0
-  let settled = false
-
-  const openWriter = (append) => {
-    if (writer) {
-      try { writer.destroy() } catch {}
-      writer = null
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+      throw createAbortError()
     }
-    if (!append) safeUnlink(partPath)
-    writer = fs.createWriteStream(partPath, append ? { flags: 'a' } : undefined)
-  }
 
-  if (existing <= 0) openWriter(false)
-  else openWriter(true)
+    const headers = buildMusicCdnHeaders(source, existing > 0 ? { Range: `bytes=${existing}-` } : {})
+    const stream = needlePkg.get(currentUrl, {
+      follow_max: 0,
+      signal: abort.signal,
+      open_timeout: 30000,
+      response_timeout: DOWNLOAD_RESPONSE_TIMEOUT_MS,
+      // 0 = 不限制总传输时长（避免母带下到一半被 read timeout 掐断后从头重下）
+      read_timeout: 0,
+      headers,
+    })
 
-  stream.on('header', (code, respHeaders) => {
-    if (code && code >= 400) {
-      stream.emit('err', new Error(`下载响应异常 HTTP ${code}`))
-      return
+    let writer = null
+    let downloaded = existing
+    let receivedBytes = 0
+    let expectedBodyBytes = 0
+    let expectedFinalSize = 0
+    let headerReceived = false
+    let total = 0
+    let settled = false
+    let responseContentType = ''
+    const needLosslessCheck = isLosslessQuality(quality)
+    // Range 续传（offset > 0）跳过首包魔数校验；从 0 起播的无损下载启用首包早停
+    let firstChunkChecked = !needLosslessCheck || existing > 0
+    let firstChunkBufs = []
+    let firstChunkBytes = 0
+
+    let onAbort = () => {
+      try { stream.request?.destroy?.() } catch {}
+      try { stream.request?.abort?.() } catch {}
+      try { stream.resume?.() } catch {}
+      try { writer?.destroy() } catch {}
     }
+
     try {
-      assertLosslessContentType(respHeaders?.['content-type'], quality)
-    } catch (e) {
-      stream.emit('err', e)
-      return
-    }
+      const hopResult = await new Promise((resolve, reject) => {
+        let lastProgressAt = 0
+        let lastDataAt = Date.now()
+        let pendingProgress = null
+        let progressTimer = null
+        let idleTimer = null
 
-    let tip = ''
-    if (existing > 0 && code === 200) {
-      // CDN 不支持 Range：丢弃半成品从头写
-      existing = 0
-      downloaded = 0
-      openWriter(false)
-      total = parseInt(respHeaders['content-length'], 10) || 0
-      tip = '当前链接不支持续传，已重新下载'
-    } else if (existing > 0 && code === 206) {
-      const cr = String(respHeaders['content-range'] || '')
-      const m = /\/(\d+)\s*$/.exec(cr)
-      total = m ? parseInt(m[1], 10) || 0 : (existing + (parseInt(respHeaders['content-length'], 10) || 0))
-      tip = '断点续传中…'
-    } else {
-      total = parseInt(respHeaders['content-length'], 10) || 0
-    }
-    publishTaskProgress(taskId, { downloaded, total, tip })
-  })
-
-  try {
-    await new Promise((resolve, reject) => {
-      let lastProgressAt = 0
-      let lastDataAt = Date.now()
-      let pendingProgress = null
-      let progressTimer = null
-      let idleTimer = null
-
-      const finish = (err) => {
-        if (settled) return
-        settled = true
-        if (progressTimer) {
-          clearTimeout(progressTimer)
-          progressTimer = null
-        }
-        if (idleTimer) {
-          clearInterval(idleTimer)
-          idleTimer = null
-        }
-        if (err) reject(err)
-        else resolve()
-      }
-
-      const flushProgress = (force = false) => {
-        if (!pendingProgress) return
-        const now = Date.now()
-        if (!force && now - lastProgressAt < 400) return
-        const { downloaded: d, progress: p, total: t } = pendingProgress
-        getDB().prepare('UPDATE download_tasks SET downloaded_size = ?, progress = ? WHERE id = ?')
-          .run(d, p, taskId)
-        dlBroadcast('download:progress', { id: taskId, progress: p, downloaded: d, total: t })
-        lastProgressAt = now
-        pendingProgress = null
-      }
-
-      const scheduleProgress = (nextDownloaded, nextTotal) => {
-        const progress = nextTotal > 0 ? nextDownloaded / nextTotal : 0
-        pendingProgress = { downloaded: nextDownloaded, progress, total: nextTotal }
-        if (!progressTimer) {
-          progressTimer = setTimeout(() => {
+        const finish = (err, result = null) => {
+          if (settled) return
+          settled = true
+          if (progressTimer) {
+            clearTimeout(progressTimer)
             progressTimer = null
-            flushProgress(true)
-          }, 400)
+          }
+          if (idleTimer) {
+            clearInterval(idleTimer)
+            idleTimer = null
+          }
+          if (err) reject(err)
+          else resolve(result)
         }
-      }
 
-      idleTimer = setInterval(() => {
-        if (Date.now() - lastDataAt >= DOWNLOAD_IDLE_TIMEOUT_MS) {
-          const err = new Error('read timeout')
-          err.code = 'ETIMEDOUT'
-          try { stream.destroy(err) } catch {}
+        const stopUpstream = () => {
+          // 只销毁底层 HTTP ClientRequest；勿在 header 回调内同步 destroy(stream)，
+          // 否则 needle 在 header 后同步执行 pipeline(resp, stream) 会抛 ERR_STREAM_UNABLE_TO_PIPE
+          try { stream.request?.destroy?.() } catch {}
+          try { stream.request?.abort?.() } catch {}
+          try { stream.resume?.() } catch {}
+        }
+
+        const abortStreamEarly = (err) => {
+          stopUpstream()
+          try { writer?.destroy?.() } catch {}
+          writer = null
+          if (err?.code === 'FAKE_LOSSLESS' || err?.code === 'RANGE_RESET') {
+            safeUnlink(partPath)
+          }
           finish(err)
         }
-      }, 5000)
 
-      stream.on('data', (chunk) => {
-        lastDataAt = Date.now()
-        downloaded += chunk.length
-        try {
-          if (writer && !writer.destroyed) writer.write(chunk)
-        } catch (e) {
-          finish(e)
+        const openWriter = (append) => {
+          if (writer) {
+            try { writer.destroy() } catch {}
+            writer = null
+          }
+          if (!append) safeUnlink(partPath)
+          writer = fs.createWriteStream(partPath, append ? { flags: 'a' } : undefined)
+          writer.on('error', (err) => {
+            abortStreamEarly(err)
+          })
+        }
+
+        const writeChunkToFile = (buf) => {
+          if (!writer || writer.destroyed) {
+            finish(new Error('写入流已关闭'))
+            return false
+          }
+          downloaded += buf.length
+          receivedBytes += buf.length
+          const ok = writer.write(buf)
+          if (!ok) {
+            stream.pause()
+            writer.once('drain', () => {
+              if (!settled) {
+                try { stream.resume() } catch {}
+              }
+            })
+          }
+          return true
+        }
+
+        onAbort = () => {
+          // 先锁死 settled = true 并以 AbortError 拒绝，再销毁流，防止 destroy() 同步触发无错 done
+          finish(createAbortError())
+          stopUpstream()
+          try { writer?.destroy() } catch {}
+        }
+        if (abort?.signal?.aborted || downloadQueueShuttingDown) {
+          onAbort()
           return
         }
-        scheduleProgress(downloaded, total)
-      })
-      stream.on('done', (err) => {
-        if (!err && pendingProgress) flushProgress(true)
-        if (!writer || writer.destroyed) {
-          if (err) finish(err)
-          else finish()
-          return
+        if (abort?.signal) {
+          abort.signal.addEventListener('abort', onAbort, { once: true })
         }
-        writer.end(() => {
-          if (err) finish(err)
-          else finish()
+
+        const flushProgress = (force = false) => {
+          if (!pendingProgress) return
+          const now = Date.now()
+          if (!force && now - lastProgressAt < 400) return
+          const { downloaded: d, progress: p, total: t } = pendingProgress
+          try {
+            getDB().prepare('UPDATE download_tasks SET downloaded_size = ?, progress = ? WHERE id = ?')
+              .run(d, p, taskId)
+          } catch {}
+          dlBroadcast('download:progress', { id: taskId, progress: p, downloaded: d, total: t })
+          lastProgressAt = now
+          pendingProgress = null
+        }
+
+        const scheduleProgress = (nextDownloaded, nextTotal) => {
+          const progress = nextTotal > 0 ? nextDownloaded / nextTotal : 0
+          pendingProgress = { downloaded: nextDownloaded, progress, total: nextTotal }
+          if (!progressTimer) {
+            progressTimer = setTimeout(() => {
+              progressTimer = null
+              flushProgress(true)
+            }, 400)
+          }
+        }
+
+        idleTimer = setInterval(() => {
+          if (Date.now() - lastDataAt >= DOWNLOAD_IDLE_TIMEOUT_MS) {
+            const err = new Error('read timeout')
+            err.code = 'ETIMEDOUT'
+            abortStreamEarly(err)
+          }
+        }, 5000)
+
+        stream.on('header', (code, respHeaders) => {
+          if (settled) return
+          const status = Number(code) || 0
+          if (status >= 300 && status < 400) {
+            const loc = String(respHeaders?.location || '').trim()
+            if (!loc) {
+              abortStreamEarly(new SafeHttpUrlError('重定向缺少 Location'))
+              return
+            }
+            if (hop >= maxRedirects) {
+              abortStreamEarly(new SafeHttpUrlError('重定向次数过多'))
+              return
+            }
+            let nextUrl
+            try {
+              nextUrl = new URL(loc, currentUrl).href
+            } catch {
+              abortStreamEarly(new SafeHttpUrlError('重定向目标 URL 无效'))
+              return
+            }
+            stopUpstream()
+            finish(null, { redirectedTo: nextUrl })
+            return
+          }
+
+          if (status >= 400 || (status !== 200 && status !== 206)) {
+            const err = new Error(`下载响应异常 HTTP ${status}`)
+            if (status === 416 && existing > 0) {
+              // 过期或满尺寸 .part 触发 416：清理半成品以便下一轮从 0 干净重下
+              err.code = 'RANGE_RESET'
+            }
+            abortStreamEarly(err)
+            return
+          }
+          responseContentType = String(respHeaders?.['content-type'] || '')
+          try {
+            assertLosslessContentType(responseContentType, quality)
+          } catch (e) {
+            abortStreamEarly(e)
+            return
+          }
+
+          const contentLength = parseContentLengthHeader(respHeaders?.['content-length'])
+          let tip = ''
+          if (existing > 0 && status === 200) {
+            // CDN 不支持 Range：丢弃半成品从头写，并重新启用首包无损校验
+            existing = 0
+            downloaded = 0
+            receivedBytes = 0
+            firstChunkChecked = !needLosslessCheck
+            firstChunkBufs = []
+            firstChunkBytes = 0
+            openWriter(false)
+            total = contentLength ?? 0
+            expectedBodyBytes = contentLength ?? 0
+            expectedFinalSize = contentLength ?? 0
+            tip = '当前链接不支持续传，已重新下载'
+          } else if (existing > 0 && status === 206) {
+            const cr = parseContentRangeHeader(respHeaders?.['content-range'])
+            if (!cr.valid || !cr.hasTotal || cr.start !== existing || (contentLength !== null && contentLength !== cr.length)) {
+              const err = new Error(`断点续传范围不匹配（期望起点 ${existing}，响应 Content-Range=${cr.raw || '缺失'}）`)
+              err.code = 'RANGE_RESET'
+              abortStreamEarly(err)
+              return
+            }
+            firstChunkChecked = true
+            openWriter(true)
+            expectedBodyBytes = cr.length
+            total = cr.total
+            expectedFinalSize = cr.total
+            tip = '断点续传中…'
+          } else {
+            if (status === 206) {
+              const cr = parseContentRangeHeader(respHeaders?.['content-range'])
+              if (!cr.valid || !cr.hasTotal || cr.start !== 0 || (contentLength !== null && contentLength !== cr.length)) {
+                const err = new Error(`响应 Content-Range 非法（期望起点 0 且含明确总长，响应 Content-Range=${cr.raw || '缺失'}）`)
+                err.code = 'RANGE_RESET'
+                abortStreamEarly(err)
+                return
+              }
+              expectedBodyBytes = cr.length
+              total = cr.total
+              expectedFinalSize = cr.total
+            } else {
+              total = contentLength ?? 0
+              expectedBodyBytes = contentLength ?? 0
+              expectedFinalSize = contentLength ?? 0
+            }
+            firstChunkChecked = !needLosslessCheck
+            openWriter(false)
+          }
+          headerReceived = true
+          publishTaskProgress(taskId, { downloaded, total, tip })
+        })
+
+        stream.on('data', (chunk) => {
+          if (settled) return
+          lastDataAt = Date.now()
+          try {
+            if (!firstChunkChecked) {
+              firstChunkBufs.push(chunk)
+              firstChunkBytes += chunk.length
+              const headBuf = firstChunkBufs.length === 1
+                ? firstChunkBufs[0]
+                : Buffer.concat(firstChunkBufs)
+              const verdict = inspectLosslessFirstChunk(headBuf, quality, responseContentType)
+              if (verdict.decision === 'reject') {
+                firstChunkBufs = []
+                firstChunkBytes = 0
+                abortStreamEarly(verdict.error)
+                return
+              }
+              if (verdict.decision === 'need_more' && firstChunkBytes < FIRST_CHUNK_INSPECT_LIMIT) {
+                return
+              }
+              firstChunkChecked = true
+              firstChunkBufs = []
+              firstChunkBytes = 0
+              if (!writeChunkToFile(headBuf)) return
+              scheduleProgress(downloaded, total)
+              return
+            }
+            if (!writeChunkToFile(chunk)) return
+          } catch (e) {
+            finish(e)
+            return
+          }
+          scheduleProgress(downloaded, total)
+        })
+        stream.on('done', (err) => {
+          if (settled) return
+          if (!err && !firstChunkChecked && firstChunkBufs.length) {
+            const headBuf = firstChunkBufs.length === 1
+              ? firstChunkBufs[0]
+              : Buffer.concat(firstChunkBufs)
+            firstChunkBufs = []
+            firstChunkBytes = 0
+            const verdict = inspectLosslessFirstChunk(headBuf, quality, responseContentType)
+            if (verdict.decision === 'reject') {
+              abortStreamEarly(verdict.error)
+              return
+            }
+            firstChunkChecked = true
+            if (!writeChunkToFile(headBuf)) return
+          }
+          let finalErr = err || null
+          if (!finalErr && !headerReceived) {
+            finalErr = Object.assign(new Error('下载连接未收到有效响应头'), { code: 'STREAM_TRUNCATED' })
+          } else if (!finalErr && expectedBodyBytes > 0 && receivedBytes !== expectedBodyBytes) {
+            if (receivedBytes < expectedBodyBytes) {
+              finalErr = Object.assign(
+                new Error(`下载流提前截断（实际接收 ${receivedBytes} 字节，期望 ${expectedBodyBytes} 字节）`),
+                { code: 'STREAM_TRUNCATED' },
+              )
+            } else {
+              finalErr = Object.assign(
+                new Error(`下载流超出声明长度（实际接收 ${receivedBytes} 字节，声明 ${expectedBodyBytes} 字节）`),
+                { code: 'RANGE_RESET' },
+              )
+            }
+          } else if (!finalErr && expectedFinalSize > 0 && downloaded < expectedFinalSize) {
+            finalErr = Object.assign(
+              new Error(`下载范围不完整（当前 ${downloaded}/${expectedFinalSize} 字节）`),
+              { code: 'STREAM_TRUNCATED' },
+            )
+          }
+          if ((!finalErr || finalErr.code === 'STREAM_TRUNCATED') && pendingProgress) {
+            flushProgress(true)
+          }
+          if (!writer || writer.destroyed) {
+            if (finalErr) finish(finalErr)
+            else finish()
+            return
+          }
+          writer.end(() => {
+            if (finalErr) finish(finalErr)
+            else finish()
+          })
+        })
+        const handleStreamErr = (err) => {
+          if (settled) return
+          try { writer?.destroy() } catch {}
+          finish(err)
+        }
+        stream.on('err', handleStreamErr)
+        stream.on('error', handleStreamErr)
+        stream.on('timeout', () => {
+          const err = new Error('read timeout')
+          err.code = 'ETIMEDOUT'
+          abortStreamEarly(err)
         })
       })
-      stream.on('err', (err) => {
-        try { writer?.destroy() } catch {}
-        finish(err)
-      })
-      stream.on('timeout', () => {
-        const err = new Error('read timeout')
-        err.code = 'ETIMEDOUT'
-        finish(err)
-      })
-    })
-  } catch (e) {
-    try { writer?.destroy() } catch {}
-    // 可重试的网络错误保留 .part，下次同路径可 Range 续传
-    if (!isRetryableDownloadError(e)) safeUnlink(partPath)
-    throw e
+
+      if (hopResult?.redirectedTo) {
+        currentUrl = await assertSafeDownloadUrl(hopResult.redirectedTo, { assertUrlFn })
+        continue
+      }
+      return
+    } catch (e) {
+      try { writer?.destroy() } catch {}
+      try { stream.request?.destroy?.() } catch {}
+      try { stream.request?.abort?.() } catch {}
+      try { stream.resume?.() } catch {}
+      // 可重试的网络错误与主动中止（暂停/优雅停机）均保留 .part，下次同路径可 Range 续传；
+      // 假无损首包早停或 Range 偏移不匹配必须立即删掉 .part，避免污染续传
+      const aborted = e?.name === 'AbortError' || Boolean(abort?.signal?.aborted) || downloadQueueShuttingDown
+      const isUrlBlock = e instanceof SafeHttpUrlError || e?.code === 'URL_NOT_PUBLIC' || e?.code === 'ENCRYPTED_AUDIO_URL'
+      if (!aborted && (e?.code === 'FAKE_LOSSLESS' || e?.code === 'RANGE_RESET' || (!isRetryableDownloadError(e) && !isUrlBlock))) {
+        safeUnlink(partPath)
+      }
+      throw e
+    } finally {
+      try { abort?.signal?.removeEventListener?.('abort', onAbort) } catch {}
+    }
   }
+  throw new SafeHttpUrlError('重定向次数过多')
 }
 
 function markSourceFallbackOffer(task, meta, error) {
@@ -1454,13 +2000,42 @@ async function handleExistingSameNameFile(task, meta, settings) {
   if (!existingPaths.length) return false
 
   const mode = resolveExistFileMode(settings)
-  const picked = await pickBestExistingFile(existingPaths)
+  const upgradeFloor = meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : ''
+  const picked = await pickBestExistingFile(existingPaths, { qualityFloor: upgradeFloor })
   const offer = buildExistFileOffer({
     task,
     requestedQuality: task.quality || meta.preferredQuality || '320k',
     best: picked?.best,
     all: picked?.all || [],
   })
+
+  // CS-R3-P1-1 / CS-R4-P2-1：门槛升级任务（如插件 skipOnlyIfMeetsFloor + qualityFloor）
+  // 严格按实测达标证据判定：已确证达标则跳过复用本地文件（带 batchId 时保留 completed 终态）；
+  // 低于底线或未确证则保留原文件并以并存路径落盘，不受用户 existFileMode='skip'/'ask' 或 autoExistAction 影响。
+  if (upgradeFloor) {
+    const evalRes = evaluateVerifiedQualityFloor(picked?.best || null, upgradeFloor)
+    if (evalRes.meetsQualityFloor === true && picked?.best?.filePath) {
+      meta.existFileOffer = offer
+      saveTaskMeta(task.id, meta)
+      const preserveBatchTerminal = Boolean(String(meta.batchId || '').trim())
+      completeTaskWithExistingFile(
+        { ...task, meta: JSON.stringify(meta) },
+        {
+          preserveBatchTerminal,
+          verifiedFilePath: picked.best.filePath,
+          verifiedQuality: evalRes.verifiedQuality,
+        },
+      )
+      return true
+    }
+    meta.existFileConfirmed = true
+    meta.forceRedownload = true
+    meta.keepOtherFormats = true
+    cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
+    clearTaskStoredFilePath(task.id)
+    saveTaskMeta(task.id, meta)
+    return false
+  }
 
   const autoAction = task.user_id ? autoExistActionByUser.get(task.user_id) : ''
   const effectiveMode = autoAction || mode
@@ -1735,10 +2310,16 @@ function collectTaskArtifactPaths(task, meta, settings, { includeVariants = true
 }
 
 function cleanupTaskDownloadArtifacts(task, meta, settings, { exceptPath, onlyTracked = false } = {}) {
-  // 音质升级原文件（replacePath）在整次任务成功前一律保护；且禁止按扩展名扫删库内同名变体
+  // 音质升级原文件（replacePath）、并存保留（keepOtherFormats）、门槛升级（upgradeBelowFloor）或复用已有文件
+  // 均禁止按扩展名扫删下载分组目录内的非本任务同名成品
   const protectReplace = String(meta?.replacePath || '').trim()
-  const trackedOnly = onlyTracked || Boolean(protectReplace)
-  const except = new Set([exceptPath, protectReplace].filter(Boolean))
+  const protectReused = meta?.reusedExistingFile === true ? String(task?.file_path || '').trim() : ''
+  const preserveExisting = Boolean(protectReplace)
+    || meta?.keepOtherFormats === true
+    || meta?.upgradeBelowFloor === true
+    || meta?.reusedExistingFile === true
+  const trackedOnly = onlyTracked || preserveExisting
+  const except = new Set([exceptPath, protectReplace, protectReused].filter(Boolean))
   const isProtected = (filePath) => {
     if (!filePath || !except.size) return false
     if (except.has(filePath)) return true
@@ -1834,9 +2415,10 @@ function clearTaskStoredFilePath(taskId) {
   getDB().prepare('UPDATE download_tasks SET file_path = NULL WHERE id = ?').run(taskId)
 }
 
-function prepareTaskForRetry(taskRow, { cleanupFiles = true, forceRedownload = false } = {}) {
+function prepareTaskForRetry(taskRow, { cleanupFiles = true, forceRedownload = false, preserveResume = false } = {}) {
   const settings = taskSettings(taskRow)
   let meta = parseTaskMeta(taskRow)
+  let restoredSource = ''
   if (cleanupFiles) {
     cleanupTaskDownloadArtifacts(taskRow, meta, settings)
     clearTaskStoredFilePath(taskRow.id)
@@ -1845,13 +2427,20 @@ function prepareTaskForRetry(taskRow, { cleanupFiles = true, forceRedownload = f
   if (meta.downgradeOffer) delete meta.downgradeOffer
   if (meta.existFileOffer) delete meta.existFileOffer
   if (meta.sourceFallbackOffer) delete meta.sourceFallbackOffer
-  // 重试原音质：清空本档已跳过的音源/平台，避免一直卡在「没有可用的音源」
-  delete meta.skipSourceIds
-  delete meta.skipPlatforms
-  delete meta.crossPlatformExhausted
-  delete meta.lockedSourceApiId
-  delete meta.sourceApiId
-  return { meta, settings }
+  if (!preserveResume) {
+    if (meta.originalTrackIdentity && typeof meta.originalTrackIdentity === 'object') {
+      restoreTrackIdentity(taskRow, meta, meta.originalTrackIdentity)
+      restoredSource = String(taskRow.source || meta.source || '').trim()
+    }
+    // 重试原音质：清空本档已跳过的音源/平台与调度临时状态，保留用户显式锁源 meta.lockedSourceApiId
+    delete meta.skipSourceIds
+    delete meta.skipPlatforms
+    delete meta.crossPlatformExhausted
+    delete meta.activeAttemptSourceId
+    delete meta.originalTrackIdentity
+    delete meta.sourceApiId
+  }
+  return { meta, settings, restoredSource }
 }
 
 /** 音质升级保留原文件时的归档子目录（位于下载目录下） */
@@ -1960,27 +2549,46 @@ function rollbackQualityUpgradeReplace({
   }
 }
 
-function resolveTaskFilePath(task, settings, ext) {
+function resolveTaskFilePathWithMeta(task, settings, ext) {
   const meta = typeof task.meta === 'string'
     ? (() => { try { return JSON.parse(task.meta || '{}') } catch { return {} } })()
     : (task.meta && typeof task.meta === 'object' ? task.meta : {})
+  const savePath = taskSavePath(task)
   const replacePath = String(meta.replacePath || '').trim()
   if (replacePath) {
-    const dir = path.dirname(replacePath)
-    const base = path.basename(replacePath, path.extname(replacePath)) || 'track'
-    const safeExt = String(ext || path.extname(replacePath) || '.mp3').replace(/^\.?/, '.')
-    return path.join(dir, `${base}${safeExt}`)
+    const userId = task?.user_id || null
+    const musicPaths = getMusicPathsForUser(userId)
+    const target = resolveUpgradeReplaceTarget({
+      replacePath,
+      task,
+      meta,
+      settings,
+      ext,
+      savePath,
+      musicPaths,
+      buildFallbackFileName: (safeExt) => buildFileName(settings['download.fileName'] || '{name} - {singer}', task, safeExt),
+    })
+    if (target.relocated && !isAllowedMediaPath(target.filePath, { allowMissing: true, userId })) {
+      const dir = path.dirname(replacePath)
+      const base = path.basename(replacePath, path.extname(replacePath)) || 'track'
+      const safeExt = String(ext || path.extname(replacePath) || '.mp3').replace(/^\.?/, '.')
+      return { filePath: path.join(dir, `${base}${safeExt}`), relocated: false, mediaRoot: '' }
+    }
+    return target
   }
   const fileName = buildFileName(settings['download.fileName'] || '{name} - {singer}', task, ext)
-  const savePath = taskSavePath(task)
   const groupDir = resolveDownloadGroupDir(savePath, settings, task)
-  return path.join(groupDir, fileName)
+  return { filePath: path.join(groupDir, fileName), relocated: false, mediaRoot: '' }
+}
+
+function resolveTaskFilePath(task, settings, ext) {
+  return resolveTaskFilePathWithMeta(task, settings, ext).filePath
 }
 
 /** 按专辑分组时，落盘前尽量用专辑详情补全真实专辑名 */
 async function ensureTaskAlbumForGrouping(task, meta, settings) {
   const mode = resolveDownloadGroupMode(settings || {})
-  if (mode !== 'album' && mode !== 'artist-album') return
+  if (mode !== 'album' && mode !== 'artist-album' && mode !== 'initial-artist-album') return
   const current = String(task?.album || meta?.album || '').trim()
   if (current && !isPlaceholderName(current)) {
     if (!String(task.album || '').trim()) task.album = current
@@ -2011,27 +2619,63 @@ function finalizePartFile(partPath, filePath) {
   fs.renameSync(partPath, filePath)
 }
 
-/** 多音源时：优先已锁定/记录的音源，否则优先声明了曲目平台的激活源，再其余 */
-function orderDownloadSourceIds(activeIds, meta = {}, userId = null) {
+/** 判断某激活音源是否支持目标平台（脚本声明为空时按兼容放行，声明非空时按声明 ∩ 用户开关判断） */
+function sourceSupportsPlatformForDownload(userId, sourceId, platform) {
+  const sid = String(sourceId || '').trim()
+  const plat = String(platform || '').trim()
+  if (!sid || !plat || plat === 'local') return true
+  try {
+    const rawDeclared = platformsDeclaredBySource(sid)
+    if (!Array.isArray(rawDeclared) || !rawDeclared.length) return true
+    const allowed = listPlatformsForSource(userId, sid)
+    return allowed.includes(plat)
+  } catch {
+    return true
+  }
+}
+
+/**
+ * 多音源排序：
+ * 1. 若任务显式指定优先/锁定源，保持该源在最前（严格尊重用户/任务指定顺序）；
+ * 2. 其余激活源按「支持目标平台优先 → 下载期短期内存健康分高者优先 → 原始激活顺序稳定保序」排列；
+ * 3. 仅做短期降权/提权，绝不永久拉黑任何激活源。
+ */
+export function orderDownloadSourceIds(activeIds, meta = {}, userId = null, opts = {}) {
   const ids = [...new Set((activeIds || []).map(String).filter(Boolean))]
   if (!ids.length) return [null]
-  const prefer = String(meta.sourceApiId || meta.lockedSourceApiId || '').trim()
-  if (prefer && ids.includes(prefer)) {
-    return [prefer, ...ids.filter((id) => id !== prefer)]
-  }
-  const plat = String(meta.source || '').trim()
-  if (plat && plat !== 'local') {
-    const hit = ids.find((id) => {
-      try {
-        const declared = listPlatformsForSource(userId, id)
-        return declared.includes(plat)
-      } catch {
-        return false
+  const prefer = String(meta.lockedSourceApiId || meta.sourceApiId || '').trim()
+  const plat = String(opts.platform || meta.source || '').trim()
+  const lossless = isLosslessQuality(opts.quality || meta.quality || '')
+  const now = opts.now
+
+  const sortPool = (pool) => {
+    const indexed = pool.map((id, idx) => {
+      let supports = 0
+      if (plat && plat !== 'local') {
+        try {
+          const declared = listPlatformsForSource(userId, id)
+          supports = declared.includes(plat) ? 1 : 0
+        } catch {
+          supports = 0
+        }
       }
+      const health = plat && plat !== 'local'
+        ? getDownloadSourceScore(id, plat, { lossless, now }).score
+        : 0
+      return { id, idx, supports, health }
     })
-    if (hit) return [hit, ...ids.filter((id) => id !== hit)]
+    indexed.sort((a, b) => {
+      if (b.supports !== a.supports) return b.supports - a.supports
+      if (b.health !== a.health) return b.health - a.health
+      return a.idx - b.idx
+    })
+    return indexed.map((item) => item.id)
   }
-  return ids
+
+  if (prefer && ids.includes(prefer)) {
+    return [prefer, ...sortPool(ids.filter((id) => id !== prefer))]
+  }
+  return sortPool(ids)
 }
 
 function snapshotTrackIdentity(task, meta) {
@@ -2054,6 +2698,7 @@ function snapshotTrackIdentity(task, meta) {
     picUrl: meta.picUrl || '',
     img: meta.img || '',
     duration: meta.duration,
+    durationMs: meta.durationMs || 0,
   }
 }
 
@@ -2078,11 +2723,13 @@ function restoreTrackIdentity(task, meta, snap) {
   meta.picUrl = snap.picUrl
   meta.img = snap.img
   meta.duration = snap.duration
+  meta.durationMs = snap.durationMs || 0
 }
 
 async function downloadTask(task, settings, abortSignal = null) {
   const abort = abortSignal || new AbortController()
   activeDownloads.set(task.id, { abort })
+  const isTaskAborted = () => downloadQueueShuttingDown || abort.signal.aborted
 
   const meta = parseTaskMeta(task)
   if (!String(task.singer || '').trim() && meta.albumArtist) {
@@ -2103,411 +2750,836 @@ async function downloadTask(task, settings, abortSignal = null) {
   if (!String(task.album || '').trim() && meta.album) {
     task.album = meta.album
   }
-  // 占位专辑名当作空，避免分组落到「未知专辑」
+  // 占位歌手/专辑名当作空，避免分组落到「未知歌手 / 未知专辑」
+  if (isPlaceholderName(task.singer)) task.singer = ''
+  if (isPlaceholderName(task.albumArtist)) task.albumArtist = ''
+  if (isPlaceholderName(meta.albumArtist)) meta.albumArtist = ''
   if (isPlaceholderName(task.album)) task.album = ''
   if (isPlaceholderName(meta.album)) meta.album = ''
   await ensureTaskAlbumForGrouping(task, meta, settings)
+  if (isTaskAborted()) return
   const quality = task.quality || '320k'
+  const losslessDownload = isLosslessQuality(quality)
   let lastError = null
+  let lastMeaningfulError = null
   let lastAttemptPath = ''
   const allowCrossPlatform = isCrossPlatformSupplementEnabled(settings)
-  const sourceOrder = orderDownloadSourceIds(getStoredActiveSourceIds(task.user_id), meta, task.user_id)
-  const identitySnap = snapshotTrackIdentity(task, meta)
+  const activeIds = getStoredActiveSourceIds(task.user_id)
+  // meta.lockedSourceApiId 仅代表用户/调用方显式锁源，调度器绝不覆写，避免暂停/停机重启后误锁单源
+  const explicitLockedSourceId = String(meta.lockedSourceApiId || '').trim()
+  let resumeAttemptSourceId = String(meta.activeAttemptSourceId || '').trim()
+  const currentIdentitySnap = snapshotTrackIdentity(task, meta)
+  const hasPersistedOriginalIdentity = Boolean(
+    meta.originalTrackIdentity && typeof meta.originalTrackIdentity === 'object' && meta.originalTrackIdentity.source,
+  )
+  const originalIdentitySnap = hasPersistedOriginalIdentity
+    ? { ...currentIdentitySnap, ...meta.originalTrackIdentity }
+    : currentIdentitySnap
+  const originalPlatform = String(originalIdentitySnap.source || meta.source || task.source || '').trim()
+  let currentPlatform = String(currentIdentitySnap.source || meta.source || task.source || '').trim()
+  let resumingCrossPlatform = Boolean(
+    hasPersistedOriginalIdentity && currentPlatform && originalPlatform && currentPlatform !== originalPlatform,
+  )
+  if (resumingCrossPlatform && !allowCrossPlatform) {
+    // 跨平台阶段暂停后用户已关闭跨平台补源：立即还原原曲身份、清跨平台残留 .part 与临时调度状态，回原平台从头下载
+    restoreTrackIdentity(task, meta, originalIdentitySnap)
+    safeUnlink(getTaskPartPath(task.id))
+    delete meta.originalTrackIdentity
+    delete meta.activeAttemptSourceId
+    delete meta.sourceApiId
+    delete meta.skipSourceIds
+    delete meta.skipPlatforms
+    delete meta.crossPlatformExhausted
+    resumingCrossPlatform = false
+    resumeAttemptSourceId = ''
+    currentPlatform = originalPlatform
+    getDB().prepare('UPDATE download_tasks SET source = ?, meta = ?, downloaded_size = 0, progress = 0 WHERE id = ?')
+      .run(task.source, JSON.stringify(meta), task.id)
+  }
+  const resumePairKey = resumeAttemptSourceId && currentPlatform
+    ? `${resumeAttemptSourceId}|${currentPlatform}`
+    : ''
+  const triedPairs = new Set()
 
-  try {
-    // 取链前先按「主文件名」检测本地同名（扩展名不同也算），避免无效请求
-    if (await handleExistingSameNameFile(task, meta, settings)) return
+  const preparePartForAttemptPair = (pairKey, hasPriorFailure) => {
+    // 同一 (音源, 平台) 暂停/停机恢复且尚未失败：保留 .part 断点续传；
+    // 一旦切换至其他音源/平台，清掉旧源残留 .part，避免跨源错误拼接
+    if (hasPriorFailure || (resumePairKey && pairKey !== resumePairKey)) {
+      safeUnlink(getTaskPartPath(task.id))
+    }
+  }
 
-    // 顺序：当前音源穷尽各平台 → 再换下一个激活音源 → 再穷尽其平台
-    for (let si = 0; si < sourceOrder.length; si++) {
-      const lockedId = sourceOrder[si]
-      if (lockedId) {
-        meta.lockedSourceApiId = lockedId
-      } else {
-        delete meta.lockedSourceApiId
-      }
+  /**
+   * 在当前候选 (attemptSourceId, source) 组合上执行最多 SAME_QUALITY_ATTEMPTS 次尝试：
+   * - 聚合源内部已穷尽（!enteredStreamPhase && isSourceExhaustedError）或首包/落盘假无损、错曲、试听时立刻结束本组合，不跑 3/3 空转；
+   * - 真正进入流传输阶段发生网络抖动时保留 .part 断点续传与 3 次重试语义；
+   * - 结束时按本次组合结果写入一次下载期内存健康评分。
+   * @returns {Promise<'completed' | 'aborted' | 'failed'>}
+   */
+  const runSourcePlatformAttempts = async (attemptSourceId, { isFirstStep = false } = {}) => {
+    const lockedId = String(attemptSourceId || '').trim() || null
+    const hasAttemptLock = Boolean(lockedId || explicitLockedSourceId)
+    const source = meta.source || task.source
+    const musicInfo = buildMusicInfoFromTask(task, meta)
+    let comboLastError = null
 
-      if (si > 0) {
-        restoreTrackIdentity(task, meta, identitySnap)
-        meta.skipPlatforms = []
-        delete meta.crossPlatformExhausted
-        delete meta.sourceApiId
-        meta.skipSourceIds = []
-        meta.lastSourcePluginSwitch = {
-          toId: lockedId,
-          at: new Date().toISOString(),
-        }
-        saveTaskMeta(task.id, meta)
-        dlBroadcast('download:status', {
-          id: task.id,
-          status: 'downloading',
-          quality,
-          source: meta.source || task.source,
-          tip: '正在切换音源继续查找…',
-        })
-      } else {
-        saveTaskMeta(task.id, meta)
-      }
+    for (let attempt = 1; attempt <= SAME_QUALITY_ATTEMPTS; attempt++) {
+      if (downloadQueueShuttingDown || abort.signal.aborted) return 'aborted'
+      const latest = getDB().prepare('SELECT status FROM download_tasks WHERE id = ?').get(task.id)
+      if (!latest || latest.status === 'paused') return 'aborted'
 
-      // 关闭跨平台时每个音源只试当前曲目平台；开启时穷尽该音源可用平台
-      const platformCount = lockedId
-        ? listPlatformsForSource(task.user_id, lockedId).length
-        : listOnlinePlatforms(task.user_id).length
-      const maxPlatformHops = allowCrossPlatform ? Math.max(1, platformCount || 5) : 1
-
-      for (let hop = 0; hop < maxPlatformHops; hop++) {
-        let source = meta.source || task.source
-        let musicInfo = buildMusicInfoFromTask(task, meta)
-
-        for (let attempt = 1; attempt <= SAME_QUALITY_ATTEMPTS; attempt++) {
-          const latest = getDB().prepare('SELECT status FROM download_tasks WHERE id = ?').get(task.id)
-          if (!latest || latest.status === 'paused') return
-
-          let filePath = ''
-          let partPath = ''
-          let publishedDest = false
-          let movedAsidePath = null
-          let replacePathForRestore = ''
-          let keepOriginalForRestore = false
-          let replaceCommitted = false
+      let filePath = ''
+      let partPath = ''
+      let publishedDest = false
+      let movedAsidePath = null
+      let replacePathForRestore = ''
+      let keepOriginalForRestore = false
+      let replaceCommitted = false
+      let enteredStreamPhase = false
+      try {
+        if (attempt > 1 || !isFirstStep) {
+          const partBytes = partFileSize(getTaskPartPath(task.id))
+          const tip = downloadRetryTip(attempt, lastError, partBytes)
+          let totalSize = 0
           try {
-            if (attempt > 1 || hop > 0 || si > 0) {
-              const partBytes = partFileSize(getTaskPartPath(task.id))
-              const tip = downloadRetryTip(attempt, lastError, partBytes)
-              let totalSize = 0
-              try {
-                totalSize = Number(getDB().prepare('SELECT total_size FROM download_tasks WHERE id = ?').get(task.id)?.total_size) || 0
-              } catch {}
-              // 校验失败会删掉半成品，进度归零是预期；有 .part 则保持进度续传
-              publishTaskProgress(task.id, {
-                downloaded: partBytes,
-                total: partBytes > 0 ? totalSize : 0,
-                tip,
-              })
-              dlBroadcast('download:status', {
-                id: task.id,
-                status: 'downloading',
-                quality,
-                source,
-                retryAttempt: attempt,
-                retryTotal: SAME_QUALITY_ATTEMPTS,
-                tip,
-                progress: partBytes > 0 && totalSize > 0 ? partBytes / totalSize : 0,
-                error: '',
-              })
-              if (attempt > 1) await sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS))
-            }
-
-            const { url, sourceInfo } = await resolveDownloadUrl(source, quality, musicInfo, settings, meta, task.user_id)
-            if (sourceInfo?.sourceId && sourceInfo.sourceId !== meta.sourceApiId) {
-              meta.sourceApiId = sourceInfo.sourceId
-              if (sourceInfo.switched) {
-                meta.lastSourceSwitch = {
-                  fromId: sourceInfo.fromSourceId,
-                  fromName: sourceInfo.fromSourceName,
-                  toId: sourceInfo.sourceId,
-                  toName: sourceInfo.sourceName,
-                  at: new Date().toISOString(),
-                }
-                saveTaskMeta(task.id, meta)
-                dlBroadcast('download:source-switched', {
-                  id: task.id,
-                  name: task.name,
-                  fromName: sourceInfo.fromSourceName,
-                  toName: sourceInfo.sourceName,
-                })
-              }
-            }
-
-            let ext = guessExt(url, quality)
-            filePath = resolveTaskFilePath(task, settings, ext)
-            const stagingDir = getDownloadStagingDir(task.id)
-            fs.mkdirSync(stagingDir, { recursive: true })
-            let stagedPath = path.join(stagingDir, path.basename(filePath))
-            // 固定 part 路径，同任务网络重试可续传；换音质则清掉旧半成品
-            partPath = getTaskPartPath(task.id)
-            if (meta.resumeQuality && meta.resumeQuality !== quality) {
-              safeUnlink(partPath)
-            }
-            meta.resumeQuality = quality
-            lastAttemptPath = filePath
-            publishedDest = false
-            saveTaskMeta(task.id, meta)
-
-            fs.mkdirSync(path.dirname(filePath), { recursive: true })
-
-            const forceRedownload = meta.forceRedownload === true
-            const keepOtherFormats = meta.keepOtherFormats === true
-            const protectReplacePath = String(meta.replacePath || '').trim()
-            if (forceRedownload) {
-              if (protectReplacePath) {
-                // 音质升级：成功落盘前绝不删除/覆盖原文件（含各扩展名变体扫描）
-                const except = new Set([protectReplacePath])
-                if (filePath && path.resolve(filePath) !== path.resolve(protectReplacePath)) {
-                  cleanupDownloadPath(filePath)
-                  except.add(filePath)
-                }
-                cleanupTaskDownloadArtifacts(task, meta, settings, {
-                  exceptPath: protectReplacePath,
-                  onlyTracked: true,
-                })
-                cleanupGroupDirPartFiles(task, settings, except)
-              } else if (keepOtherFormats) {
-                // 并存：不删已有同扩展名文件；目标占用时后面用音质后缀另存
-                cleanupGroupDirPartFiles(task, settings, new Set([filePath]))
-              } else {
-                cleanupTaskDownloadArtifacts(task, meta, settings)
-              }
-              delete meta.forceRedownload
-              // keepOtherFormats 保留到成功落盘，避免失败重试时又按同路径覆盖
-              saveTaskMeta(task.id, meta)
-            }
-
-            if (!forceRedownload && !meta.existFileConfirmed) {
-              const sameNameAgain = findExistingSameNameFiles(task, settings)
-              if (sameNameAgain.length) {
-                if (await handleExistingSameNameFile(task, meta, settings)) return
-              }
-            }
-
-            cleanupTaskDownloadArtifacts(task, meta, settings, {
-              exceptPath: protectReplacePath || filePath,
-              onlyTracked: true,
-            })
-
-            const expectedSec = parseDurationSeconds(
-              task.interval || meta.duration || meta.interval || musicInfo.interval || musicInfo.duration,
-            )
-
-            const remoteSec = await probeRemoteAudioDurationSeconds(url, { source, quality })
-            const preErr = assertNotPreviewClip(remoteSec, expectedSec, { forDownload: true })
-            if (preErr) {
-              if (!meta.lockedSourceApiId) skipCurrentDownloadSource(meta, task.id, source)
-              throw preErr
-            }
-
-            await streamToFile(url, partPath, task.id, abort, quality, source)
-            finalizePartFile(partPath, stagedPath)
-
-            {
-              const actualSec = await probeFileDurationSeconds(stagedPath)
-              const checkSec = actualSec > 0 ? actualSec : remoteSec
-              const postErr = assertNotPreviewClip(checkSec, expectedSec, { forDownload: true })
-              if (postErr) {
-                cleanupDownloadPath(stagedPath)
-                cleanupStagingDir(task.id)
-                publishTaskProgress(task.id, {
-                  downloaded: 0,
-                  total: 0,
-                  tip: '检测到试听片段，已拒绝保存，正在换源…',
-                })
-                if (!meta.lockedSourceApiId) skipCurrentDownloadSource(meta, task.id, source)
-                throw postErr
-              }
-            }
-
-            try {
-              assertLosslessFile(stagedPath, quality)
-            } catch (formatErr) {
-              cleanupDownloadPath(stagedPath)
-              cleanupStagingDir(task.id)
-              // 下到 100% 后因假无损被拒：立刻提示，避免被当成「网络抖动又重下」
-              publishTaskProgress(task.id, {
-                downloaded: 0,
-                total: 0,
-                tip: formatErr?.code === 'FAKE_LOSSLESS'
-                  ? '文件校验失败（假无损），已拒绝保存，正在换源…'
-                  : '文件校验失败，正在换源…',
-              })
-              if (formatErr?.code === 'FAKE_LOSSLESS' && !meta.lockedSourceApiId) {
-                skipCurrentDownloadSource(meta, task.id, source)
-              }
-              throw formatErr
-            }
-
-            // 按真实容器纠正扩展名（杜比 M4A / AAC 等）
-            {
-              const aligned = alignDownloadExtWithContainer(stagedPath, filePath, ext)
-              stagedPath = aligned.stagedPath
-              filePath = aligned.filePath
-              ext = aligned.ext
-            }
-
-            const replacePath = protectReplacePath
-            const keepOriginal = meta.keepOriginal === true
-            keepOriginalForRestore = keepOriginal
-            replacePathForRestore = replacePath
-            const sameDest = Boolean(
-              replacePath && filePath && path.resolve(replacePath) === path.resolve(filePath),
-            )
-
-            // 并存：目标路径已有文件时用 [音质] 后缀另存，避免 320K/128K 等同扩展名互相覆盖（#63）
-            if ((keepOtherFormats || meta.existFileConfirmed || meta.keepOtherFormats) && !replacePath) {
-              filePath = allocateCoexistFilePath(filePath, quality)
-            }
-
-            // 先写标签到暂存文件，再挪动原文件，缩短「原文件已离开原位」的窗口
-            await writeMetaIfNeeded(task, meta, stagedPath, ext, settings)
-
-            // 发布前挪走原文件：保留→归档；同路径覆盖→临时备份。失败可回滚。
-            if (replacePath && fs.existsSync(replacePath)) {
-              if (keepOriginal) {
-                movedAsidePath = moveOriginalToArchive(replacePath, task.user_id)
-              } else if (sameDest) {
-                movedAsidePath = resolveUpgradeBackupPath(replacePath)
-                moveFilePreferRename(replacePath, movedAsidePath)
-              }
-            }
-
-            publishStagedDownload(stagedPath, filePath)
-            publishedDest = true
-
-            if (meta.sourceApiId) recordSourceHealthOutcome(meta.sourceApiId, false, source, task.user_id)
-            cleanupStagingDir(task.id)
-            cleanupTaskDownloadArtifacts(task, meta, settings, { exceptPath: filePath, onlyTracked: true })
-            rememberDownloadArtifact(meta, filePath)
-            meta.downloadArtifacts = [filePath]
-            delete meta.existFileConfirmed
-            delete meta.keepOtherFormats
-            delete meta.lockedSourceApiId
-            // 先标完成（仍保留 replacePath），失败时可回滚；成功后再清理原文件标记
-            saveTaskMeta(task.id, meta)
-
-            getDB().prepare("UPDATE download_tasks SET status = 'completed', file_path = ?, progress = 1, error = NULL WHERE id = ?")
-              .run(filePath, task.id)
-            // 已成功入库：后续清原文件/备份失败不再回滚，避免已完成任务被 catch 撤掉
-            replaceCommitted = true
-
-            if (replacePath) {
-              try {
-                const oldResolved = path.resolve(replacePath)
-                const newResolved = path.resolve(filePath)
-                if (oldResolved !== newResolved) {
-                  if (!keepOriginal) {
-                    try { if (fs.existsSync(replacePath)) fs.unlinkSync(replacePath) } catch {}
-                  }
-                  try { removeCachePaths([replacePath]) } catch {}
-                  try { notifyLibraryRemoved([replacePath], { reason: 'album-sync-upgrade' }) } catch {}
-                } else {
-                  try { removeCachePaths([replacePath]) } catch {}
-                }
-              } catch {}
-              delete meta.replacePath
-              delete meta.forceOverwrite
-              delete meta.keepOriginal
-              saveTaskMeta(task.id, meta)
-            }
-            // 同路径覆盖：成功后丢掉临时备份；保留模式 aside 已在归档目录
-            if (movedAsidePath && !keepOriginal) {
-              safeUnlink(movedAsidePath)
-            }
-            movedAsidePath = null
-
-            try { recordDownloadOk() } catch {}
-            dlBroadcast('download:status', { id: task.id, status: 'completed', progress: 1, filePath, quality, source, tip: '' })
-            scanBatchAndCache([{ filePath }]).then((rows) => {
-              if (rows?.length) bumpLibraryIndexRevision()
-            }).catch(() => {})
-            notifyLibraryChanged([filePath], { reason: 'download' })
-            try {
-              const { scheduleMoodAutoAnalyze } = await import('../utils/moodAnalyzeJob.js')
-              scheduleMoodAutoAnalyze({ delayMs: 3000 })
-            } catch {}
-            return
-          } catch (e) {
-            // 音质升级：落盘未完成时还原原文件（已标 completed 则不再回滚）
-            if (!replaceCommitted && movedAsidePath && replacePathForRestore) {
-              rollbackQualityUpgradeReplace({
-                movedAsidePath,
-                replacePath: replacePathForRestore,
-                filePath,
-                publishedDest,
-                keepOriginal: keepOriginalForRestore,
-              })
-              publishedDest = false
-              movedAsidePath = null
-            }
-            // 已成功完成则不再清成品；仅处理真正失败的半成品
-            if (replaceCommitted) {
-              if (e.name === 'AbortError') return
-              console.warn(`[下载] ${task.name} 完成后置清理异常（不影响已完成）: ${e.message}`)
-              return
-            }
-            const retryableEarly = isRetryableDownloadError(e)
-            // 网络抖动保留 .part 以便续传；不可重试错误再清掉半成品
-            if (!retryableEarly) cleanupDownloadPath(partPath)
-            if (!retryableEarly) cleanupStagingDir(task.id)
-            if (filePath && publishedDest) {
-              cleanupDownloadPath(filePath)
-              rememberDownloadArtifact(meta, filePath)
-            }
-            if (e.name === 'AbortError') return
-            lastError = e
-            const retryable = retryableEarly
-            if (meta.lockedSourceApiId) {
-              // 锁定音源：网络抖动可同源重试；假无损/试听等立刻换平台或下一音源
-              console.warn(`[下载] ${task.name} ${quality}@${source} 音源锁定第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
-              if (!retryable || shouldSkipSourceAfterError(e) || attempt >= SAME_QUALITY_ATTEMPTS) break
-            } else {
-              if (retryable && meta.sourceApiId) {
-                const alreadySkipped = (meta.skipSourceIds || []).includes(meta.sourceApiId)
-                if (!alreadySkipped) skipCurrentDownloadSource(meta, task.id, source)
-              }
-              console.warn(`[下载] ${task.name} ${quality}@${source} 第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
-              if (!retryable || attempt >= SAME_QUALITY_ATTEMPTS) break
-            }
-          }
-        }
-
-        // 当前音源下本平台失败：先跨平台同档，再换下一个音源
-        if (isNoActiveSourceError(lastError)) break
-        try {
+            totalSize = Number(getDB().prepare('SELECT total_size FROM download_tasks WHERE id = ?').get(task.id)?.total_size) || 0
+          } catch {}
+          // 校验失败会删掉半成品，进度归零是预期；有 .part 则保持进度续传
+          publishTaskProgress(task.id, {
+            downloaded: partBytes,
+            total: partBytes > 0 ? totalSize : 0,
+            tip,
+          })
           dlBroadcast('download:status', {
             id: task.id,
             status: 'downloading',
             quality,
+            source,
+            retryAttempt: attempt,
+            retryTotal: SAME_QUALITY_ATTEMPTS,
+            tip,
+            progress: partBytes > 0 && totalSize > 0 ? partBytes / totalSize : 0,
             error: '',
-            tip: '正在跨平台补源…',
           })
-          const switched = await tryCrossPlatformSameQuality(task, meta, quality, settings)
-          if (switched) {
-            lastError = null
-            continue
+          if (attempt > 1) {
+            await sleep(downloadRetryDelayMs(attempt - 1, lastError, RETRY_DELAY_MS))
+            if (isTaskAborted()) return 'aborted'
           }
-        } catch (e) {
-          console.warn(`[下载] ${task.name} 跨平台补源失败: ${e.message}`)
         }
-        break
-      }
 
-      // 当前音源插件已试完各平台
-      if (lockedId) {
-        skipFailedSource(meta, task.id, meta.source || task.source, {
-          markPreview: lastError?.code === 'PREVIEW_CLIP' || /试听/i.test(String(lastError?.message || '')),
+        const { url, sourceInfo } = await resolveDownloadUrl(source, quality, musicInfo, settings, meta, task.user_id, {
+          lockedSourceId: lockedId || undefined,
+          assertUrlFn: downloadUrlValidator,
         })
+        if (isTaskAborted()) return 'aborted'
+        if (sourceInfo?.sourceId && sourceInfo.sourceId !== meta.sourceApiId) {
+          meta.sourceApiId = sourceInfo.sourceId
+          if (sourceInfo.switched) {
+            meta.lastSourceSwitch = {
+              fromId: sourceInfo.fromSourceId,
+              fromName: sourceInfo.fromSourceName,
+              toId: sourceInfo.sourceId,
+              toName: sourceInfo.sourceName,
+              at: new Date().toISOString(),
+            }
+            saveTaskMeta(task.id, meta)
+            dlBroadcast('download:source-switched', {
+              id: task.id,
+              name: task.name,
+              fromName: sourceInfo.fromSourceName,
+              toName: sourceInfo.sourceName,
+            })
+          }
+        }
+
+        let ext = guessExt(url, quality)
+        const protectReplacePath = String(meta.replacePath || '').trim()
+        const resolvedTarget = resolveTaskFilePathWithMeta(task, settings, ext)
+        filePath = resolvedTarget.filePath
+        const relocatedFromPlaceholder = resolvedTarget.relocated === true
+        const replaceMediaRoot = resolvedTarget.mediaRoot || ''
+        if (relocatedFromPlaceholder && protectReplacePath
+          && path.resolve(filePath) !== path.resolve(protectReplacePath)
+          && fs.existsSync(filePath)) {
+          // 占位目录归位防覆盖：若规范目录已存在同名文件，另存并存路径绝不静默覆写
+          filePath = allocateCoexistFilePath(filePath, quality)
+        }
+        const stagingDir = getDownloadStagingDir(task.id)
+        fs.mkdirSync(stagingDir, { recursive: true })
+        let stagedPath = path.join(stagingDir, path.basename(filePath))
+        // 固定 part 路径，同任务网络重试可续传；换音质则清掉旧半成品
+        partPath = getTaskPartPath(task.id)
+        if (meta.resumeQuality && meta.resumeQuality !== quality) {
+          safeUnlink(partPath)
+        }
+        meta.resumeQuality = quality
+        lastAttemptPath = filePath
+        publishedDest = false
+        saveTaskMeta(task.id, meta)
+
+        fs.mkdirSync(path.dirname(filePath), { recursive: true })
+
+        const forceRedownload = meta.forceRedownload === true
+        const keepOtherFormats = meta.keepOtherFormats === true || meta.upgradeBelowFloor === true
+        if (forceRedownload) {
+          if (protectReplacePath) {
+            // 音质升级：成功落盘前绝不删除/覆盖原文件（含各扩展名变体扫描）；归位场景更严禁清目标目录已有文件
+            const except = new Set([protectReplacePath])
+            if (filePath && path.resolve(filePath) !== path.resolve(protectReplacePath)) {
+              if (!relocatedFromPlaceholder) cleanupDownloadPath(filePath)
+              except.add(filePath)
+            }
+            cleanupTaskDownloadArtifacts(task, meta, settings, {
+              exceptPath: protectReplacePath,
+              onlyTracked: true,
+            })
+            cleanupGroupDirPartFiles(task, settings, except)
+          } else if (keepOtherFormats) {
+            // 并存 / 门槛升级：绝不删已有同名文件（含同扩展名与异扩展名）；仅清理本任务跟踪产物与残留 .part，目标占用时在发布阶段用音质后缀另存
+            cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
+            cleanupGroupDirPartFiles(task, settings, new Set([filePath]))
+          } else {
+            cleanupTaskDownloadArtifacts(task, meta, settings)
+          }
+          delete meta.forceRedownload
+          // keepOtherFormats 保留到成功落盘，避免失败重试或降档重跑时又按同路径覆盖
+          saveTaskMeta(task.id, meta)
+        }
+
+        if (!forceRedownload && !meta.existFileConfirmed) {
+          const sameNameAgain = findExistingSameNameFiles(task, settings)
+          if (sameNameAgain.length) {
+            if (await handleExistingSameNameFile(task, meta, settings)) return 'completed'
+            if (isTaskAborted()) return 'aborted'
+            if (meta.forceRedownload) {
+              delete meta.forceRedownload
+              saveTaskMeta(task.id, meta)
+            }
+          }
+        }
+
+        cleanupTaskDownloadArtifacts(task, meta, settings, {
+          exceptPath: protectReplacePath || filePath,
+          onlyTracked: true,
+        })
+
+        const expectedSec = resolveExpectedDurationSeconds({
+          durationMs: meta.durationMs || musicInfo.durationMs,
+          interval: task.interval || meta.interval || musicInfo.interval,
+          duration: meta.duration || musicInfo.duration,
+        })
+
+        const remoteSec = await probeRemoteAudioDurationSeconds(url, {
+          source,
+          quality,
+          assertUrlFn: downloadUrlValidator,
+        })
+        if (isTaskAborted()) return 'aborted'
+        const preErr = assertNotPreviewClip(remoteSec, expectedSec, { forDownload: true })
+        if (preErr) {
+          if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
+          throw preErr
+        }
+
+        enteredStreamPhase = true
+        await streamToFile(url, partPath, task.id, abort, quality, source, {
+          assertUrlFn: downloadUrlValidator,
+        })
+        if (isTaskAborted()) return 'aborted'
+        finalizePartFile(partPath, stagedPath)
+
+        {
+          const actualSec = await probeFileDurationSeconds(stagedPath)
+          if (isTaskAborted()) return 'aborted'
+          const checkSec = actualSec > 0 ? actualSec : remoteSec
+          const postErr = assertNotPreviewClip(checkSec, expectedSec, { forDownload: true })
+          if (postErr) {
+            cleanupDownloadPath(stagedPath)
+            cleanupStagingDir(task.id)
+            publishTaskProgress(task.id, {
+              downloaded: 0,
+              total: 0,
+              tip: '检测到试听片段，已拒绝保存，正在换源…',
+            })
+            if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
+            throw postErr
+          }
+
+          // 写标签前核验暂存文件原生内嵌标签与时长，拦住上游吐错歌（如自带无关歌手标签/严重偏长）
+          const wrongAudioErr = await verifyDownloadedAudioFile(stagedPath, {
+            title: task.name || musicInfo.name || '',
+            artist: task.singer || meta.albumArtist || musicInfo.singer || '',
+            expectedSec,
+            actualSec: checkSec,
+          })
+          if (isTaskAborted()) return 'aborted'
+          if (wrongAudioErr) {
+            cleanupDownloadPath(stagedPath)
+            cleanupStagingDir(task.id)
+            publishTaskProgress(task.id, {
+              downloaded: 0,
+              total: 0,
+              tip: '检测到上游返回错曲，已拒绝保存，正在换源…',
+            })
+            if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
+            throw wrongAudioErr
+          }
+        }
+
+        try {
+          assertLosslessFile(stagedPath, quality)
+        } catch (formatErr) {
+          cleanupDownloadPath(stagedPath)
+          cleanupStagingDir(task.id)
+          // 下到 100% 后因假无损被拒：立刻提示，避免被当成「网络抖动又重下」
+          publishTaskProgress(task.id, {
+            downloaded: 0,
+            total: 0,
+            tip: formatErr?.code === 'FAKE_LOSSLESS'
+              ? '文件校验失败（假无损），已拒绝保存，正在换源…'
+              : '文件校验失败，正在换源…',
+          })
+          if (formatErr?.code === 'FAKE_LOSSLESS' && !hasAttemptLock) {
+            skipCurrentDownloadSource(meta, task.id, source)
+          }
+          throw formatErr
+        }
+
+        // 按真实容器纠正扩展名（杜比 M4A / AAC 等）
+        {
+          const aligned = alignDownloadExtWithContainer(stagedPath, filePath, ext)
+          stagedPath = aligned.stagedPath
+          filePath = aligned.filePath
+          ext = aligned.ext
+          if (relocatedFromPlaceholder && protectReplacePath
+            && path.resolve(filePath) !== path.resolve(protectReplacePath)
+            && fs.existsSync(filePath)) {
+            filePath = allocateCoexistFilePath(filePath, quality)
+          }
+        }
+
+        // CS-R4-P1-3：发布前实测门槛校验（拦截上游声明档位高于实际档位、有损 Atmos 充无损或损坏无法验证音质）
+        {
+          const effectiveFloor = (meta.qualityPolicy === 'floor' || meta.upgradeBelowFloor === true)
+            ? normalizeQualityFloor(meta.qualityFloor)
+            : ''
+          if (effectiveFloor) {
+            const probedStaged = await probeLocalFileQuality(stagedPath)
+            if (isTaskAborted()) return 'aborted'
+            const floorEval = evaluateVerifiedQualityFloor(probedStaged, effectiveFloor)
+            if (floorEval.meetsQualityFloor !== true) {
+              cleanupDownloadPath(stagedPath)
+              cleanupStagingDir(task.id)
+              const actualDesc = floorEval.qualityVerified
+                ? `${qualityLabel(floorEval.verifiedQuality) || floorEval.verifiedQuality}${floorEval.isLossless ? '' : '（有损）'}`
+                : '无法验证音质'
+              const floorDesc = qualityLabel(effectiveFloor) || effectiveFloor
+              publishTaskProgress(task.id, {
+                downloaded: 0,
+                total: 0,
+                tip: `实测音质（${actualDesc}）未达到门槛（${floorDesc}），已拒绝保存，正在换源…`,
+              })
+              if (!hasAttemptLock) skipCurrentDownloadSource(meta, task.id, source)
+              throw Object.assign(
+                new Error(`实测音质未达到门槛：需要不低于 ${floorDesc}，实测为 ${actualDesc}`),
+                {
+                  code: 'QUALITY_FLOOR_NOT_MET',
+                  qualityFloor: effectiveFloor,
+                  verifiedQuality: floorEval.verifiedQuality || '',
+                  qualityVerified: Boolean(floorEval.qualityVerified),
+                  qualityMatchStatus: floorEval.qualityMatchStatus || 'unverified',
+                },
+              )
+            }
+          }
+        }
+
+        const replacePath = protectReplacePath
+        const keepOriginal = meta.keepOriginal === true
+        keepOriginalForRestore = keepOriginal
+        replacePathForRestore = replacePath
+        const sameDest = Boolean(
+          replacePath && filePath && path.resolve(replacePath) === path.resolve(filePath),
+        )
+
+        // 并存：目标路径已有文件时用 [音质] 后缀另存，避免 320K/128K 等同扩展名互相覆盖（#63）
+        if ((keepOtherFormats || meta.existFileConfirmed || meta.keepOtherFormats) && !replacePath) {
+          filePath = allocateCoexistFilePath(filePath, quality)
+        }
+
+        // 先写标签到暂存文件，再挪动原文件，缩短「原文件已离开原位」的窗口
+        await writeMetaIfNeeded(task, meta, stagedPath, ext, settings, abort)
+        if (isTaskAborted()) return 'aborted'
+
+        // 发布前同步防覆盖校验（闭合 await writeMetaIfNeeded 期间并发占位归位/并存的 TOCTOU 窗口）
+        if (relocatedFromPlaceholder && protectReplacePath
+          && path.resolve(filePath) !== path.resolve(protectReplacePath)
+          && fs.existsSync(filePath)) {
+          filePath = allocateCoexistFilePath(filePath, quality)
+        } else if ((keepOtherFormats || meta.existFileConfirmed || meta.keepOtherFormats) && !replacePath
+          && fs.existsSync(filePath)) {
+          filePath = allocateCoexistFilePath(filePath, quality)
+        }
+
+        // 发布前挪走原文件：保留→归档；同路径覆盖→临时备份。失败可回滚。
+        if (replacePath && fs.existsSync(replacePath)) {
+          if (keepOriginal) {
+            movedAsidePath = moveOriginalToArchive(replacePath, task.user_id)
+          } else if (sameDest) {
+            movedAsidePath = resolveUpgradeBackupPath(replacePath)
+            moveFilePreferRename(replacePath, movedAsidePath)
+          }
+        }
+
+        publishStagedDownload(stagedPath, filePath)
+        publishedDest = true
+
+        const okSourceId = meta.sourceApiId || lockedId || ''
+        if (okSourceId) {
+          recordSourceHealthOutcome(okSourceId, false, source, task.user_id)
+          recordDownloadSourceFeedback(okSourceId, source, {
+            lossless: losslessDownload,
+            ok: true,
+            reason: 'ok',
+          })
+        }
+        cleanupStagingDir(task.id)
+        cleanupTaskDownloadArtifacts(task, meta, settings, { exceptPath: filePath, onlyTracked: true })
+        rememberDownloadArtifact(meta, filePath)
+        meta.downloadArtifacts = [filePath]
+        delete meta.existFileConfirmed
+        delete meta.keepOtherFormats
+        delete meta.activeAttemptSourceId
+        delete meta.originalTrackIdentity
+        // 先标完成（仍保留 replacePath），失败时可回滚；成功后再清理原文件标记
+        saveTaskMeta(task.id, meta)
+
+        getDB().prepare("UPDATE download_tasks SET status = 'completed', file_path = ?, progress = 1, error = NULL WHERE id = ?")
+          .run(filePath, task.id)
+        // 已成功入库：后续清原文件/备份失败不再回滚，避免已完成任务被 catch 撤掉
+        replaceCommitted = true
+
+        if (replacePath) {
+          try {
+            const oldResolved = path.resolve(replacePath)
+            const newResolved = path.resolve(filePath)
+            if (oldResolved !== newResolved) {
+              if (!keepOriginal) {
+                try { if (fs.existsSync(replacePath)) fs.unlinkSync(replacePath) } catch {}
+              }
+              if (relocatedFromPlaceholder && replaceMediaRoot) {
+                try { cleanupEmptyPlaceholderDirs(path.dirname(replacePath), replaceMediaRoot) } catch {}
+              }
+              try { removeCachePaths([replacePath]) } catch {}
+              try { notifyLibraryRemoved([replacePath], { reason: 'album-sync-upgrade' }) } catch {}
+            } else {
+              try { removeCachePaths([replacePath]) } catch {}
+            }
+          } catch {}
+          delete meta.replacePath
+          delete meta.forceOverwrite
+          delete meta.keepOriginal
+          saveTaskMeta(task.id, meta)
+        }
+        // 同路径覆盖：成功后丢掉临时备份；保留模式 aside 已在归档目录
+        if (movedAsidePath && !keepOriginal) {
+          safeUnlink(movedAsidePath)
+        }
+        movedAsidePath = null
+
+        try { recordDownloadOk() } catch {}
+        dlBroadcast('download:status', { id: task.id, status: 'completed', progress: 1, filePath, quality, source, tip: '' })
+        scanBatchAndCache([{ filePath }]).then((rows) => {
+          if (rows?.length) bumpLibraryIndexRevision()
+        }).catch(() => {})
+        notifyLibraryChanged([filePath], { reason: 'download' })
+        try {
+          const { scheduleMoodAutoAnalyze } = await import('../utils/moodAnalyzeJob.js')
+          scheduleMoodAutoAnalyze({ delayMs: 3000 })
+        } catch {}
+        return 'completed'
+      } catch (e) {
+        // 音质升级：落盘未完成时还原原文件（已标 completed 则不再回滚）
+        if (!replaceCommitted && movedAsidePath && replacePathForRestore) {
+          rollbackQualityUpgradeReplace({
+            movedAsidePath,
+            replacePath: replacePathForRestore,
+            filePath,
+            publishedDest,
+            keepOriginal: keepOriginalForRestore,
+          })
+          publishedDest = false
+          movedAsidePath = null
+        }
+        // 已成功完成则不再清成品；仅处理真正失败的半成品
+        if (replaceCommitted) {
+          if (e.name === 'AbortError' || abort.signal.aborted || downloadQueueShuttingDown) return 'aborted'
+          console.warn(`[下载] ${task.name} 完成后置清理异常（不影响已完成）: ${e.message}`)
+          return 'completed'
+        }
+        if (filePath && publishedDest) {
+          cleanupDownloadPath(filePath)
+          rememberDownloadArtifact(meta, filePath)
+        }
+        // 暂停或服务优雅停机中止：保留 .part 半成品以便断点续传，直接退出不标失败
+        if (e.name === 'AbortError' || abort.signal.aborted || downloadQueueShuttingDown) return 'aborted'
+        const retryableEarly = isRetryableDownloadError(e)
+        // 首包假无损、实测未达门槛、Range 失配或不可重试错误立即清掉半成品，避免污染后续换源续传；网络流传输抖动保留 .part 断点续传
+        if (e?.code === 'FAKE_LOSSLESS' || e?.code === 'QUALITY_FLOOR_NOT_MET' || e?.code === 'RANGE_RESET' || !retryableEarly) {
+          cleanupDownloadPath(partPath)
+          cleanupStagingDir(task.id)
+        }
+        if (e?.code === 'FAKE_LOSSLESS') {
+          publishTaskProgress(task.id, {
+            downloaded: 0,
+            total: 0,
+            tip: '文件校验失败（假无损），已拒绝保存，正在换源…',
+          })
+        }
+        lastError = e
+        comboLastError = e
+        if (!isNoActiveSourceError(e)) lastMeaningfulError = e
+
+        // 聚合源在取链阶段已明确穷尽后端 → 仅在 !enteredStreamPhase 跳过 1/3→2/3→3/3 原位死重试
+        const exhaustedBeforeStream = !enteredStreamPhase && isSourceExhaustedError(e)
+        const skipNow = exhaustedBeforeStream || shouldSkipSourceAfterError(e)
+        if (hasAttemptLock) {
+          console.warn(`[下载] ${task.name} ${quality}@${source} 音源尝试(${lockedId || explicitLockedSourceId})第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
+          if (!retryableEarly || skipNow || attempt >= SAME_QUALITY_ATTEMPTS) break
+        } else {
+          if (retryableEarly && meta.sourceApiId && e?.code !== 'RANGE_RESET' && e?.code !== 'STREAM_TRUNCATED') {
+            const alreadySkipped = (meta.skipSourceIds || []).includes(meta.sourceApiId)
+            if (!alreadySkipped) skipCurrentDownloadSource(meta, task.id, source)
+          }
+          console.warn(`[下载] ${task.name} ${quality}@${source} 第 ${attempt}/${SAME_QUALITY_ATTEMPTS} 次失败: ${e.message}`)
+          if (!retryableEarly || skipNow || attempt >= SAME_QUALITY_ATTEMPTS) break
+        }
       }
-      if (isNoActiveSourceError(lastError) && si === sourceOrder.length - 1) break
     }
 
+    if (downloadQueueShuttingDown || abort.signal.aborted) return 'aborted'
+    const feedbackSourceId = meta.sourceApiId || lockedId || ''
+    if (feedbackSourceId && comboLastError) {
+      recordDownloadSourceFeedback(feedbackSourceId, source, {
+        lossless: losslessDownload,
+        ok: false,
+        reason: classifyDownloadFailureReason(comboLastError),
+      })
+    }
+    if (lockedId) {
+      skipFailedSource(meta, task.id, source, {
+        markPreview: comboLastError?.code === 'PREVIEW_CLIP' || /试听/i.test(String(comboLastError?.message || '')),
+      })
+    }
+    return 'failed'
+  }
+
+  try {
+    // 取链前先按「主文件名」检测本地同名（扩展名不同也算），避免无效请求
+    if (await handleExistingSameNameFile(task, meta, settings)) return
+    if (isTaskAborted()) return
+
+    let hadAttemptFailure = false
+
+    // 模式 1：用户显式单源锁定或单/零激活源 → 保留「单源内先当前/原平台再跨平台」语义，绝不把临时尝试源写进 meta.lockedSourceApiId
+    if (explicitLockedSourceId || activeIds.length <= 1) {
+      const sourceOrder = explicitLockedSourceId
+        ? [explicitLockedSourceId]
+        : orderDownloadSourceIds(activeIds, meta, task.user_id, { platform: currentPlatform || originalPlatform, quality })
+
+      for (let si = 0; si < sourceOrder.length; si++) {
+        const attemptSid = sourceOrder[si]
+        if (attemptSid) meta.activeAttemptSourceId = attemptSid
+        else delete meta.activeAttemptSourceId
+        saveTaskMeta(task.id, meta)
+
+        const platformCount = attemptSid
+          ? listPlatformsForSource(task.user_id, attemptSid).length
+          : listOnlinePlatforms(task.user_id).length
+        const maxPlatformHops = allowCrossPlatform ? Math.max(1, platformCount || 5) : 1
+
+        for (let hop = 0; hop < maxPlatformHops; hop++) {
+          const curPlat = String(meta.source || task.source || '').trim()
+          const pairKey = `${attemptSid || '*'}|${curPlat}`
+          if (!triedPairs.has(pairKey)) {
+            triedPairs.add(pairKey)
+            preparePartForAttemptPair(pairKey, hadAttemptFailure)
+            const outcome = await runSourcePlatformAttempts(attemptSid, { isFirstStep: si === 0 && hop === 0 })
+            if (outcome === 'completed' || outcome === 'aborted') return
+            hadAttemptFailure = true
+          }
+          if (downloadQueueShuttingDown || abort.signal.aborted) return
+          if (isNoActiveSourceError(lastError)) break
+          if (!allowCrossPlatform) break
+          try {
+            if (!meta.originalTrackIdentity) {
+              meta.originalTrackIdentity = originalIdentitySnap
+              saveTaskMeta(task.id, meta)
+            }
+            dlBroadcast('download:status', {
+              id: task.id,
+              status: 'downloading',
+              quality,
+              error: '',
+              tip: '正在跨平台补源…',
+            })
+            const switched = await tryCrossPlatformSameQuality(task, meta, quality, settings, abort, {
+              lockedSourceId: attemptSid || '',
+            })
+            if (isTaskAborted()) return
+            if (switched) {
+              lastError = null
+              continue
+            }
+          } catch (e) {
+            console.warn(`[下载] ${task.name} 跨平台补源失败: ${e.message}`)
+          }
+          break
+        }
+        if (downloadQueueShuttingDown || abort.signal.aborted) return
+        if (isNoActiveSourceError(lastError) && si === sourceOrder.length - 1) break
+      }
+
+      if (meta.originalTrackIdentity) {
+        restoreTrackIdentity(task, meta, originalIdentitySnap)
+        delete meta.originalTrackIdentity
+        getDB().prepare('UPDATE download_tasks SET source = ?, meta = ? WHERE id = ?')
+          .run(task.source, JSON.stringify(meta), task.id)
+      }
+    } else {
+      // 模式 2（多激活源且无用户显式锁源）：
+      // - 若为跨平台暂停/停机恢复：先优先续传当前跨平台同源（并允许切该跨平台其余源），失败再还原原曲身份走原平台与其余跨平台；
+      // - 正常/原平台恢复：阶段一遍历原平台全部支持激活源（若上次暂停在原平台某源，优先该源续传但不锁死），全失败后再进阶段二跨平台补源。
+      let stepIndex = 0
+      const exhaustedCrossPlatforms = new Set()
+
+      if (resumingCrossPlatform && allowCrossPlatform) {
+        const resumeSupporting = activeIds.filter((id) =>
+          sourceSupportsPlatformForDownload(task.user_id, id, currentPlatform),
+        )
+        const resumePool = resumeSupporting.length ? resumeSupporting : activeIds
+        const orderedResume = orderDownloadSourceIds(
+          resumePool,
+          resumeAttemptSourceId ? { sourceApiId: resumeAttemptSourceId } : {},
+          task.user_id,
+          { platform: currentPlatform, quality },
+        )
+
+        for (const sid of orderedResume) {
+          if (isTaskAborted()) return
+          const pairKey = `${sid}|${currentPlatform}`
+          if (triedPairs.has(pairKey)) continue
+          triedPairs.add(pairKey)
+          preparePartForAttemptPair(pairKey, hadAttemptFailure)
+
+          restoreTrackIdentity(task, meta, currentIdentitySnap)
+          meta.originalTrackIdentity = originalIdentitySnap
+          meta.activeAttemptSourceId = sid
+          delete meta.sourceApiId
+          meta.skipSourceIds = []
+          if (stepIndex > 0) {
+            meta.lastSourcePluginSwitch = {
+              toId: sid,
+              at: new Date().toISOString(),
+            }
+            saveTaskMeta(task.id, meta)
+            dlBroadcast('download:status', {
+              id: task.id,
+              status: 'downloading',
+              quality,
+              source: currentPlatform,
+              tip: '正在切换音源继续查找…',
+            })
+          } else {
+            saveTaskMeta(task.id, meta)
+          }
+
+          const outcome = await runSourcePlatformAttempts(sid, { isFirstStep: stepIndex === 0 })
+          stepIndex += 1
+          if (outcome === 'completed' || outcome === 'aborted') return
+          hadAttemptFailure = true
+        }
+        exhaustedCrossPlatforms.add(currentPlatform)
+      }
+
+      // 阶段一：原曲目平台按动态健康度遍历全部支持源（若暂停/停机在原平台，优先原尝试源续传，失败后顺次切换其余激活源）
+      const phase1MetaHint = (!resumingCrossPlatform && resumeAttemptSourceId)
+        ? { ...meta, sourceApiId: resumeAttemptSourceId }
+        : meta
+      const orderedOrig = orderDownloadSourceIds(activeIds, phase1MetaHint, task.user_id, {
+        platform: originalPlatform,
+        quality,
+      })
+      const supportedOrig = orderedOrig.filter((id) =>
+        sourceSupportsPlatformForDownload(task.user_id, id, originalPlatform),
+      )
+      const phase1Sources = supportedOrig.length ? supportedOrig : orderedOrig
+
+      if (resumingCrossPlatform && allowCrossPlatform) {
+        restoreTrackIdentity(task, meta, originalIdentitySnap)
+        delete meta.originalTrackIdentity
+        getDB().prepare('UPDATE download_tasks SET source = ?, meta = ? WHERE id = ?')
+          .run(task.source, JSON.stringify(meta), task.id)
+      }
+
+      for (const sid of phase1Sources) {
+        if (isTaskAborted()) return
+        const pairKey = `${sid}|${originalPlatform}`
+        if (triedPairs.has(pairKey)) continue
+        triedPairs.add(pairKey)
+        preparePartForAttemptPair(pairKey, hadAttemptFailure)
+
+        restoreTrackIdentity(task, meta, originalIdentitySnap)
+        meta.activeAttemptSourceId = sid
+        delete meta.sourceApiId
+        meta.skipSourceIds = []
+        meta.skipPlatforms = [...exhaustedCrossPlatforms]
+        delete meta.crossPlatformExhausted
+        if (stepIndex > 0) {
+          meta.lastSourcePluginSwitch = {
+            toId: sid,
+            at: new Date().toISOString(),
+          }
+          saveTaskMeta(task.id, meta)
+          dlBroadcast('download:status', {
+            id: task.id,
+            status: 'downloading',
+            quality,
+            source: originalPlatform,
+            tip: '正在切换音源继续查找…',
+          })
+        } else {
+          saveTaskMeta(task.id, meta)
+        }
+
+        const outcome = await runSourcePlatformAttempts(sid, { isFirstStep: stepIndex === 0 })
+        stepIndex += 1
+        if (outcome === 'completed' || outcome === 'aborted') return
+        hadAttemptFailure = true
+      }
+
+      // 阶段二：原平台所有激活源均无法交付目标音质 → 再跨平台同档补源（每平台单次搜索，按健康度遍历支持源，绝不重跑已失败组合）
+      if (allowCrossPlatform && !isTaskAborted()) {
+        const knownSinger = String(task.singer || meta.albumArtist || '').trim()
+        const hasKnownArtist = Boolean(knownSinger && !isPlaceholderName(knownSinger))
+        const requireArtistMatch = Boolean(meta.replacePath) || hasKnownArtist
+        const excludePlats = [originalPlatform, ...exhaustedCrossPlatforms].filter(Boolean)
+        const candidatePlatforms = listOnlinePlatforms(task.user_id, excludePlats)
+        const triedPlatforms = new Set(excludePlats)
+        let announcedCrossPlatform = false
+
+        for (const targetPlat of candidatePlatforms) {
+          if (isTaskAborted()) return
+          const supporting = activeIds.filter((id) =>
+            sourceSupportsPlatformForDownload(task.user_id, id, targetPlat),
+          )
+          const orderedForPlat = orderDownloadSourceIds(supporting, {}, task.user_id, {
+            platform: targetPlat,
+            quality,
+          }).filter((id) => id && !triedPairs.has(`${id}|${targetPlat}`))
+          if (!orderedForPlat.length) continue
+
+          if (!announcedCrossPlatform) {
+            announcedCrossPlatform = true
+            dlBroadcast('download:status', {
+              id: task.id,
+              status: 'downloading',
+              quality,
+              error: '',
+              tip: '正在跨平台补源…',
+            })
+          }
+
+          let hit = null
+          try {
+            hit = await findCrossPlatformMatch({
+              name: task.name,
+              singer: hasKnownArtist ? knownSinger : task.singer,
+              platform: targetPlat,
+              allowedSourceIds: orderedForPlat,
+              requireArtistMatch,
+            })
+          } catch (e) {
+            console.warn(`[下载] ${task.name} 跨平台搜索(${targetPlat})失败: ${e.message}`)
+          }
+          if (isTaskAborted()) return
+          triedPlatforms.add(targetPlat)
+          if (!hit) {
+            rememberTriedPlatform(meta, targetPlat)
+            continue
+          }
+
+          restoreTrackIdentity(task, meta, originalIdentitySnap)
+          meta.originalTrackIdentity = originalIdentitySnap
+          meta.skipPlatforms = [...triedPlatforms].filter((p) => p !== targetPlat)
+          if (!applyCrossPlatformDownloadHit(task, meta, hit, quality)) continue
+          const platHitSnap = snapshotTrackIdentity(task, meta)
+
+          for (const sid of orderedForPlat) {
+            if (isTaskAborted()) return
+            const pairKey = `${sid}|${targetPlat}`
+            if (triedPairs.has(pairKey)) continue
+            triedPairs.add(pairKey)
+            preparePartForAttemptPair(pairKey, hadAttemptFailure)
+
+            restoreTrackIdentity(task, meta, platHitSnap)
+            meta.originalTrackIdentity = originalIdentitySnap
+            meta.activeAttemptSourceId = sid
+            delete meta.sourceApiId
+            meta.skipSourceIds = []
+            meta.lastSourcePluginSwitch = {
+              toId: sid,
+              at: new Date().toISOString(),
+            }
+            saveTaskMeta(task.id, meta)
+
+            const outcome = await runSourcePlatformAttempts(sid, { isFirstStep: false })
+            stepIndex += 1
+            if (outcome === 'completed' || outcome === 'aborted') return
+            hadAttemptFailure = true
+          }
+        }
+
+        // 阶段二未命中：还原原始曲目身份并清除临时调度标记，避免后续降档停留在最后一个跨平台身份上
+        restoreTrackIdentity(task, meta, originalIdentitySnap)
+        delete meta.originalTrackIdentity
+        delete meta.activeAttemptSourceId
+        meta.crossPlatformExhausted = true
+        getDB().prepare('UPDATE download_tasks SET source = ?, meta = ? WHERE id = ?')
+          .run(task.source, JSON.stringify(meta), task.id)
+      }
+    }
+
+    if (downloadQueueShuttingDown || abort.signal.aborted) return
     // 失败收尾：不要按路径名删除音乐库里已有成品（仅清本任务跟踪产物与 .part）
     cleanupTaskDownloadArtifacts(task, meta, settings, { onlyTracked: true })
     clearTaskStoredFilePath(task.id)
     cleanupStagingDir(task.id)
-    delete meta.lockedSourceApiId
-    const reason = lastError?.message || '下载失败'
-    if (isNoActiveSourceError(lastError) || isNoActiveSourceError(reason)) {
+    if (meta.originalTrackIdentity) {
+      restoreTrackIdentity(task, meta, originalIdentitySnap)
+      delete meta.originalTrackIdentity
+      getDB().prepare('UPDATE download_tasks SET source = ? WHERE id = ?').run(task.source, task.id)
+    }
+    delete meta.activeAttemptSourceId
+    const finalError = (activeIds.length > 0 && isNoActiveSourceError(lastError) && lastMeaningfulError)
+      ? lastMeaningfulError
+      : lastError
+    const reason = finalError?.message || '下载失败'
+    if (isNoActiveSourceError(finalError) || isNoActiveSourceError(reason)) {
       markError(task.id, reason, meta)
       return
     }
     // 各音源/平台均为试听片段：不再降档，直接失败提示
-    if (lastError?.code === 'PREVIEW_CLIP' || /试听时长|仅提供约.*试听片段|仅支持试听约|时长不完整/i.test(reason)) {
+    if (finalError?.code === 'PREVIEW_CLIP' || /试听时长|仅提供约.*试听片段|仅支持试听约|时长不完整/i.test(reason)) {
       markError(task.id, reason, meta)
       return
     }
 
     const preferred = meta.preferredQuality || meta.requestedQuality || quality
     const policy = meta.qualityPolicy || (meta.autoCascade ? 'cascade' : '')
-    const floor = policy === 'floor' ? (meta.qualityFloor || preferred) : ''
+    const floor = policy === 'floor'
+      ? (normalizeQualityFloor(meta.qualityFloor) || preferred)
+      : (meta.upgradeBelowFloor ? normalizeQualityFloor(meta.qualityFloor) : '')
     const available = [
       ...(Array.isArray(meta.qualitys) ? meta.qualitys : []),
       ...(Array.isArray(meta.types) ? meta.types.map(t => t?.type || t).filter(Boolean) : []),
@@ -2516,14 +3588,14 @@ async function downloadTask(task, settings, abortSignal = null) {
     const nextQuality = getNextLowerQuality(
       quality,
       available,
-      policy === 'floor' ? floor : '',
+      floor,
     )
 
     // 「不降档」：不自动改档，但弹出确认是否降到下一档（避免重试死循环）
     if (policy === 'none') {
       if (nextQuality) {
-        const msg = lastError?.code === 'FAKE_LOSSLESS'
-          ? (lastError.message || formatMissingQualityError(preferred, '', reason))
+        const msg = finalError?.code === 'FAKE_LOSSLESS'
+          ? (finalError.message || formatMissingQualityError(preferred, '', reason))
           : formatMissingQualityError(preferred, '', reason)
         markAwaitConfirm(task, meta, quality, nextQuality, msg)
         return
@@ -2539,7 +3611,7 @@ async function downloadTask(task, settings, abortSignal = null) {
         || meta.autoCascade
         || latestMeta.autoCascade
       if (shouldCascade) {
-        applyQualityDowngrade({ ...task, quality }, nextQuality, {
+        applyQualityDowngrade({ ...task, quality, meta: JSON.stringify(meta) }, nextQuality, {
           autoCascade: policy !== 'floor',
           reason,
         })
@@ -2555,12 +3627,14 @@ async function downloadTask(task, settings, abortSignal = null) {
     }
     markError(task.id, reason, meta)
   } catch (e) {
-    if (e.name === 'AbortError') return
+    if (e.name === 'AbortError' || abort?.signal?.aborted || downloadQueueShuttingDown) return
     markError(task.id, e.message || '下载失败', meta)
   }
 }
 
-async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
+async function writeMetaIfNeeded(task, meta, filePath, ext, settings, abort = null) {
+  const aborted = () => downloadQueueShuttingDown || Boolean(abort?.signal?.aborted)
+  if (aborted()) return
   const on = (key) => settings[key] === 'true' || settings[key] === true
   const wantEmbedPic = on('download.isEmbedPic')
   const wantEmbedLyric = on('download.isEmbedLyric')
@@ -2593,6 +3667,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.warn('获取封面失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   let lrcResult = null
@@ -2614,6 +3689,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.warn('获取歌词失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   if (wantBasicTags || (canEmbed && (wantEmbedPic || wantEmbedLyric))) {
@@ -2624,6 +3700,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     let comment = ''
     try {
       const enriched = await resolveDownloadEmbedMeta(task, meta)
+      if (aborted()) return
       albumArtist = enriched.albumArtist || albumArtist
       album = enriched.album || album
       year = enriched.year || ''
@@ -2638,6 +3715,7 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
       console.warn('补全专辑标签失败:', task.name, e.message)
     }
 
+    if (aborted()) return
     const metaData = {
       title: task.name || '',
       artist,
@@ -2658,10 +3736,12 @@ async function writeMetaIfNeeded(task, meta, filePath, ext, settings) {
     } catch (e) {
       console.error('写入内嵌标签失败:', task.name, e.message)
     }
+    if (aborted()) return
   }
 
   // 开启「下载歌词文件」时，在下载目录写入同名 .lrc（与音频格式无关）
   if (wantLrcFile && (lrcResult?.lyric || lrcResult?.ylyric)) {
+    if (aborted()) return
     try {
       await saveLrcFile(filePath, lrcResult, settings)
     } catch (e) {

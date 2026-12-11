@@ -10,6 +10,7 @@ import { mapWithConcurrency } from './asyncPool.js'
 import { splitArtists } from './artistTag.js'
 import { bumpLibraryIndexRevision, getLibraryIndexRevision } from './libraryIndexState.js'
 import { isSameSongForLibraryMatch, normalizeSongTitle, normalizeSongArtist } from './sameSong.js'
+import { INITIAL_LETTERS, getPinyinInitial, isValidInitial } from '../shared/pinyinInitial.js'
 
 let tableReady = false
 let columnsReady = false
@@ -203,20 +204,26 @@ function scheduleFileBaseBackfill(db) {
   if (fileBaseBackfillStarted || !db) return
   fileBaseBackfillStarted = true
   const BATCH = 800
+  // 用 rowid 游标单调推进，避免「规范化结果不变」时同一批反复查出形成死循环
+  let cursor = 0
   const tick = () => {
     try {
-      // 空值，或仍带曲序号前缀的旧键，需重算
       const rows = db.prepare(`
-        SELECT file_path, file_base FROM library_index
-        WHERE file_base IS NULL OR file_base = ''
-           OR file_base GLOB '[0-9]. *'
-           OR file_base GLOB '[0-9][0-9]. *'
-           OR file_base GLOB '[0-9][0-9][0-9]. *'
-           OR file_base GLOB '[0-9] - *'
-           OR file_base GLOB '[0-9][0-9] - *'
+        SELECT rowid AS rid, file_path, file_base FROM library_index
+        WHERE rowid > ?
+          AND (
+            file_base IS NULL OR file_base = ''
+            OR file_base GLOB '[0-9]. *'
+            OR file_base GLOB '[0-9][0-9]. *'
+            OR file_base GLOB '[0-9][0-9][0-9]. *'
+            OR file_base GLOB '[0-9] - *'
+            OR file_base GLOB '[0-9][0-9] - *'
+          )
+        ORDER BY rowid
         LIMIT ${BATCH}
-      `).all()
+      `).all(cursor)
       if (!rows.length) return
+      cursor = Number(rows[rows.length - 1].rid) || cursor
       const upd = db.prepare('UPDATE library_index SET file_base = ? WHERE file_path = ?')
       const run = db.transaction((list) => {
         for (const r of list) {
@@ -257,6 +264,37 @@ function resolveIndexScope({ userId = null, roots = null } = {}) {
   return userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots()
 }
 
+function escapeSqlLike(value) {
+  return String(value || '').replace(/[\\%_]/g, '\\$&')
+}
+
+function buildScopeSqlFilter(scope = []) {
+  if (!Array.isArray(scope) || !scope.length) return { clause: '', params: [] }
+  const prefixes = []
+  const seen = new Set()
+  for (const rawRoot of scope) {
+    if (!rawRoot) continue
+    let resolved = ''
+    try {
+      resolved = path.resolve(mapToContainerPath(rawRoot) || rawRoot)
+    } catch {
+      continue
+    }
+    if (!resolved) continue
+    if (resolved === path.parse(resolved).root) {
+      return { clause: '', params: [] }
+    }
+    const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`
+    if (seen.has(prefix)) continue
+    seen.add(prefix)
+    prefixes.push(prefix)
+  }
+  if (!prefixes.length) return { clause: '', params: [] }
+  const clause = `(${prefixes.map(() => "file_path LIKE ? ESCAPE '\\'").join(' OR ')})`
+  const params = prefixes.map((p) => `${escapeSqlLike(p)}%`)
+  return { clause, params }
+}
+
 /**
  * 按主文件名键查索引（不扫盘）。
  * @param {string} baseName 任务主文件名或路径
@@ -286,11 +324,18 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
  * 下载同名检测专用：多文件名候选 + 歌名/歌手身份匹配（覆盖「06. 歌手 - 歌名」等命名）。
  * @returns {string[]}
  */
-export function findIndexedExistingForDownload(task, { baseName = '', userId = null, roots = null } = {}) {
+export function findIndexedExistingForDownload(task, {
+  baseName = '',
+  userId = null,
+  roots = null,
+  /** 可选：单次请求复用的索引行，避免每曲全表扫描 */
+  indexRows = null,
+} = {}) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
   const scope = resolveIndexScope({ userId, roots })
+  const scopeSql = buildScopeSqlFilter(scope)
   const seen = new Set()
   const out = []
   const pushRows = (rows) => {
@@ -305,26 +350,35 @@ export function findIndexedExistingForDownload(task, { baseName = '', userId = n
   if (keys.length) {
     try {
       const placeholders = keys.map(() => '?').join(',')
+      const scopeAnd = scopeSql.clause ? ` AND ${scopeSql.clause}` : ''
       const rows = db.prepare(`
-        SELECT file_path FROM library_index WHERE file_base IN (${placeholders})
-      `).all(...keys)
+        SELECT file_path FROM library_index WHERE file_base IN (${placeholders})${scopeAnd}
+      `).all(...keys, ...scopeSql.params)
       pushRows(rows)
     } catch { /* ignore */ }
   }
 
-  // 身份匹配：与查重/同曲统一口径（繁简、尾部杂文）；读索引字段后在 JS 比对
+  // 身份匹配：与查重/同曲统一口径（繁简、尾部杂文）；SQL 先按用户根目录收敛，再在 JS 比对
   const wantTitle = String(task?.name || '').trim()
   const wantArtist = String(task?.singer || task?.albumArtist || '').trim()
   if (wantTitle && wantArtist && normalizeSongTitle(wantTitle) && normalizeSongArtist(wantArtist)) {
     try {
-      const rows = db.prepare(`
-        SELECT file_path, title, artist FROM library_index
-        LIMIT 20000
-      `).all()
+      const whereScope = scopeSql.clause ? `WHERE ${scopeSql.clause}` : ''
+      const rows = Array.isArray(indexRows)
+        ? indexRows
+        : db.prepare(`
+            SELECT file_path, title, artist FROM library_index
+            ${whereScope}
+            LIMIT 20000
+          `).all(...scopeSql.params)
       const probe = { name: wantTitle, singer: wantArtist }
       const matched = []
       for (const row of rows || []) {
         if (!row?.file_path) continue
+        if (Array.isArray(indexRows) && scope.length) {
+          const fp = normalizePathKey(row.file_path)
+          if (!fp || !isPathUnderMusicDirs(fp, scope)) continue
+        }
         if (isSameSongForLibraryMatch(probe, {
           name: row.title || '',
           singer: row.artist || '',
@@ -336,17 +390,62 @@ export function findIndexedExistingForDownload(task, { baseName = '', userId = n
       pushRows(matched)
     } catch { /* ignore */ }
 
-    // 文件名解析兜底：file_base 含歌名与歌手片段（顺序不限；原始串，兼容未入库 title）
+    // 文件名解析兜底：SQL WHERE 前置用户根目录范围 + 按 rowid 分批扫描，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核
+    // （避免其他用户目录或无关衍生曲挤占批次配额，并防短歌名/Live/Remix/衍生曲误命中）
     const titleHint = collapseDupField(wantTitle)
     const artistHint = collapseDupField(wantArtist).split(/[/／,，&＆+、]/)[0]?.trim() || ''
     if (titleHint && artistHint) {
       try {
-        const rows = db.prepare(`
-          SELECT file_path, file_base FROM library_index
-          WHERE file_base LIKE ? AND file_base LIKE ?
-          LIMIT 80
-        `).all(`%${titleHint}%`, `%${artistHint}%`)
-        pushRows(rows)
+        const probe = { name: wantTitle, singer: wantArtist }
+        const likeTitle = `%${escapeSqlLike(titleHint)}%`
+        const likeArtist = `%${escapeSqlLike(artistHint)}%`
+        const scopeAnd = scopeSql.clause ? ` AND ${scopeSql.clause}` : ''
+        const stmt = db.prepare(`
+          SELECT rowid AS rid, file_path, file_base FROM library_index
+          WHERE rowid > ? AND file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'${scopeAnd}
+          ORDER BY rowid ASC
+          LIMIT 200
+        `)
+        const MAX_BATCHES = 20
+        const MAX_VERIFIED = 50
+        let cursor = 0
+        let totalVerified = 0
+        for (let batch = 0; batch < MAX_BATCHES && totalVerified < MAX_VERIFIED; batch += 1) {
+          const rows = stmt.all(cursor, likeTitle, likeArtist, ...scopeSql.params)
+          if (!rows || !rows.length) break
+          cursor = Number(rows[rows.length - 1].rid) || cursor
+          const scopedRows = []
+          for (const row of rows) {
+            const fp = normalizePathKey(row?.file_path)
+            if (!fp) continue
+            if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+            scopedRows.push(row)
+          }
+          if (scopedRows.length) {
+            const verified = []
+            for (const row of scopedRows) {
+              const parsed = parseFilename(path.basename(row.file_path))
+              const matchedPrimary = parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+                probe,
+                { name: parsed.title, singer: parsed.artist },
+              )
+              const matchedSwapped = !matchedPrimary
+                && parsed?.swapped?.title
+                && parsed?.swapped?.artist
+                && isSameSongForLibraryMatch(
+                  probe,
+                  { name: parsed.swapped.title, singer: parsed.swapped.artist },
+                )
+              if (matchedPrimary || matchedSwapped) {
+                verified.push(row)
+                totalVerified += 1
+                if (totalVerified >= MAX_VERIFIED) break
+              }
+            }
+            pushRows(verified)
+          }
+          if (rows.length < 200) break
+        }
       } catch { /* ignore */ }
     }
   }
@@ -1409,14 +1508,13 @@ function artistToId(name) {
   return encodeURIComponent(String(name || ''))
 }
 
-/** SQL：判定多歌手署名（与 splitArtists 分隔符大致对齐） */
+/** SQL：判定多歌手署名（与 splitArtists 分隔符大致对齐，不拆中文「和/与」） */
 const MULTI_ARTIST_SQL = `(
   instr(artist, ' / ') > 0 OR instr(artist, '/') > 0
   OR instr(artist, ';') > 0 OR instr(artist, '|') > 0
   OR instr(artist, '_') > 0
   OR instr(artist, '、') > 0 OR instr(artist, '，') > 0 OR instr(artist, ',') > 0
   OR instr(artist, '&') > 0 OR instr(artist, '＆') > 0 OR instr(artist, '×') > 0
-  OR instr(artist, '和') > 0 OR instr(artist, '与') > 0
   OR instr(lower(artist), ' feat') > 0 OR instr(lower(artist), ' ft') > 0
   OR instr(lower(artist), ' featuring') > 0
 )`
@@ -1445,12 +1543,6 @@ function pushArtistMatchFilter(clauses, params, artist) {
     OR artist LIKE ? ESCAPE '\\'
     OR artist LIKE ? ESCAPE '\\'
     OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
-    OR artist LIKE ? ESCAPE '\\'
   )`)
   params.push(
     name,
@@ -1463,13 +1555,6 @@ function pushArtistMatchFilter(clauses, params, artist) {
     `${esc}\\_%`,
     `%\\_${esc}`,
     `%\\_${esc}\\_%`,
-    // A和B / A与B
-    `${esc}和%`,
-    `%和${esc}`,
-    `%和${esc}和%`,
-    `${esc}与%`,
-    `%与${esc}`,
-    `%与${esc}与%`,
     // 、 ， ,
     `${esc}、%`,
     `%、${esc}`,
@@ -1535,6 +1620,15 @@ export function queryArtistStatsByNames(names = [], opts = {}) {
   return out
 }
 
+const ARTIST_INITIAL_ORDER = new Map(INITIAL_LETTERS.map((letter, idx) => [letter, idx]))
+const artistPinyinCollator = new Intl.Collator('zh-CN-u-co-pinyin', { sensitivity: 'base' })
+
+function createEmptyInitialCounts() {
+  const counts = {}
+  for (const letter of INITIAL_LETTERS) counts[letter] = 0
+  return counts
+}
+
 /**
  * 歌手聚合（服务端）；多歌手归「群星」，同时每位歌手下独立出现
  */
@@ -1543,11 +1637,15 @@ export function queryArtists(opts = {}) {
   const db = getDB()
   const page = clampInt(opts.page, 1, 1, 1_000_000)
   const limit = clampInt(opts.limit, 48, 1, 200)
-  if (!db) return { items: [], total: 0, page, limit }
+  if (!db) {
+    return { items: [], total: 0, totalAll: 0, initialCounts: createEmptyInitialCounts(), page, limit }
+  }
 
   const dirs = (Array.isArray(opts.dirs) ? opts.dirs : getAllMusicScanRoots()).filter(Boolean)
   const filter = buildDirSqlFilter(dirs)
-  if (!filter) return { items: [], total: 0, page, limit }
+  if (!filter) {
+    return { items: [], total: 0, totalAll: 0, initialCounts: createEmptyInitialCounts(), page, limit }
+  }
 
   const rows = db.prepare(`
     SELECT file_path, artist, album, mtime, has_picture
@@ -1580,17 +1678,37 @@ export function queryArtists(opts = {}) {
     }
   }
 
-  let items = [...map.values()].map((a) => ({
-    id: a.id,
-    name: a.name,
-    trackCount: a.trackCount,
-    albumCount: a.albumSet.size,
-    latestMtime: a.latestMtime,
-    coverPath: a.coverPath,
-  }))
+  const initialCounts = createEmptyInitialCounts()
+  let items = [...map.values()].map((a) => {
+    const initial = getPinyinInitial(a.name)
+    initialCounts[initial] = (initialCounts[initial] || 0) + 1
+    return {
+      id: a.id,
+      name: a.name,
+      initial,
+      trackCount: a.trackCount,
+      albumCount: a.albumSet.size,
+      latestMtime: a.latestMtime,
+      coverPath: a.coverPath,
+    }
+  })
+
+  const totalAll = items.length
+  const rawInitial = String(opts.initial || '').trim().toUpperCase()
+  if (isValidInitial(rawInitial)) {
+    items = items.filter((a) => a.initial === rawInitial)
+  }
 
   const sort = String(opts.sort || 'count')
   items.sort((a, b) => {
+    if (sort === 'name') {
+      const ia = ARTIST_INITIAL_ORDER.get(a.initial) ?? ARTIST_INITIAL_ORDER.size
+      const ib = ARTIST_INITIAL_ORDER.get(b.initial) ?? ARTIST_INITIAL_ORDER.size
+      if (ia !== ib) return ia - ib
+      const cmp = artistPinyinCollator.compare(a.name, b.name)
+      if (cmp !== 0) return cmp
+      return a.name.localeCompare(b.name)
+    }
     if (a.name === VARIOUS_ARTISTS_NAME && b.name !== VARIOUS_ARTISTS_NAME) return -1
     if (b.name === VARIOUS_ARTISTS_NAME && a.name !== VARIOUS_ARTISTS_NAME) return 1
     if (sort === 'relevance' && q) {
@@ -1605,7 +1723,6 @@ export function queryArtists(opts = {}) {
       if ((b.trackCount || 0) !== (a.trackCount || 0)) return (b.trackCount || 0) - (a.trackCount || 0)
       return an.localeCompare(bn, 'zh-CN')
     }
-    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
     if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
     return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
   })
@@ -1613,7 +1730,7 @@ export function queryArtists(opts = {}) {
   const total = items.length
   const start = (page - 1) * limit
   items = items.slice(start, start + limit)
-  return { items, total, page, limit }
+  return { items, total, totalAll, initialCounts, page, limit }
 }
 
 /**

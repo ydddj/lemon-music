@@ -124,3 +124,55 @@ export function buildLemonAmcfyMediaDeepLinks(opts = {}) {
   }
   return out
 }
+
+/**
+ * 唤起 amcfy:// 深链。
+ * 网关/iframe 里合成 click 常被吞；优先真实 <a target="_top">，再尝试顶层 location。
+ * @param {string} link
+ * @returns {boolean}
+ */
+export function openAmcfyDeepLink(link) {
+  const href = String(link || '').trim()
+  if (!href || typeof document === 'undefined') return false
+
+  try {
+    const a = document.createElement('a')
+    a.href = href
+    a.target = '_top'
+    a.rel = 'noopener noreferrer'
+    a.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } catch {
+    /* continue */
+  }
+
+  // 部分桌面/WebView 对合成 <a> 无效，再试顶层跳转（无 handler 时通常仍停在当前页）
+  try {
+    const topWin = typeof window !== 'undefined' ? (window.top || window) : null
+    if (topWin?.location) {
+      topWin.location.href = href
+      return true
+    }
+  } catch {
+    try {
+      if (typeof window !== 'undefined') {
+        window.location.href = href
+        return true
+      }
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+/** 粗判触控/手机端：本机更可能已装箭头并可直接唤起 */
+export function likelyAmcfyClientDevice() {
+  if (typeof navigator === 'undefined') return false
+  try {
+    if (navigator.userAgentData?.mobile === true) return true
+  } catch { /* ignore */ }
+  return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(String(navigator.userAgent || ''))
+}

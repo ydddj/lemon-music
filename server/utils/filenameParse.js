@@ -3,6 +3,7 @@
  * 前端搜索框与后端自动匹配共用同一套启发式。
  */
 
+const SPACED_DASH_RE = /\s+[-–—]\s+/
 const SEPARATOR_RE = /\s*[-–—_～~]\s*/
 
 const NOISE_RES = [
@@ -16,7 +17,7 @@ const NOISE_RES = [
 const TRACK_PREFIX = /^(?:\d{1,3}(?:\s*[.\-_、．]|\s+)|\(\s*\d{1,3}\s*\)\s*[-_.]?\s*|【\s*\d{1,3}\s*】\s*|第\s*\d{1,3}\s*[首轨]\s*[-_.]?\s*)/
 
 const TITLE_HINT_RE = /(?:live|remix|mix|cover|inst\.?|instrumental|acoustic|demo|edit|ver\.?|version|伴奏|纯音乐|钢琴曲|弦乐|现场|完整版|正式版|片头曲|片尾曲|插曲|主题曲|宣传曲|推广曲|剧中曲|抖音|热播|\(.*版.*\)|（.*版.*）|DJ\b)/i
-const ARTIST_HINT_RE = /(?:feat\.?|ft\.?|featuring|vs\.?|with|&|\/|、|和|与|＆)/i
+const ARTIST_HINT_RE = /(?:feat\.?|ft\.?|featuring|vs\.?|with|&|\/|、|和|与|＆|\s_\s)/i
 
 function stripExt(fileName) {
   return String(fileName || '').replace(/\.[^.\\/]+$/, '').trim()
@@ -122,7 +123,45 @@ function parseParenForm(base) {
 export function isPlaceholderName(value) {
   const v = collapseSpace(value)
   if (!v) return true
-  return /^(unknown|unknow|unknown\s*album|n\/a|null|undefined|未知|未知歌手|未知艺人|未知艺术家|未知标题|未知专辑|未知辑名|track\s*\d+)$/i.test(v)
+  return /^(unknown|unknow|unknown\s*album|unknown\s*artist|unknown\s*title|unknown\s*track|n\/a|null|undefined|untitled|无标题|未知|未知歌手|未知艺人|未知艺术家|未知标题|未知曲目|未知歌曲|未知专辑|未知辑名|track\s*\d+)$/i.test(v)
+}
+
+const POSSIBLE_REAL_PLACEHOLDER_TITLE_RE = /^(?:未知|unknown)$/i
+
+/**
+ * 识别本身真歌名即为「未知 / Unknown」的曲目（如 `容祖儿 - 未知.flac`、`姜没 - Unknown.flac`）：
+ * 仅当歌手为非占位真实歌手且文件名与该「歌手 + 真歌名」一致时放行，避免误伤真歌。
+ */
+export function isTruePlaceholderTitledTrack({
+  filePath = '',
+  fileName = '',
+  title = '',
+  artist = '',
+} = {}) {
+  const t = collapseSpace(title)
+  const a = collapseSpace(artist)
+  if (!t || !a) return false
+  if (!POSSIBLE_REAL_PLACEHOLDER_TITLE_RE.test(t)) return false
+  if (isPlaceholderName(a)) return false
+
+  const baseName = String(fileName || (filePath ? filePath.split(/[\\/]/).pop() : '') || '').trim()
+  const cleanBase = cleanFilenameNoise(stripExt(baseName))
+  if (!cleanBase) return false
+
+  const tLower = t.toLowerCase()
+  const aLower = a.toLowerCase()
+  const stripParen = (seg) => seg.replace(/[（(][^（）()]*[）)]/g, '').trim()
+  const pair = splitPrimaryPair(cleanBase)
+  if (pair) {
+    const l = pair.left.toLowerCase()
+    const r = pair.right.toLowerCase()
+    const artistMatches = (seg) => seg === aLower || seg.includes(aLower) || aLower.includes(seg)
+    if ((r === tLower || stripParen(r) === tLower) && artistMatches(l)) return true
+    if ((l === tLower || stripParen(l) === tLower) && artistMatches(r)) return true
+    return false
+  }
+  const cleanNoParen = stripParen(cleanBase).toLowerCase()
+  return cleanBase.toLowerCase() === tLower || cleanNoParen === tLower
 }
 
 function scrubPlaceholder(value) {
@@ -157,6 +196,50 @@ function buildResult(artist, title, extra = {}) {
   return out
 }
 
+/**
+ * 按优先级切分「左 / 右」两段：
+ * 1) 带空白主横杠（\s+[-–—]\s+），保护 A-Lin 连字符与多歌手 " _ " 分隔；
+ * 2) 紧贴横杠（[-–—]），跳过形如 A-Lin / G-Dragon 的英文连字符人名；
+ * 3) 无横杠时再回退 _ / ～ / ~。
+ */
+function splitPrimaryPair(base) {
+  const s = collapseSpace(base)
+  if (!s) return null
+
+  let m = s.match(/^(.+?)\s+[-–—]\s+(.+)$/)
+  if (m) {
+    const left = collapseSpace(m[1])
+    const right = collapseSpace(m[2])
+    if (left && right) return { left, right }
+  }
+
+  if (/[-–—]/.test(s)) {
+    const hyphenArtist = s.match(/^([A-Za-z]{1,2}-[A-Za-z][A-Za-z0-9]*)\s*[-–—]\s*(.+)$/)
+    if (hyphenArtist) {
+      const left = collapseSpace(hyphenArtist[1])
+      const right = collapseSpace(hyphenArtist[2])
+      if (left && right) return { left, right }
+    }
+    if (!/^[A-Za-z]{1,2}-[A-Za-z][A-Za-z0-9]*$/.test(s)) {
+      m = s.match(/^(.+?)\s*[-–—]\s*(.+)$/)
+      if (m) {
+        const left = collapseSpace(m[1])
+        const right = collapseSpace(m[2])
+        if (left && right) return { left, right }
+      }
+    }
+  }
+
+  m = s.match(/^(.+?)\s*[_～~]\s*(.+)$/)
+  if (m) {
+    const left = collapseSpace(m[1])
+    const right = collapseSpace(m[2])
+    if (left && right) return { left, right }
+  }
+
+  return null
+}
+
 /** 解析文件名 → { artist, title, keyword, altKeyword, swapped?, usedSwap } */
 export function parseFilename(fileName) {
   const rawBase = stripExt(fileName)
@@ -166,14 +249,15 @@ export function parseFilename(fileName) {
   const book = parseBookTitle(base)
   if (book) return buildResult(book.artist, book.title, book)
 
-  const paren = parseParenForm(base)
-  if (paren) return buildResult(paren.artist, paren.title, paren)
+  if (!SPACED_DASH_RE.test(base)) {
+    const paren = parseParenForm(base)
+    if (paren) return buildResult(paren.artist, paren.title, paren)
+  }
 
-  // 只按「第一个」主分隔符切成两段，避免歌名里再含 -
-  const parts = base.split(SEPARATOR_RE).map(collapseSpace).filter(Boolean)
-  if (parts.length >= 2) {
-    const left = parts[0]
-    const right = parts.slice(1).join(' - ')
+  // 按主分隔符优先级切成两段：先主横杠，无横杠再回退 _ / ～ / ~
+  const pair = splitPrimaryPair(base)
+  if (pair) {
+    const { left, right } = pair
     // 「歌名 - Unknown」/「Unknown - 歌名」：占位侧丢弃，另一侧当歌名
     if (isPlaceholderName(left) && !isPlaceholderName(right)) {
       return buildResult('', right, { usedSwap: false, confidence: 3 })
@@ -222,8 +306,10 @@ export function resolveSearchArtistTitle({
   const tagTitle = collapseSpace(title)
   const parsed = parseFilename(fileName || '')
   const rawBase = cleanFilenameNoise(stripExt(fileName || ''))
-  const filenameHasPlaceholder = SEPARATOR_RE.test(rawBase)
-    && rawBase.split(SEPARATOR_RE).some((p) => isPlaceholderName(p))
+  const rawPair = splitPrimaryPair(rawBase)
+  const filenameHasPlaceholder = Boolean(
+    rawPair && (isPlaceholderName(rawPair.left) || isPlaceholderName(rawPair.right)),
+  )
 
   const useTagArtist = isUsefulTagField(tagArtist, fileName)
   const useTagTitle = isUsefulTagField(tagTitle, fileName)

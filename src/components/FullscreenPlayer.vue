@@ -15,14 +15,6 @@
         @pointerdown="onFsPointerActivity"
       >
         <div class="fs-bg" :style="bgStyle"></div>
-        <div v-if="visualizerEnabled && !isMobileViewport" class="fs-spectrum">
-          <SpectrumVisualizer
-            mode="full"
-            :viz-style="visualizerStyle"
-            :active="showFullscreenPlayer && visualizerEnabled && !isMobileViewport"
-          />
-        </div>
-
         <div class="fs-top-left fs-chrome">
           <button
             class="fs-screen-full"
@@ -483,7 +475,7 @@ import {
   displayLyricLines, activeLyricIdx, hasWordLyrics, canShowWordLyrics,
   lyricDisplayMode, effectiveLyricDisplayMode, setLyricDisplayMode, refreshLyricsPreferWords,
   playQueue, currentQueueIndex, playMode, playModeLabel,
-  showFullscreenPlayer, visualizerEnabled, visualizerStyle, volume, isMuted, playerError,
+  showFullscreenPlayer, volume, isMuted, playerError,
   currentPlaySourceMetaLabel,
   togglePause, seekTo, previewSeek, commitSeek, setVolume, toggleMute, fmtTime, playNext, playPrev, togglePlayMode,
   closeFullscreenPlayer, showQueuePanel, playTrackAt, removeFromQueue, clearQueue,
@@ -508,7 +500,6 @@ import { openTagEditTrack } from '../utils/tagEdit.js'
 import { showTagEditModal } from '../stores/tagEditModal.js'
 import { isMobileUiContext } from '../utils/device.js'
 import { isAppIconUrl } from '../utils/appIcon.js'
-import SpectrumVisualizer from './SpectrumVisualizer.vue'
 import CoverArt from './CoverArt.vue'
 import PickPlaylistModal from './PickPlaylistModal.vue'
 import LyricPickModal from './LyricPickModal.vue'
@@ -1322,18 +1313,6 @@ watch(currentPlaying, () => {
   filter: blur(40px) saturate(1.2);
   opacity: 0.35;
   transform: scale(1.1);
-}
-.fs-spectrum {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: min(42vh, 360px);
-  opacity: 0.9;
-  mask-image: linear-gradient(to top, #000 40%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to top, #000 40%, transparent 100%);
-  pointer-events: none;
-  z-index: 1;
 }
 .fs-close {
   position: absolute;
@@ -2205,10 +2184,6 @@ watch(currentPlaying, () => {
   .fs-title { font-size: 20px; }
   .fs-lyric-line { font-size: 17px; padding: 8px 6px; }
   .fs-lyric-line.active { font-size: 20px; }
-  .fs-spectrum {
-    height: min(32vh, 260px);
-    opacity: 0.75;
-  }
 }
 
 @media (max-width: 860px) {
@@ -2259,9 +2234,6 @@ watch(currentPlaying, () => {
   }
   .fs-lyric-line { font-size: 15px; padding: 6px 4px; }
   .fs-lyric-line.active { font-size: 16px; }
-  .fs-spectrum {
-    display: none !important;
-  }
   .fs-controls {
     flex: 0 0 auto;
     z-index: 10;
@@ -2383,10 +2355,6 @@ watch(currentPlaying, () => {
   .fs-lyric-list {
     padding: 8vh 4px 10vh;
   }
-  .fs-spectrum {
-    height: min(22vh, 100px);
-    bottom: 56px;
-  }
   .fs-controls {
     position: absolute;
     left: 0;
@@ -2406,11 +2374,6 @@ watch(currentPlaying, () => {
     gap: 6px;
   }
   .fs-lyric-list { padding: 16vh 4px 14vh; }
-  .fs-spectrum {
-    height: min(12vh, 80px);
-    opacity: 0.32;
-    bottom: 64px;
-  }
 }
 
 .fullscreen-player.block-pointer {

@@ -32,17 +32,15 @@ test.after(() => {
   try { fs.rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
 })
 
-test('getAvatar fallback: no avatar returns platform logo', () => {
+test('getAvatar fallback: no avatar returns default headphones preset', () => {
   deleteUserAvatar(user.id)
   const data = resolveAvatarImageForUser('avatar_tester', { fallbackLogo: true })
   assert.ok(data?.buffer?.length)
+  assert.equal(data.mime, 'image/png')
+  // 默认应为耳机预设，而不是整站 logo（logo 多为橙底方块）
   const logo = readPlatformLogo()
-  // 有仓库 logo 时内容应一致；无 logo 时至少有兜底 PNG
   if (logo?.buffer?.length) {
-    assert.equal(data.mime, logo.mime)
-    assert.equal(Buffer.compare(data.buffer, logo.buffer), 0)
-  } else {
-    assert.equal(data.mime, 'image/png')
+    assert.notEqual(Buffer.compare(data.buffer, logo.buffer), 0)
   }
 })
 

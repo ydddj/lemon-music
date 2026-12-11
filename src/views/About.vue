@@ -44,7 +44,7 @@
       </div>
     </header>
 
-    <!-- 更新：版本 + 说明 + 加速保存到「下载目录/柠檬音乐更新」 -->
+    <!-- 更新：官方签名包 → 应用内静默下载安装 -->
     <section v-if="info?.updateAvailable" ref="updateCardEl" class="update-card card">
       <div class="update-head">
         <div class="update-head-text">
@@ -62,11 +62,11 @@
       <p v-if="!info.releaseNotes" class="update-notes-empty">暂无正文说明，可到 GitHub Release 查看。</p>
 
       <div v-if="info.installHints" class="update-install">
-        <div class="update-install-title">{{ canAutoUpdate ? '安装更新' : 'FPK 安装包' }}</div>
+        <div class="update-install-title">{{ canAutoUpdate ? '应用内静默更新' : '安装更新' }}</div>
         <template v-if="isAdminUser">
           <div v-if="canAutoUpdate" class="auto-update-box">
             <p class="fpk-mirror-hint">
-              点击右上角「立即更新」将自动选择 <strong>{{ hostArchLabel }}</strong> 安装包并加速下载，随后由飞牛应用中心完成安装与重启，无需手动导入。
+              官方签名包已支持应用内静默安装。点击「立即更新」将自动选择 <strong>{{ hostArchLabel }}</strong> 安装包、加速下载，并由飞牛应用中心完成覆盖安装与重启，无需再到下载目录手动导入。
             </p>
             <div v-if="autoUpdateVisible" class="fpk-progress-card">
               <div class="fpk-progress-head">
@@ -85,7 +85,7 @@
           </div>
           <template v-else>
             <p class="update-install-line auto-unavailable">
-              {{ info.autoUpdateDisabledReason || '当前无法应用内自动安装；请保存安装包后到应用中心手动安装。' }}
+              {{ info.autoUpdateDisabledReason || '当前无法应用内静默安装；可先保存安装包，再到应用中心手动安装。' }}
             </p>
             <div v-if="fpkAssets.length" class="fpk-actions">
               <template v-for="asset in fpkAssets" :key="asset.name">
@@ -93,7 +93,7 @@
                   type="button"
                   class="btn-primary btn-sm fpk-btn fpk-btn-strong"
                   :disabled="!!fpkDownloading[asset.name]"
-                  title="先测速国内加速节点，失败后回落 GitHub，保存到下载目录下的「柠檬音乐更新」"
+                  title="仅在无法静默安装时使用：加速保存到下载目录，再到应用中心手动安装"
                   @click="downloadFpkToNas(asset, true)"
                 >
                   {{ fpkDownloading[asset.name] === 'mirror' ? '加速保存中…' : `${asset.label} 加速保存` }}
@@ -103,7 +103,7 @@
                   type="button"
                   class="btn-primary btn-sm fpk-btn fpk-btn-strong"
                   :disabled="!!fpkDownloading[asset.name]"
-                  title="直连 GitHub 保存到下载目录下的「柠檬音乐更新」（需能访问 GitHub）"
+                  title="直连 GitHub 保存到下载目录（需能访问 GitHub）"
                   @click="downloadFpkToNas(asset, false)"
                 >
                   {{ fpkDownloading[asset.name] === 'direct' ? '保存中…' : `直连 ${asset.label}` }}
@@ -112,7 +112,7 @@
               </template>
             </div>
             <p v-if="fpkAssets.length" class="fpk-mirror-hint">
-              「加速保存」会先对各加速节点短测速再拉取，失败自动换源，最后回落 GitHub 直连；保存后可在飞牛应用中心「手动安装」直接选该文件夹。
+              这是静默安装不可用时的回退方式：「加速保存」会测速拉取到「下载目录/柠檬音乐更新」，再到飞牛应用中心「手动安装」选择该文件。
             </p>
             <p v-else class="update-install-line">
               暂未解析到 FPK 附件，请
@@ -148,9 +148,9 @@
           </template>
         </template>
         <p v-else class="update-install-line">
-          请联系管理员在「关于」页将 FPK 保存到下载目录，或
+          请联系管理员在「关于」页使用「立即更新」完成应用内静默安装，或
           <a :href="info.releaseUrl || REPO_URL" target="_blank" rel="noopener">打开 Release</a>
-          自行下载。
+          查看发布说明。
         </p>
       </div>
     </section>
@@ -454,11 +454,14 @@
       </div>
       <pre v-if="info.releaseNotes" class="notes-modal-body">{{ info.releaseNotes }}</pre>
       <p v-else class="notes-modal-empty">本次发布暂无更新说明，可直接更新。</p>
-      <p v-if="!canAutoUpdate" class="notes-modal-warn">
-        {{ info.autoUpdateDisabledReason || '当前无法应用内自动安装；请先保存安装包后到应用中心手动安装。' }}
+      <p v-if="canAutoUpdate" class="notes-modal-hint">
+        将静默下载并安装官方签名包，完成后自动重启，无需手动导入。
       </p>
       <p v-else-if="!info.fpkAssets?.length" class="notes-modal-warn">
-        该版本尚未上传 FPK 安装包，暂时无法自动更新，请稍后再试。
+        该版本尚未上传 FPK 安装包，暂时无法更新，请稍后再试。
+      </p>
+      <p v-else class="notes-modal-warn">
+        {{ info.autoUpdateDisabledReason || '当前无法应用内静默安装；可先保存安装包，再到应用中心手动安装。' }}
       </p>
       <div class="notes-modal-foot">
         <a :href="info.releaseUrl || REPO_URL" target="_blank" rel="noopener" class="btn-ghost btn-sm">打开 Release</a>
@@ -472,7 +475,7 @@
           {{ autoUpdateBusy ? '更新中…' : '立即更新' }}
         </button>
         <button v-else type="button" class="btn-primary btn-sm" @click="notesOpen = false">
-          去保存 FPK
+          查看回退安装
         </button>
       </div>
     </div>
@@ -592,7 +595,7 @@ const radioDocUrl = `${REPO_URL}/blob/main/docs/radio.md`
 const lemonApiDocsUrl = withBase('/api/docs')
 const openApiSpecUrl = withBase('/api/openapi.json')
 
-/** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落 */
+/** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落（站内图走 withBase，适配网关前缀） */
 const FALLBACK_QQ_GROUPS = [
   { label: '1群', id: '1126326017', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
   { label: '2群', id: '1104393408', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
@@ -601,11 +604,9 @@ const FALLBACK_QQ_GROUP_NAME = '飞牛柠檬🍋muisc'
 const TIP_QR_LIGHT = withBase('/tip-qr-light.png')
 const TIP_QR_DARK = withBase('/tip-qr-dark.png')
 
-function resolveAssetUrl(raw) {
-  const s = String(raw || '').trim()
-  if (!s) return ''
-  // 外链 / data / blob 原样；站内绝对路径挂上网关 base
-  return withBase(s)
+function resolveCommunityQrUrl(raw, groupId) {
+  const fallback = `/api/about/community-qr?v=${encodeURIComponent(groupId || '')}`
+  return withBase(String(raw || fallback).trim() || fallback)
 }
 
 const communityName = computed(() => String(info.value?.community?.groupName || FALLBACK_QQ_GROUP_NAME))
@@ -617,7 +618,7 @@ const qqGroups = computed(() => {
       .map((g, i) => ({
         label: String(g.label || `${i + 1}群`),
         id: String(g.id),
-        qrUrl: resolveAssetUrl(g.qrUrl || `/api/about/community-qr?v=${encodeURIComponent(g.id)}`),
+        qrUrl: resolveCommunityQrUrl(g.qrUrl, g.id),
         hasQr: Boolean(g.hasQr ?? true),
       }))
   }
@@ -627,7 +628,7 @@ const qqGroups = computed(() => {
     return [{
       label: 'QQ群',
       id: legacyId,
-      qrUrl: resolveAssetUrl(legacyQr || `/api/about/community-qr?v=${encodeURIComponent(legacyId)}`),
+      qrUrl: resolveCommunityQrUrl(legacyQr, legacyId),
       hasQr: true,
     }]
   }
@@ -742,9 +743,9 @@ const autoUpdateTitle = computed(() => {
   }
   if (job.status === 'downloading') {
     const arch = job.arch === 'arm' ? 'ARM' : job.arch === 'x86' ? 'x86' : ''
-    return `下载 ${arch} 安装包${job.mirror ? '（加速）' : ''}`
+    return `静默下载 ${arch} 安装包${job.mirror ? '（加速）' : ''}`
   }
-  if (job.status === 'installing') return job.installStep || '正在安装…'
+  if (job.status === 'installing') return job.installStep || '正在静默安装…'
   return ''
 })
 const autoUpdateMeta = computed(() => {
@@ -759,7 +760,7 @@ const autoUpdateMeta = computed(() => {
     return job.mirrorHost ? `${size} · ${job.mirrorHost}` : size
   }
   if (job.status === 'installing') {
-    return '应用会短暂停止，完成后自动恢复。超过约 3 分钟仍停在此，会自动报错；也可到飞牛应用中心手动安装 FPK。'
+    return '正在静默安装：应用会短暂停止，完成后自动恢复。若超过约 3 分钟仍停在此，可到飞牛应用中心查看任务。'
   }
   return job.fileName || ''
 })
@@ -1424,7 +1425,7 @@ function formatDate(iso) {
   line-height: 1.5;
 }
 
-/* ── 更新卡片（加速保存到下载目录/柠檬音乐更新） ── */
+/* ── 更新卡片（应用内静默下载安装；不可用时回退手动保存） ── */
 .update-card {
   display: flex;
   flex-direction: column;
@@ -1510,11 +1511,17 @@ function formatDate(iso) {
   font-size: 13px;
   color: var(--text-secondary);
 }
+.notes-modal-hint,
 .notes-modal-warn {
   margin: 0;
   padding: 0 16px 12px;
   font-size: 12px;
   line-height: 1.5;
+}
+.notes-modal-hint {
+  color: var(--text-secondary);
+}
+.notes-modal-warn {
   color: #f0a34a;
 }
 .notes-modal-foot {

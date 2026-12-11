@@ -37,13 +37,15 @@ export function mirrorUrlForHost(host, githubUrl) {
 }
 
 /**
- * 加速候选：代理节点 → 可选 jsDelivr（仅 raw 路径可转）→ 直连兜底
+ * 加速候选：代理节点 → 可选 jsDelivr（仅 raw 路径可转）→ 直连兜底。
+ * 非 GitHub 源站链接不套加速器，原样返回，避免把任意 CDN/对象存储地址喂给 gh-proxy。
  * @param {string} githubUrl raw / api / github 直链
  * @param {{ jsdelivr?: string[] }} [opts]
  */
 export function buildGithubAccelerateUrls(githubUrl, opts = {}) {
   const origin = String(githubUrl || '').trim()
   if (!origin) return []
+  if (!isGithubOriginUrl(origin)) return [origin]
   const list = []
   for (const host of GITHUB_PROXY_HOSTS) {
     list.push(mirrorUrlForHost(host, origin))

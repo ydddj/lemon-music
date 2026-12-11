@@ -1,7 +1,7 @@
 import { Router } from 'express'
-import fs from 'fs'
 import path from 'path'
 import { requirePluginCapability } from '../plugin/guards.js'
+import { sendFileStream } from '../utils/safeFileStream.js'
 import {
   listFeeds,
   getFeed,
@@ -189,9 +189,11 @@ podcastRouter.get('/:id/cover', (req, res) => {
       : ext === '.webp' ? 'image/webp'
         : ext === '.gif' ? 'image/gif'
           : 'image/jpeg'
-    res.setHeader('Cache-Control', 'public, max-age=86400')
-    res.type(type)
-    fs.createReadStream(fp).pipe(res)
+    sendFileStream(req, res, fp, {
+      contentType: type,
+      cacheControl: 'public, max-age=86400',
+      acceptRanges: false,
+    })
   } catch (e) {
     res.status(500).json({ error: e.message })
   }

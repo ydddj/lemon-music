@@ -21,7 +21,8 @@ import { radioRouter } from './radio.js'
 import { dlnaRouter } from './dlna.js'
 import { pluginsRouter, sendPluginAsset } from './plugins.js'
 import { openApiPublicRouter } from './openApi.js'
-import { requireAuth } from '../middleware/auth.js'
+import { requireAuth, requireStreamAuth } from '../middleware/auth.js'
+import { isTicketEligibleRequest } from '../utils/streamTicket.js'
 import { featureUsageMiddleware } from '../utils/featureUsage.js'
 
 export const apiRouter = Router()
@@ -35,7 +36,13 @@ apiRouter.use('/health', healthRouter)
 // 插件前端 ES module / CSS：浏览器 dynamic import 不带 Authorization，须在鉴权前放行
 apiRouter.get('/plugins/assets/:pluginId/*relPath', sendPluginAsset)
 
-apiRouter.use(requireAuth)
+// 媒体票据仅限明确的媒体播放/封面/代理 GET/HEAD 路由；其余业务与管理接口一律强制会话鉴权
+apiRouter.use((req, res, next) => {
+  if (isTicketEligibleRequest(req)) {
+    return requireStreamAuth(req, res, next)
+  }
+  return requireAuth(req, res, next)
+})
 apiRouter.use(featureUsageMiddleware)
 
 apiRouter.use('/settings', settingsRouter)

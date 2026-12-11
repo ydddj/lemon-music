@@ -3,20 +3,30 @@
  *
  * 权限门控：
  * - library.read     -> checkTrackExistsInLibrary(userId, { name, singer, album })
+ * - library.read     -> probeAudioFile(userId, filePath)
+ * - library.write    -> writeAudioTags(userId, filePath, meta, opts)
  * - download.enqueue -> enqueueDownload(userId, track, opts)
  */
 
+import fs from 'fs'
 import path from 'path'
 import { hasCapability } from './capabilityRegistry.js'
 import { findUserById } from '../utils/auth.js'
 import { getMergedSettings } from '../utils/userSettings.js'
-import { findExistingSameNameFiles } from '../utils/downloadExist.js'
+import {
+  evaluateVerifiedQualityFloor,
+  findExistingSameNameFiles,
+  normalizeQualityFloor,
+  pickBestExistingFile,
+  probeLocalFileQualityFromFd,
+} from '../utils/downloadExist.js'
 import {
   isDownloadAllowedForUser,
   downloadForbiddenPayload,
 } from '../utils/downloadPermission.js'
 import {
   getDownloadSavePath,
+  getUserAccessibleRoots,
   isAllowedMediaPath,
   mapToContainerPath,
   resolveDownloadSavePath,
@@ -26,6 +36,7 @@ import { sanitizePathSegment } from '../utils/downloadPath.js'
 import { hasActiveSource } from '../sourceManager.js'
 import { getStoredActiveSourceIds } from '../utils/activeSources.js'
 import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
+import { assertWriteTargetBinding, captureFileIdentity, writeMeta } from '../meta.js'
 
 function permissionError(permission) {
   return Object.assign(new Error(`缺少权限：${permission}`), {
@@ -112,12 +123,84 @@ function assertDownloadPathBoundary(userId, track = {}, opts = {}) {
   }
 }
 
-function checkExistsForUser(userId, query = {}) {
+const LOSSLESS_EXTS = new Set(['flac', 'wav', 'ape', 'aiff', 'aif', 'alac', 'dsf', 'dff'])
+const MAX_PROBED_EXISTING_FILES = 20
+const MAX_MATCHED_FILES_RETURNED = 5
+
+function resolveFileFormatExt(file) {
+  const fromFormat = String(file?.format || '').trim().toLowerCase().replace(/^\./, '')
+  if (fromFormat) return fromFormat
+  return path.extname(String(file?.filePath || file?.fileName || '')).slice(1).toLowerCase()
+}
+
+function prioritizeFilesForProbe(files = []) {
+  if (files.length <= MAX_PROBED_EXISTING_FILES) return files
+  const ranked = files.map((fp, idx) => {
+    const ext = path.extname(String(fp || '')).slice(1).toLowerCase()
+    const priority = LOSSLESS_EXTS.has(ext) ? 0 : 1
+    return { fp, idx, priority }
+  })
+  ranked.sort((a, b) => (a.priority - b.priority) || (a.idx - b.idx))
+  return ranked.slice(0, MAX_PROBED_EXISTING_FILES).map((item) => item.fp)
+}
+
+function formatBestFilePayload(file) {
+  if (!file) return null
+  return {
+    filePath: file.filePath,
+    fileName: file.fileName,
+    quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
+    verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
+    qualityVerified: Boolean(file.qualityVerified),
+    isLossless: Boolean(file.isVerifiedLossless ?? file.isLossless),
+    label: file.label || '未知音质',
+    bitrate: Number(file.bitrate) || 0,
+    sampleRate: Number(file.sampleRate) || 0,
+    bitsPerSample: Number(file.bitsPerSample) || 0,
+    codec: String(file.codec || '').trim(),
+    format: resolveFileFormatExt(file),
+    size: Number(file.size) || 0,
+  }
+}
+
+function formatMatchedFilePayload(file) {
+  return {
+    filePath: file.filePath,
+    fileName: file.fileName,
+    quality: String(file.verifiedQuality || file.quality || '').trim().toLowerCase(),
+    verifiedQuality: String(file.verifiedQuality || '').trim().toLowerCase(),
+    qualityVerified: Boolean(file.qualityVerified),
+    isLossless: Boolean(file.isVerifiedLossless ?? file.isLossless),
+    label: file.label || '未知音质',
+    format: resolveFileFormatExt(file),
+    size: Number(file.size) || 0,
+  }
+}
+
+async function checkExistsForUser(userId, query = {}) {
   const name = String(query?.name || query?.title || '').trim()
   const singer = String(query?.singer || query?.artist || '').trim()
   const album = String(query?.album || '').trim()
+  const normalizedFloor = normalizeQualityFloor(query?.qualityFloor)
+  const wantQuality = Boolean(query?.includeQuality) || Boolean(normalizedFloor)
+
   if (!name) {
-    return { exists: false, count: 0, files: [] }
+    if (!wantQuality) {
+      return { exists: false, count: 0, files: [] }
+    }
+    return {
+      exists: false,
+      count: 0,
+      files: [],
+      bestFile: null,
+      bestQuality: '',
+      isLossless: false,
+      qualityVerified: false,
+      verifiedQuality: '',
+      meetsQualityFloor: normalizedFloor ? false : null,
+      qualityMatchStatus: null,
+      matchedFiles: [],
+    }
   }
 
   const settings = getMergedSettings(userId)
@@ -133,29 +216,306 @@ function checkExistsForUser(userId, query = {}) {
     __savePath: saveInfo?.savePath || getDownloadSavePath(userId),
   })
   const files = rawFiles.filter((fp) => isAllowedMediaPath(fp, { userId }))
-  return {
+  const baseResult = {
     exists: files.length > 0,
     count: files.length,
     files,
+  }
+
+  if (!wantQuality) {
+    return baseResult
+  }
+
+  if (!files.length) {
+    return {
+      ...baseResult,
+      bestFile: null,
+      bestQuality: '',
+      isLossless: false,
+      qualityVerified: false,
+      verifiedQuality: '',
+      meetsQualityFloor: normalizedFloor ? false : null,
+      qualityMatchStatus: null,
+      matchedFiles: [],
+    }
+  }
+
+  const picked = await pickBestExistingFile(prioritizeFilesForProbe(files), {
+    qualityFloor: normalizedFloor,
+  })
+  const bestRaw = picked?.best || null
+  const floorEval = evaluateVerifiedQualityFloor(bestRaw, normalizedFloor)
+  const bestFile = formatBestFilePayload(bestRaw)
+  const matchedFiles = (picked?.all || [])
+    .slice(0, MAX_MATCHED_FILES_RETURNED)
+    .map(formatMatchedFilePayload)
+
+  return {
+    ...baseResult,
+    bestFile,
+    bestQuality: floorEval.verifiedQuality || bestFile?.quality || '',
+    isLossless: floorEval.isLossless,
+    qualityVerified: floorEval.qualityVerified,
+    verifiedQuality: floorEval.verifiedQuality,
+    meetsQualityFloor: floorEval.meetsQualityFloor,
+    qualityMatchStatus: floorEval.qualityMatchStatus,
+    matchedFiles,
+  }
+}
+
+function pathForbiddenError(message = '无权访问该路径或文件不可用') {
+  return Object.assign(new Error(message), { code: 'PATH_FORBIDDEN' })
+}
+
+function fileChangedToctouError(message = '目标文件在探测期间已变更（FILE_CHANGED_TOCTOU）') {
+  return Object.assign(new Error(message), { code: 'FILE_CHANGED_TOCTOU' })
+}
+
+function resolveAuthorizedFileForUser(userId, rawFilePath, { allowedRoots } = {}) {
+  const input = typeof rawFilePath === 'string' ? rawFilePath.trim() : ''
+  if (!input || input.includes('\0')) {
+    throw pathForbiddenError()
+  }
+
+  const mapped = mapToContainerPath(input) || input
+  const allowedMapped = isAllowedMediaPath(mapped, { userId })
+  const allowedRaw = allowedMapped ? false : isAllowedMediaPath(input, { userId })
+  if (!allowedMapped && !allowedRaw) {
+    throw pathForbiddenError()
+  }
+
+  const candidate = allowedMapped ? path.resolve(mapped) : path.resolve(input)
+  let realTarget = ''
+  try {
+    realTarget = fs.realpathSync(candidate)
+  } catch {
+    throw pathForbiddenError()
+  }
+
+  const userRoots = getUserAccessibleRoots(userId)
+    .map((r) => {
+      try { return fs.realpathSync(mapToContainerPath(r) || r) } catch { return '' }
+    })
+    .filter(Boolean)
+  if (!userRoots.length || !userRoots.some((root) => isPathInsideDir(realTarget, root))) {
+    throw pathForbiddenError()
+  }
+
+  let effectiveRoots = userRoots
+  if (allowedRoots !== undefined && allowedRoots !== null) {
+    if (!Array.isArray(allowedRoots) || !allowedRoots.length) {
+      throw pathForbiddenError()
+    }
+    const narrowed = []
+    for (const rawRoot of allowedRoots) {
+      const s = typeof rawRoot === 'string' ? rawRoot.trim() : ''
+      if (!s || s.includes('\0')) throw pathForbiddenError()
+      let realRoot = ''
+      try {
+        realRoot = fs.realpathSync(mapToContainerPath(s) || s)
+      } catch {
+        throw pathForbiddenError()
+      }
+      // 插件传入的 allowedRoots 只允许在用户授权根目录之内收窄，严禁越权放宽
+      if (!userRoots.some((ur) => isPathInsideDir(realRoot, ur))) {
+        throw pathForbiddenError()
+      }
+      narrowed.push(realRoot)
+    }
+    if (!narrowed.length || !narrowed.some((root) => isPathInsideDir(realTarget, root))) {
+      throw pathForbiddenError()
+    }
+    effectiveRoots = narrowed
+  }
+
+  return {
+    targetPath: candidate,
+    effectiveRoots,
   }
 }
 
 /**
  * 构建绑定了权限集的受控服务对象，挂载于 activate(api) 的 api.services。
- * @param {{ pluginId: string, permissions: Set<string>|string[], enqueueImpl?: Function }} params
+ * @param {{ pluginId: string, permissions: Set<string>|string[], enqueueImpl?: Function, probeFileImpl?: Function }} params
  */
-export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}) {
+export function createPluginServices({ pluginId, permissions, enqueueImpl, probeFileImpl } = {}) {
   const id = String(pluginId || '').trim()
   const permSet = permissions instanceof Set
     ? permissions
     : new Set(Array.isArray(permissions) ? permissions.map(String) : [])
+  const runProbeFile = typeof probeFileImpl === 'function'
+    ? probeFileImpl
+    : ({ fd, filePath: realTarget, size }) => probeLocalFileQualityFromFd(fd, realTarget, { size })
 
-  async function checkTrackExistsInLibrary(userId, { name = '', singer = '', album = '' } = {}) {
+  async function checkTrackExistsInLibrary(userId, query = {}) {
     if (!permSet.has('library.read')) {
       throw permissionError('library.read')
     }
     const user = requireValidUser(userId)
-    return checkExistsForUser(user.id, { name, singer, album })
+    return checkExistsForUser(user.id, query)
+  }
+
+  /**
+   * 受控音频实测音质与时长探测（LS-R1-P1-5 / LH15-R1-P1-2）：
+   * - 要求 library.read 权限；
+   * - 严格复核 isAllowedMediaPath 与用户/管理员授权根目录，绝不泄露越界路径；
+   * - 探测全程绑定只读文件句柄防 inode 复用，并在返回前再次复核 allowedRoots、非软链 lstat 与完整文件身份，
+   *   文件若在探测期间变更则 fail-closed 抛 FILE_CHANGED_TOCTOU（软链或逃逸抛 PATH_FORBIDDEN）。
+   */
+  async function probeAudioFile(userId, filePath, opts = {}) {
+    if (!permSet.has('library.read')) {
+      throw permissionError('library.read')
+    }
+    const user = requireValidUser(userId)
+    const { targetPath, effectiveRoots } = resolveAuthorizedFileForUser(user.id, filePath, {
+      allowedRoots: opts?.allowedRoots,
+    })
+
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    let fd = null
+    try {
+      try {
+        fd = fs.openSync(targetPath, openFlags)
+      } catch {
+        throw pathForbiddenError()
+      }
+
+      const preBinding = assertWriteTargetBinding(targetPath, {
+        allowedRoots: effectiveRoots,
+        rejectSymlink: true,
+      })
+      const preLstat = fs.lstatSync(targetPath, { bigint: true })
+      const preFstat = fs.fstatSync(fd, { bigint: true })
+      if (preLstat.isSymbolicLink() || !preLstat.isFile() || !preFstat.isFile()) {
+        throw pathForbiddenError('拒绝探测符号链接或非普通文件')
+      }
+      if (
+        preLstat.dev !== preFstat.dev
+        || preLstat.ino !== preFstat.ino
+        || preLstat.size !== preFstat.size
+        || preLstat.mtimeNs !== preFstat.mtimeNs
+        || preLstat.ctimeNs !== preFstat.ctimeNs
+      ) {
+        throw fileChangedToctouError()
+      }
+
+      const identity = {
+        dev: Number(preFstat.dev),
+        ino: Number(preFstat.ino),
+        size: Number(preFstat.size),
+        mtimeMs: Number(preBinding.mtimeMs),
+      }
+
+      const probed = await runProbeFile({
+        fd,
+        filePath: preBinding.realTarget,
+        targetPath,
+        size: identity.size,
+      })
+
+      // 探测完成后、返回结果前强复核：根目录 / 非软链 / 真实路径 / 句柄与路径纳秒级身份完全一致
+      const postBinding = assertWriteTargetBinding(targetPath, {
+        allowedRoots: effectiveRoots,
+        expectedIdentity: identity,
+        rejectSymlink: true,
+      })
+      if (
+        postBinding.realParent !== preBinding.realParent
+        || postBinding.realTarget !== preBinding.realTarget
+      ) {
+        throw fileChangedToctouError()
+      }
+      const postLstat = fs.lstatSync(targetPath, { bigint: true })
+      const postFstat = fs.fstatSync(fd, { bigint: true })
+      if (
+        postLstat.isSymbolicLink()
+        || !postLstat.isFile()
+        || postLstat.dev !== preFstat.dev
+        || postLstat.ino !== preFstat.ino
+        || postLstat.size !== preFstat.size
+        || postLstat.mtimeNs !== preFstat.mtimeNs
+        || postLstat.ctimeNs !== preFstat.ctimeNs
+        || postFstat.size !== preFstat.size
+        || postFstat.mtimeNs !== preFstat.mtimeNs
+        || postFstat.ctimeNs !== preFstat.ctimeNs
+      ) {
+        throw fileChangedToctouError()
+      }
+      if (Number.isFinite(Number(probed?.size)) && Number(probed.size) > 0 && Number(probed.size) !== identity.size) {
+        throw fileChangedToctouError()
+      }
+
+      return {
+        filePath: targetPath,
+        fileName: path.basename(targetPath),
+        codec: probed.codec,
+        container: probed.container,
+        format: probed.format,
+        sampleRate: probed.sampleRate,
+        bitsPerSample: probed.bitsPerSample,
+        bitrate: probed.bitrate,
+        duration: probed.duration,
+        lossless: probed.lossless,
+        isVerifiedLossless: Boolean(probed.isVerifiedLossless),
+        isLossless: Boolean(probed.isVerifiedLossless),
+        qualityVerified: Boolean(probed.qualityVerified),
+        verifiedQuality: probed.verifiedQuality,
+        quality: probed.quality,
+        label: probed.label,
+        probeOk: Boolean(probed.probeOk),
+        size: identity.size,
+        isSymlink: false,
+        identity,
+      }
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd) } catch {}
+      }
+    }
+  }
+
+  /**
+   * 受控音频内嵌标签写入（LS-R1-P1-3 / LS-R1-P2-4）：
+   * - 要求 library.write 权限；
+   * - 写入前与原子替换提交点双复核：非符号链接、realpath 落于有效允许根目录、文件身份与 expectedIdentity 一致；
+   * - WAV 写入默认 requireVerifiedWavRead: true（损坏/残缺 WAV 拒写），且增量保留未知 ID3 帧。
+   */
+  async function writeAudioTags(userId, filePath, meta, opts = {}) {
+    if (!permSet.has('library.write')) {
+      throw permissionError('library.write')
+    }
+    const user = requireValidUser(userId)
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      throw Object.assign(new Error('缺少有效的标签对象'), { code: 'INVALID_META' })
+    }
+    const { targetPath, effectiveRoots } = resolveAuthorizedFileForUser(user.id, filePath, {
+      allowedRoots: opts?.allowedRoots,
+    })
+
+    let lst
+    try {
+      lst = fs.lstatSync(targetPath)
+    } catch {
+      throw pathForbiddenError()
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw pathForbiddenError('拒绝写入符号链接或非普通文件')
+    }
+
+    const ext = path.extname(targetPath).toLowerCase()
+    await writeMeta(targetPath, ext, meta, {
+      writeExternalLrc: opts?.writeExternalLrc === true,
+      expectedIdentity: opts?.expectedIdentity,
+      allowedRoots: effectiveRoots,
+      requireVerifiedWavRead: opts?.requireVerifiedWavRead !== false,
+      rejectSymlink: true,
+    })
+
+    return {
+      ok: true,
+      filePath: targetPath,
+      identity: captureFileIdentity(targetPath),
+    }
   }
 
   async function enqueueDownload(userId, track, opts = {}) {
@@ -199,26 +559,68 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
 
     const { saveInfo, safeListName } = assertDownloadPathBoundary(user.id, track, opts)
 
+    const rawQualityFloor = String(opts?.qualityFloor || track.qualityFloor || '').trim()
+    const normalizedFloor = normalizeQualityFloor(rawQualityFloor)
+    const upgradeBelowFloor = Boolean(opts?.skipOnlyIfMeetsFloor && normalizedFloor)
+    let existingBelowFloorInfo = null
+
     if (opts?.skipIfExists) {
-      const check = checkExistsForUser(user.id, {
+      const wantFloorCheck = upgradeBelowFloor
+      const check = await checkExistsForUser(user.id, {
         name,
         singer: track.singer || track.artist || '',
         album: track.album || '',
+        includeQuality: wantFloorCheck,
+        qualityFloor: wantFloorCheck ? normalizedFloor : '',
       })
       if (check.exists) {
-        return {
-          ok: true,
-          added: [],
-          skipped: 1,
-          reason: 'already_exists',
-          existingFiles: check.files,
-          pathPolicy: saveInfo.pathPolicy,
-          pathMode: saveInfo.mode,
+        const verifiedBestPath = wantFloorCheck && check.meetsQualityFloor === true
+          ? String(check.bestFile?.filePath || '').trim()
+          : ''
+        if (!wantFloorCheck || (check.meetsQualityFloor === true && Boolean(verifiedBestPath))) {
+          return {
+            ok: true,
+            added: [],
+            skipped: 1,
+            reason: 'already_exists',
+            existingFiles: check.files,
+            ...(wantFloorCheck ? {
+              bestFile: check.bestFile || null,
+              existingBestFilePath: verifiedBestPath,
+              existingBestQuality: check.verifiedQuality || check.bestQuality || '',
+              verifiedQuality: check.verifiedQuality || '',
+              qualityVerified: Boolean(check.qualityVerified),
+              qualityMatchStatus: check.qualityMatchStatus || null,
+              meetsQualityFloor: true,
+            } : {}),
+            pathPolicy: saveInfo.pathPolicy,
+            pathMode: saveInfo.mode,
+          }
+        }
+        existingBelowFloorInfo = {
+          existingBelowFloor: true,
+          existingBestQuality: check.verifiedQuality || check.bestQuality || '',
+          existingQualityVerified: check.qualityVerified,
+          existingQualityMatchStatus: check.qualityMatchStatus,
         }
       }
     }
 
     const quality = String(opts?.quality || track.quality || '320k').trim() || '320k'
+    const rawDuration = track.duration
+    const resolvedDuration = (
+      rawDuration !== undefined
+      && rawDuration !== null
+      && rawDuration !== ''
+      && rawDuration !== 0
+      && rawDuration !== '0'
+    )
+      ? rawDuration
+      : ''
+    const rawDurationMs = Number(track.durationMs)
+    const resolvedDurationMs = Number.isFinite(rawDurationMs) && rawDurationMs > 0
+      ? Math.round(rawDurationMs)
+      : 0
     const cleanTask = {
       name,
       singer: String(track.singer || track.artist || '').trim(),
@@ -226,11 +628,13 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       source,
       album: String(track.album || '').trim(),
       interval: String(track.interval || '').trim(),
-      duration: track.duration || '',
+      duration: resolvedDuration,
+      durationMs: resolvedDurationMs,
       quality,
       preferredQuality: String(opts?.preferredQuality || track.preferredQuality || quality).trim() || quality,
       qualityPolicy: String(opts?.qualityPolicy || track.qualityPolicy || '').trim(),
-      qualityFloor: String(opts?.qualityFloor || track.qualityFloor || '').trim(),
+      qualityFloor: normalizedFloor || rawQualityFloor.toLowerCase(),
+      upgradeBelowFloor,
       autoCascade: Boolean(opts?.autoCascade ?? track.autoCascade),
       deferExistAsk: Boolean(opts?.deferExistAsk ?? track.deferExistAsk ?? true),
       songId: track.songId || track.id || '',
@@ -274,6 +678,7 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
       ok: true,
       added,
       skipped,
+      ...(existingBelowFloorInfo || {}),
       pathPolicy: saveInfo.pathPolicy,
       pathMode: saveInfo.mode,
     }
@@ -281,6 +686,8 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl } = {}
 
   return Object.freeze({
     checkTrackExistsInLibrary,
+    probeAudioFile,
+    writeAudioTags,
     enqueueDownload,
   })
 }

@@ -82,6 +82,16 @@ const props = defineProps({
   /** localStorage 分桶 key，空则不启用历史 */
   historyKey: { type: String, default: '' },
   maxHistory: { type: Number, default: 12 },
+  /**
+   * 合并此前误按后缀分桶的历史（如 online:tx / online:kg）。
+   * 在线搜索应传 `lemon-search-history:online:`。
+   */
+  historyMergePrefix: { type: String, default: '' },
+  /**
+   * 为 true 时输入框有内容也展示全部历史（在线跨平台共享）；
+   * 默认 false：按当前输入做包含过滤（自动完成）。
+   */
+  historyShowAll: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['update:modelValue', 'enter', 'clear', 'select', 'focus', 'blur'])
@@ -91,7 +101,10 @@ const focused = ref(false)
 const historyTick = ref(0)
 const historyApi = computed(() => (
   props.historyKey
-    ? useSearchHistory(props.historyKey, { max: props.maxHistory })
+    ? useSearchHistory(props.historyKey, {
+      max: props.maxHistory,
+      mergeKeyPrefix: props.historyMergePrefix,
+    })
     : null
 ))
 
@@ -101,8 +114,9 @@ const historyItems = computed(() => {
 })
 
 const visibleHistory = computed(() => {
-  const q = String(props.modelValue || '').trim().toLowerCase()
   const all = historyItems.value
+  if (props.historyShowAll) return all
+  const q = String(props.modelValue || '').trim().toLowerCase()
   if (!q) return all
   return all.filter((item) => item.toLowerCase().includes(q))
 })

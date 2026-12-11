@@ -5,7 +5,7 @@ import {
   getActiveSources,
   hasPluginSource,
 } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from './activeSources.js'
+import { getStoredActiveSourceIds, getUserSourcePolicy } from './activeSources.js'
 import { getEnabledPlatforms, isSourcePlatformEnabled } from './enabledPlatforms.js'
 import { platformDisplayName } from './platformCatalog.js'
 
@@ -57,6 +57,9 @@ function canShowInSearchTabs(key, info, allowedIds) {
 
 /** 按用户平台开关裁剪合并后的音源能力 */
 export function getMergedSourcesForUser(userId, allowedSourceIds = null) {
+  if (userId && getUserSourcePolicy(userId) === 'disabled') {
+    return {}
+  }
   const allow = Array.isArray(allowedSourceIds)
     ? new Set(allowedSourceIds.map(String))
     : null
@@ -90,6 +93,9 @@ export function getMergedSourcesForUser(userId, allowedSourceIds = null) {
 
 /** 搜索/发现/歌单页展示的平台：按当前用户已激活音源 + 各音源平台开关过滤 */
 export function getDisplaySources(userId = null) {
+  if (userId && getUserSourcePolicy(userId) === 'disabled') {
+    return {}
+  }
   const allowedIds = userId ? getStoredActiveSourceIds(userId) : null
   let base
 

@@ -557,7 +557,7 @@ export function syncNativeDesktopProtocol(_protocol) {
           item.protocol = ''
           changed = true
         }
-        // 飞牛原生：统一网关 + type=url（手机 App / 桌面经 /app/lemon-music 打开；直连端口留给 Subsonic）
+        // 飞牛原生：统一网关（对齐 1.2.21，公网无需开应用端口）+ type=url 浏览器打开（非 iframe 窗口）
         if (native) {
           if (item.type !== 'url') {
             item.type = 'url'

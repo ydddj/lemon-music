@@ -19,7 +19,6 @@ import CoverArt from '../components/CoverArt.vue'
 import ListPager from '../components/ListPager.vue'
 import { apiRequest } from '../api.js'
 import { pauseLocalPlayback } from '../stores/player.js'
-import { getToken } from '../utils/auth.js'
 import { withBase } from '../utils/appBase.js'
 
 const props = defineProps({
@@ -34,14 +33,15 @@ const router = useRouter()
 const PageComp = shallowRef(null)
 const loadError = shallowRef('')
 let styleEl = null
+let loadSeq = 0
+let unmounted = false
 
 const assetBase = computed(() => withBase(`/api/plugins/assets/${encodeURIComponent(props.pluginId)}/`))
 
 function assetUrl(rel) {
   const clean = String(rel || '').replace(/^\/+/, '')
+  // 仅缓存破坏；会话令牌走 cookie / Authorization，不再拼进查询串
   const qs = new URLSearchParams({ t: String(Date.now()) })
-  const token = getToken()
-  if (token) qs.set('token', token)
   return `${assetBase.value}${clean}?${qs.toString()}`
 }
 
@@ -58,12 +58,14 @@ function ensureStyles() {
 }
 
 async function loadPage() {
+  const seq = ++loadSeq
   loadError.value = ''
   PageComp.value = null
   try {
     ensureStyles()
     const url = assetUrl(props.entry)
     const mod = await import(/* @vite-ignore */ url)
+    if (unmounted || seq !== loadSeq) return
     if (typeof mod.definePage !== 'function') {
       throw new Error('插件页面未导出 definePage')
     }
@@ -78,20 +80,22 @@ async function loadPage() {
       ListPager,
       pauseLocalPlayback,
       compile,
-      withBase,
-      getToken,
     })
+    if (unmounted || seq !== loadSeq) return
     PageComp.value = page
   } catch (e) {
+    if (unmounted || seq !== loadSeq) return
     loadError.value = e?.message || '加载插件页面失败'
   }
 }
 
-watch(() => [props.pluginId, props.entry, route.fullPath], () => {
+watch(() => [props.pluginId, props.entry], () => {
   loadPage()
 }, { immediate: true })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  loadSeq += 1
   if (styleEl?.parentNode) styleEl.parentNode.removeChild(styleEl)
   styleEl = null
 })
