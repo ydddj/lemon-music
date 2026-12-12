@@ -178,72 +178,8 @@
           <ul class="subsonic-auth-ways">
             <li><strong>密码</strong>：用户名 + 登录密码（或连接密码）</li>
             <li><strong>Token</strong>：须先设连接密码，客户端用其计算 t/s</li>
-            <li><strong>API Key</strong>：只填下方 Key（OpenSubsonic，勿与前两种混用）</li>
+            <li><strong>API Key</strong>：只填下方 Key（OpenSubsonic；可顺带用户名，勿再填密码/Token）</li>
           </ul>
-
-          <div class="account-block subsonic-amcfy-block">
-            <div class="account-block-title">连接箭头音乐</div>
-            <p class="account-block-desc">
-              箭头深链一次只收一条。请按需分别打开或复制：新增平台、歌词、封面、头像、简介。
-              需在已安装箭头的设备上打开；电脑浏览器通常无法直接唤起，点「打开」会同时复制深链，可粘贴到手机。
-              深链含主 API Key，勿转发。
-            </p>
-            <div class="account-actions">
-              <a
-                class="btn-primary btn-sm"
-                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
-                :href="amcfyDeepLinkDisabled ? undefined : amcfyAddPlatformHref"
-                target="_top"
-                rel="noopener noreferrer"
-                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
-                @click="onOpenAmcfyAddPlatform"
-              >
-                打开：新增平台
-              </a>
-              <button class="btn-ghost btn-sm" type="button" :disabled="amcfyDeepLinkDisabled" @click="copyAmcfyAddPlatformLink">
-                复制：新增平台
-              </button>
-            </div>
-            <div class="account-actions subsonic-amcfy-media-actions">
-              <a
-                class="btn-ghost btn-sm"
-                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
-                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.lyric"
-                target="_top"
-                rel="noopener noreferrer"
-                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
-                @click="onOpenAmcfyMediaDeepLink($event, 'lyric')"
-              >打开：歌词</a>
-              <a
-                class="btn-ghost btn-sm"
-                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
-                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.cover"
-                target="_top"
-                rel="noopener noreferrer"
-                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
-                @click="onOpenAmcfyMediaDeepLink($event, 'cover')"
-              >打开：封面</a>
-              <a
-                class="btn-ghost btn-sm"
-                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
-                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.avatar"
-                target="_top"
-                rel="noopener noreferrer"
-                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
-                @click="onOpenAmcfyMediaDeepLink($event, 'avatar')"
-              >打开：头像</a>
-              <a
-                class="btn-ghost btn-sm"
-                :class="{ 'is-disabled': amcfyDeepLinkDisabled }"
-                :href="amcfyDeepLinkDisabled ? undefined : amcfyMediaHrefs.info"
-                target="_top"
-                rel="noopener noreferrer"
-                :aria-disabled="amcfyDeepLinkDisabled ? 'true' : 'false'"
-                @click="onOpenAmcfyMediaDeepLink($event, 'info')"
-              >打开：简介</a>
-              <button class="btn-ghost btn-sm" type="button" :disabled="amcfyDeepLinkDisabled" @click="copyAmcfyMediaDeepLinks">复制四类媒体深链</button>
-            </div>
-          </div>
 
           <div class="subsonic-layout subsonic-layout-3">
             <div class="account-block">
@@ -261,10 +197,13 @@
                 <input :value="subsonicInfo.username" readonly @focus="$event.target.select()" />
               </label>
               <p class="account-block-desc">
+                服务根地址与深链按<strong>你当前打开本页的地址</strong>生成（公网即公网，局域网即局域网）。
                 服务器栏填服务根地址即可；仅当客户端要求填完整 REST 地址时才用带 <code>/rest</code> 的地址。
+                <template v-if="subsonicInfo.lanServerUrl && subsonicInfo.lanServerUrl !== subsonicInfo.serverUrl">
+                  同局域网也可使用：<code>{{ subsonicInfo.lanServerUrl }}</code>。
+                </template>
                 <template v-if="subsonicInfo.native">
-                  飞牛桌面/App 经统一网关在系统浏览器打开本应用；Amcfy 等用上面的 <code>IP:端口</code>。
-                  若第三方连不上，到飞牛「控制面板 → 防火墙」放行 TCP {{ subsonicInfo.port || 7983 }}。
+                  飞牛桌面经统一网关打开时，第三方需能直连应用端口；连不上请到飞牛「控制面板 → 防火墙」放行 TCP {{ subsonicInfo.port || 7983 }}。
                 </template>
               </p>
             </div>
@@ -1004,131 +943,132 @@
 
       <!-- 音源管理 -->
       <div v-if="activeTab === 'source'" class="panel-body">
-        <p v-if="isAdminUser" class="source-tip">支持同时激活多个音源。列表按「已激活」优先排列，未激活卡片会灰度显示。同平台取链会按监测耗时择优（更快优先，如 0.2s &gt; 1.2s &gt; 3s）。试听过多或监测连续失败时，会自动关闭该平台解析。</p>
-        <p v-else class="source-tip">音源脚本由管理员导入。默认动态跟随管理员设置的全员默认激活源；你也可手动激活/停用切为个人自定义。同平台取链按监测耗时择优。</p>
+        <div class="source-settings-stack">
+          <p v-if="isAdminUser" class="source-tip">可同时激活多个音源；列表已激活优先。同平台取链按监测耗时择优；试听过多或连续失败会自动关闭该平台解析。</p>
+          <p v-else class="source-tip">音源由管理员导入。默认跟随全员默认激活源，手动启停后切为个人自定义；同平台取链按监测耗时择优。</p>
 
-        <!-- 当前账号音源模式状态条 -->
-        <div class="source-policy-banner" :class="`policy-${currentSourcePolicy}`">
-          <div class="source-policy-banner-main">
-            <span class="source-policy-pill" :class="`policy-${currentSourcePolicy}`">
-              {{ currentSourcePolicyLabel }}
-            </span>
-            <span class="source-policy-banner-desc">{{ currentSourcePolicyDesc }}</span>
-          </div>
-          <div class="source-policy-banner-actions">
-            <button
-              v-if="currentSourcePolicy === 'custom'"
-              class="btn-sm btn-ghost"
-              type="button"
-              :disabled="resettingSourcePolicy || !!sourceBatchBusy || !!sourceBusyId"
-              @click="resetMySourcesToDefault"
-            >{{ resettingSourcePolicy ? '恢复中…' : '恢复跟随全局默认' }}</button>
-          </div>
-        </div>
-
-        <!-- 管理员：全员默认激活源管理区 -->
-        <section v-if="isAdminUser" class="source-option-card source-default-card">
-          <div class="source-default-card-head">
-            <div class="source-option-card-text">
-              <h4 class="source-option-card-title">
-                全员默认激活源
-                <span class="source-default-count-pill">已设 {{ globalDefaultSourceIds.length }} 个</span>
-              </h4>
-              <p class="source-option-card-desc">
-                新建用户及处于「跟随全局默认」模式的账号会自动实时同步这组音源，无需逐个账号手动激活。
-                <template v-if="globalDefaultSourcePreview"> 当前默认：{{ globalDefaultSourcePreview }}</template>
-              </p>
-            </div>
-            <div class="source-option-card-action">
-              <button
-                class="btn-ghost btn-sm"
-                type="button"
-                :disabled="savingDefaultSources || !sourceList.length"
-                @click="toggleDefaultSourcesEditor"
-              >{{ defaultSourcesEditorOpen ? '收起编辑' : '编辑默认源' }}</button>
-              <button
-                class="btn-primary btn-sm"
-                type="button"
-                :disabled="savingDefaultSources || !sourceList.length"
-                @click="syncCurrentActiveAsGlobalDefault"
-              >{{ savingDefaultSources ? '保存中…' : '将当前激活源设为全员默认' }}</button>
-            </div>
-          </div>
-          <div v-if="defaultSourcesEditorOpen" class="source-default-editor">
-            <div class="user-source-picker-head">
-              <span>勾选全员默认激活的音源（已选 {{ defaultSourcesDraft.length }}）</span>
-              <div class="user-source-picker-actions">
-                <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = sourceList.map((s) => s.id)">全选</button>
-                <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = []">清空</button>
+          <section class="source-settings-block" :class="`policy-${currentSourcePolicy}`">
+            <div class="source-settings-row source-policy-row">
+              <div class="source-settings-copy">
+                <div class="source-settings-kicker">
+                  <span class="source-policy-pill" :class="`policy-${currentSourcePolicy}`">
+                    {{ currentSourcePolicyLabel }}
+                  </span>
+                  <span class="source-settings-kicker-label">本账号音源模式</span>
+                </div>
+                <p class="source-settings-desc">{{ currentSourcePolicyDesc }}</p>
+              </div>
+              <div v-if="currentSourcePolicy === 'custom'" class="source-settings-actions">
                 <button
-                  class="btn-sm btn-primary"
+                  class="btn-sm btn-ghost"
                   type="button"
-                  :disabled="savingDefaultSources"
-                  @click="saveGlobalDefaultSourcesDraft"
-                >{{ savingDefaultSources ? '保存中…' : '保存全员默认' }}</button>
+                  :disabled="resettingSourcePolicy || !!sourceBatchBusy || !!sourceBusyId"
+                  @click="resetMySourcesToDefault"
+                >{{ resettingSourcePolicy ? '恢复中…' : '恢复跟随全局默认' }}</button>
               </div>
             </div>
-            <div v-if="sourceList.length" class="user-source-checkbox-grid">
-              <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
-                <input
-                  type="checkbox"
-                  :checked="defaultSourcesDraft.includes(s.id)"
-                  @change="toggleIdInList(defaultSourcesDraft, s.id)"
+
+            <div v-if="isAdminUser" class="source-settings-row source-default-row">
+              <div class="source-settings-copy">
+                <div class="source-settings-kicker">
+                  <h4 class="source-settings-title">全员默认激活源</h4>
+                  <span class="source-default-count-pill">已设 {{ globalDefaultSourceIds.length }} 个</span>
+                </div>
+                <p class="source-settings-desc">
+                  新建账号与「跟随全局默认」的用户会同步这组源。
+                  <template v-if="globalDefaultSourcePreview">当前：{{ globalDefaultSourcePreview }}</template>
+                </p>
+              </div>
+              <div class="source-settings-actions">
+                <button
+                  class="btn-ghost btn-sm"
+                  type="button"
+                  :disabled="savingDefaultSources || !sourceList.length"
+                  @click="toggleDefaultSourcesEditor"
+                >{{ defaultSourcesEditorOpen ? '收起编辑' : '编辑默认源' }}</button>
+                <button
+                  class="btn-ghost btn-sm"
+                  type="button"
+                  :disabled="savingDefaultSources || !sourceList.length"
+                  @click="syncCurrentActiveAsGlobalDefault"
+                >{{ savingDefaultSources ? '保存中…' : '用当前激活源覆盖' }}</button>
+              </div>
+              <div v-if="defaultSourcesEditorOpen" class="source-default-editor">
+                <div class="user-source-picker-head">
+                  <span>勾选默认源（已选 {{ defaultSourcesDraft.length }}）</span>
+                  <div class="user-source-picker-actions">
+                    <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = sourceList.map((s) => s.id)">全选</button>
+                    <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = []">清空</button>
+                    <button
+                      class="btn-sm btn-primary"
+                      type="button"
+                      :disabled="savingDefaultSources"
+                      @click="saveGlobalDefaultSourcesDraft"
+                    >{{ savingDefaultSources ? '保存中…' : '保存全员默认' }}</button>
+                  </div>
+                </div>
+                <div v-if="sourceList.length" class="user-source-checkbox-grid">
+                  <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
+                    <input
+                      type="checkbox"
+                      :checked="defaultSourcesDraft.includes(s.id)"
+                      @change="toggleIdInList(defaultSourcesDraft, s.id)"
+                    />
+                    <span :title="s.name">{{ s.name || s.id }}</span>
+                  </label>
+                </div>
+                <div v-else class="text-muted">暂未导入任何音源脚本。</div>
+              </div>
+            </div>
+          </section>
+
+          <div v-if="isAdminUser" class="source-top-row source-settings-grid">
+            <section class="source-option-card source-settings-panel">
+              <div class="source-option-card-text">
+                <h4 class="source-option-card-title">音源切换方式</h4>
+                <p class="source-option-card-desc">当前源无法播放或下载时怎么处理</p>
+              </div>
+              <div class="source-option-card-action">
+                <AppSelect
+                  v-model="settings[SOURCE_FALLBACK_MODE_KEY]"
+                  :options="sourceFallbackOptions"
+                  min-width="200px"
+                  @change="saveSourceFallbackMode"
                 />
-                <span :title="s.name">{{ s.name || s.id }}</span>
-              </label>
-            </div>
-            <div v-else class="text-muted">暂未导入任何音源脚本。</div>
+              </div>
+            </section>
+            <section class="source-option-card source-settings-panel">
+              <div class="source-option-card-text">
+                <h4 class="source-option-card-title">全部音源监测</h4>
+                <p class="source-option-card-desc">定时探测已激活源的搜索与取链，结果参与同平台择优</p>
+              </div>
+              <div class="source-option-card-action source-probe-config-actions">
+                <label class="source-probe-inline-toggle" title="关闭后不再定时全量检测（仍可手动全部检测）">
+                  <span>自动</span>
+                  <label class="toggle">
+                    <input type="checkbox" :checked="sourceProbeConfig.enabled" @change="onSourceProbeEnabledChange" />
+                    <span class="slider"></span>
+                  </label>
+                </label>
+                <label class="source-probe-inline-toggle" title="同一平台连续失败达到阈值时自动关闭解析">
+                  <span>失败关闭</span>
+                  <label class="toggle">
+                    <input type="checkbox" :checked="sourceProbeConfig.autoDisable" @change="onSourceProbeAutoDisableChange" />
+                    <span class="slider"></span>
+                  </label>
+                </label>
+                <AppSelect
+                  v-model="sourceProbeIntervalModel"
+                  :options="sourceProbeIntervalOptions"
+                  min-width="110px"
+                  :disabled="!sourceProbeConfig.enabled"
+                  @change="saveSourceProbeInterval"
+                />
+                <button class="btn-ghost btn-sm" type="button" @click="goSourceProbePage">监测明细</button>
+              </div>
+              <p v-if="sourceProbeMetaText" class="source-settings-meta">{{ sourceProbeMetaText }}</p>
+            </section>
           </div>
-        </section>
-        <div v-if="isAdminUser" class="source-top-row">
-          <section class="source-option-card">
-            <div class="source-option-card-text">
-              <h4 class="source-option-card-title">音源切换方式</h4>
-              <p class="source-option-card-desc">当前音源无法播放或下载时的处理方式</p>
-            </div>
-            <div class="source-option-card-action">
-              <AppSelect
-                v-model="settings[SOURCE_FALLBACK_MODE_KEY]"
-                :options="sourceFallbackOptions"
-                min-width="180px"
-                @change="saveSourceFallbackMode"
-              />
-            </div>
-          </section>
-          <section class="source-option-card">
-            <div class="source-option-card-text">
-              <h4 class="source-option-card-title">全部音源监测</h4>
-              <p class="source-option-card-desc">
-                定时对已激活音源做搜索+取链探测，按耗时参与同平台择优。
-                <template v-if="sourceProbeMetaText"> {{ sourceProbeMetaText }}</template>
-              </p>
-            </div>
-            <div class="source-option-card-action source-probe-config-actions">
-              <label class="source-probe-inline-toggle" title="关闭后不再定时全量检测（仍可手动全部检测）">
-                <span>自动</span>
-                <label class="toggle">
-                  <input type="checkbox" :checked="sourceProbeConfig.enabled" @change="onSourceProbeEnabledChange" />
-                  <span class="slider"></span>
-                </label>
-              </label>
-              <label class="source-probe-inline-toggle" title="同一平台连续失败达到阈值时自动关闭解析">
-                <span>失败关闭</span>
-                <label class="toggle">
-                  <input type="checkbox" :checked="sourceProbeConfig.autoDisable" @change="onSourceProbeAutoDisableChange" />
-                  <span class="slider"></span>
-                </label>
-              </label>
-              <AppSelect
-                v-model="sourceProbeIntervalModel"
-                :options="sourceProbeIntervalOptions"
-                min-width="110px"
-                :disabled="!sourceProbeConfig.enabled"
-                @change="saveSourceProbeInterval"
-              />
-              <button class="btn-ghost btn-sm" type="button" @click="goSourceProbePage">监测明细</button>
-            </div>
-          </section>
         </div>
 
         <div v-if="sourceList.length" class="source-batch-toolbar">
@@ -2190,12 +2130,7 @@ import { isAdmin as isAdminUser, currentUser as currentAuthUser, patchLocalUser 
 import { withBase } from '../utils/appBase.js'
 import { pluginFlags, refreshPluginBootstrap } from '../stores/plugins.js'
 import { copyToClipboard } from '../utils/clipboard.js'
-import {
-  buildAmcfyAddPlatformDeepLink,
-  buildLemonAmcfyMediaDeepLinks,
-  likelyAmcfyClientDevice,
-  openAmcfyDeepLink,
-} from '../utils/amcfyDeepLink.js'
+import { resolveBrowserSubsonicServerUrl } from '../utils/subsonicAccessUrl.js'
 import { canPickFolder, pickFolder } from '../utils/fnos.js'
 import { formatMountHost, normalizeFsPath } from '../utils/pathNormalize.js'
 import { appAlert, appConfirm, appPrompt } from '../stores/appDialog.js'
@@ -2449,6 +2384,7 @@ const subsonicInfo = reactive({
   username: '',
   serverUrl: '',
   restBaseUrl: '',
+  lanServerUrl: '',
   apiKey: '',
   hasAppPassword: false,
   appPassword: '',
@@ -3982,8 +3918,6 @@ async function loadSubsonicInfo() {
   try {
     const res = await api.settings.subsonicInfo()
     subsonicInfo.username = res.username || currentAuthUser.value?.username || ''
-    subsonicInfo.serverUrl = res.serverUrl || ''
-    subsonicInfo.restBaseUrl = res.restBaseUrl || ''
     subsonicInfo.apiKey = res.apiKey || ''
     subsonicInfo.hasAppPassword = Boolean(res.hasAppPassword || res.appPassword)
     subsonicInfo.appPassword = String(res.appPassword || '')
@@ -3993,6 +3927,15 @@ async function loadSubsonicInfo() {
     subsonicInfo.native = Boolean(res.native)
     subsonicInfo.port = Number(res.port) || 7983
     subsonicInfo.lanIp = String(res.lanIp || '')
+    subsonicInfo.lanServerUrl = String(res.lanServerUrl || '').trim()
+      || (subsonicInfo.lanIp ? `http://${subsonicInfo.lanIp}:${subsonicInfo.port}` : '')
+    // 优先用当前页面地址（公网/域名），避免深链与连接信息写成局域网 IP
+    const accessUrl = resolveBrowserSubsonicServerUrl({
+      fallback: res.serverUrl || '',
+      port: subsonicInfo.port,
+    })
+    subsonicInfo.serverUrl = accessUrl
+    subsonicInfo.restBaseUrl = accessUrl ? `${accessUrl}/rest` : (res.restBaseUrl || '')
   } catch (e) {
     showToast(e.message || '读取 Subsonic 信息失败', 'error')
   }
@@ -4153,163 +4096,6 @@ async function copySubsonicApiKey() {
     showToast('已复制主 API Key（给朋友请用访客凭证）', 'success')
   } else {
     showToast('复制失败，请手动选中复制', 'error')
-  }
-}
-
-function buildCurrentAmcfyAddPlatformLink() {
-  const serverUrl = String(subsonicInfo.serverUrl || '').trim()
-  const apiKey = String(subsonicInfo.apiKey || '').trim()
-  if (!serverUrl) return ''
-  if (apiKey) {
-    return buildAmcfyAddPlatformDeepLink({
-      platform: 'subsonic',
-      url: serverUrl,
-      auth: 'api-key',
-      apiKey,
-      remark: '柠檬音乐',
-    })
-  }
-  const username = String(subsonicInfo.username || '').trim()
-  const password = String(subsonicAppPassword.value || subsonicInfo.appPassword || '').trim()
-  if (username && password) {
-    return buildAmcfyAddPlatformDeepLink({
-      platform: 'subsonic',
-      url: serverUrl,
-      auth: 'password',
-      username,
-      password,
-      remark: '柠檬音乐',
-    })
-  }
-  return buildAmcfyAddPlatformDeepLink({
-    platform: 'subsonic',
-    url: serverUrl,
-    auth: 'api-key',
-    remark: '柠檬音乐',
-  })
-}
-
-function buildCurrentAmcfyMediaDeepLinks() {
-  const serverUrl = String(subsonicInfo.serverUrl || '').trim()
-  if (!serverUrl) return null
-  return buildLemonAmcfyMediaDeepLinks({
-    serverUrl,
-    apiKey: String(subsonicInfo.apiKey || '').trim(),
-    username: String(subsonicInfo.username || '').trim(),
-    password: String(subsonicAppPassword.value || subsonicInfo.appPassword || '').trim(),
-  })
-}
-
-const amcfyDeepLinkDisabled = computed(() => Boolean(subsonicBusy.value) || !String(subsonicInfo.serverUrl || '').trim())
-const amcfyAddPlatformHref = computed(() => buildCurrentAmcfyAddPlatformLink())
-const amcfyMediaHrefs = computed(() => {
-  const pack = buildCurrentAmcfyMediaDeepLinks()
-  return {
-    lyric: pack?.lyric || '',
-    cover: pack?.cover || '',
-    avatar: pack?.avatar || '',
-    info: pack?.info || '',
-  }
-})
-
-async function openAmcfyDeepLinkHref(link, okTip, { allowNativeNav = false } = {}) {
-  if (!link) {
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return false
-  }
-  const copied = await copyToClipboard(link)
-  // <a target="_top"> 已由浏览器处理时，不再二次 location 跳转，避免打断当前页
-  if (!allowNativeNav) {
-    openAmcfyDeepLink(link)
-  }
-  const onClient = likelyAmcfyClientDevice()
-  if (copied) {
-    showToast(
-      onClient
-        ? (okTip || '已尝试打开箭头；深链已复制备用')
-        : '深链已复制。电脑浏览器通常唤不起箭头，请到已安装箭头的手机/客户端粘贴打开',
-      'success',
-    )
-  } else {
-    showToast(okTip || '已尝试打开箭头；若无反应请改用复制深链', onClient ? 'info' : 'error')
-  }
-  return true
-}
-
-async function onOpenAmcfyAddPlatform(ev) {
-  if (amcfyDeepLinkDisabled.value) {
-    ev?.preventDefault?.()
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  const link = amcfyAddPlatformHref.value
-  if (!link) {
-    ev?.preventDefault?.()
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  if (!subsonicInfo.apiKey && !(subsonicAppPassword.value || subsonicInfo.appPassword)) {
-    showToast('建议先有主 API Key 或已保存的连接密码，否则箭头里还需手动补鉴权', 'info')
-  }
-  // 有真实 href：交给浏览器原生导航（iframe 用 target=_top），同时复制备用
-  await openAmcfyDeepLinkHref(link, '已尝试打开「新增平台」；深链已复制备用', { allowNativeNav: true })
-}
-
-async function copyAmcfyAddPlatformLink() {
-  const link = buildCurrentAmcfyAddPlatformLink()
-  if (!link || !subsonicInfo.serverUrl) {
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  const ok = await copyToClipboard(link)
-  if (ok) {
-    showToast(subsonicInfo.apiKey ? '已复制深链（含主 API Key，勿转发）' : '已复制深链', 'success')
-  } else {
-    showToast('复制失败，请手动重试', 'error')
-  }
-}
-
-async function onOpenAmcfyMediaDeepLink(ev, kind) {
-  if (amcfyDeepLinkDisabled.value) {
-    ev?.preventDefault?.()
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  const pack = buildCurrentAmcfyMediaDeepLinks()
-  const link = pack?.[kind]
-  if (!link) {
-    ev?.preventDefault?.()
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  const label = pack.labels?.[kind] || kind
-  await openAmcfyDeepLinkHref(link, `已尝试打开「${label}」；深链已复制备用`, { allowNativeNav: true })
-}
-
-async function copyAmcfyMediaDeepLinks() {
-  const pack = buildCurrentAmcfyMediaDeepLinks()
-  if (!pack?.lyric) {
-    showToast('请先刷新 Subsonic 连接信息', 'error')
-    return
-  }
-  const text = [
-    `# ${pack.labels.lyric}`,
-    pack.lyric,
-    '',
-    `# ${pack.labels.cover}`,
-    pack.cover,
-    '',
-    `# ${pack.labels.avatar}`,
-    pack.avatar,
-    '',
-    `# ${pack.labels.info}`,
-    pack.info,
-  ].join('\n')
-  const ok = await copyToClipboard(text)
-  if (ok) {
-    showToast(subsonicInfo.apiKey ? '已复制四类媒体深链（含主 API Key，勿转发）' : '已复制四类媒体深链', 'success')
-  } else {
-    showToast('复制失败，请手动重试', 'error')
   }
 }
 
@@ -7069,14 +6855,94 @@ function showToast(text, type = 'info') {
 }
 .empty-hint { font-size: 13px; color: var(--text-muted); padding: 12px 0; }
 
+.source-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
 .source-tip {
-  margin: 0 0 14px;
+  margin: 0;
   padding: 10px 12px;
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.55;
   color: var(--text-secondary);
   background: var(--bg-secondary, var(--surface-2, rgba(0,0,0,0.04)));
-  border-radius: 8px;
+  border-radius: 10px;
+}
+.source-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  overflow: hidden;
+}
+.source-settings-block.policy-disabled {
+  border-color: color-mix(in srgb, var(--error, #f87171) 40%, var(--border-light));
+}
+.source-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px 16px;
+  align-items: start;
+  padding: 14px 16px;
+}
+.source-settings-row + .source-settings-row {
+  border-top: 1px solid var(--border-light);
+}
+.source-settings-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.source-settings-kicker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.source-settings-kicker-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.source-settings-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+.source-settings-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.source-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.source-settings-meta {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.source-settings-panel {
+  height: 100%;
+}
+.source-settings-grid {
+  margin: 0;
+}
+.source-default-row .source-default-editor {
+  grid-column: 1 / -1;
+  margin-top: 2px;
 }
 .source-platform-wrap {
   position: relative;
@@ -7272,11 +7138,17 @@ function showToast(text, type = 'info') {
 }
 .source-probe-config-actions {
   align-items: center;
+  row-gap: 10px;
 }
 .source-probe-inline-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-input, var(--bg)) 88%, transparent);
+  border: 1px solid var(--border-light);
   font-size: 12px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -7487,23 +7359,23 @@ function showToast(text, type = 'info') {
 .source-top-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin: 4px 0 16px;
+  gap: 12px;
+  margin: 0;
   align-items: stretch;
 }
 .source-top-row.single {
   grid-template-columns: 1fr;
 }
 .source-bottom-row {
-  margin-top: 20px;
+  margin-top: 8px;
   margin-bottom: 4px;
 }
 .source-option-card {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
+  justify-content: flex-start;
+  gap: 12px;
   padding: 14px 16px;
   border-radius: 12px;
   background: var(--bg-elevated);
@@ -7520,7 +7392,7 @@ function showToast(text, type = 'info') {
 }
 .source-option-card-desc {
   margin: 0;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
   color: var(--text-muted);
 }
@@ -7528,7 +7400,8 @@ function showToast(text, type = 'info') {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 10px;
+  margin-top: auto;
 }
 .platform-switch-status.probe { opacity: 0.95; }
 
@@ -7965,6 +7838,12 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   .source-top-row:not(.single) {
     grid-template-columns: 1fr;
   }
+  .source-settings-row {
+    grid-template-columns: 1fr;
+  }
+  .source-settings-actions {
+    justify-content: flex-start;
+  }
   .setting-item-path-row {
     flex-direction: column;
     align-items: stretch;
@@ -8315,34 +8194,6 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 }
 .account-zone-subsonic {
   gap: 14px;
-}
-.subsonic-amcfy-block {
-  gap: 8px;
-}
-.subsonic-amcfy-media-actions {
-  flex-wrap: wrap;
-}
-.subsonic-amcfy-block a.btn-primary,
-.subsonic-amcfy-block a.btn-ghost {
-  text-decoration: none;
-  cursor: pointer;
-}
-.subsonic-amcfy-block a.btn-ghost {
-  background: color-mix(in srgb, var(--bg-card) 72%, transparent);
-  color: var(--text-secondary);
-  border: 1px solid var(--border);
-  box-shadow: var(--panel-inset);
-}
-.subsonic-amcfy-block a.btn-ghost:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-  border-color: var(--brand-border-soft);
-}
-.subsonic-amcfy-block a.is-disabled,
-.subsonic-amcfy-block a[aria-disabled='true'] {
-  opacity: 0.5;
-  cursor: not-allowed;
-  pointer-events: none;
 }
 .subsonic-auth-ways {
   display: grid;
@@ -8848,41 +8699,6 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 .user-cell-path-policy,
 .user-cell-download,
 .user-cell-source-policy { font-size: 13px; color: var(--text-secondary); }
-.source-policy-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  padding: 12px 14px;
-  margin: 8px 0 12px;
-  border-radius: 12px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-light);
-}
-.source-policy-banner.policy-disabled {
-  border-color: color-mix(in srgb, var(--error, #f87171) 45%, var(--border-light));
-  background: color-mix(in srgb, var(--error, #f87171) 8%, var(--bg-elevated));
-}
-.source-policy-banner-main {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  min-width: 0;
-  flex: 1;
-}
-.source-policy-banner-desc {
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-.source-policy-banner-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
 .source-policy-pill {
   display: inline-flex;
   align-items: center;
@@ -8909,20 +8725,12 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   background: color-mix(in srgb, #ef4444 16%, transparent);
   border-color: color-mix(in srgb, #ef4444 40%, transparent);
 }
-.source-default-card {
-  margin-bottom: 14px;
-}
-.source-default-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
+.source-settings-block.policy-custom {
+  border-color: color-mix(in srgb, var(--accent, #3b82f6) 28%, var(--border-light));
 }
 .source-default-count-pill {
   display: inline-flex;
   align-items: center;
-  margin-left: 6px;
   padding: 1px 8px;
   border-radius: 999px;
   font-size: 11px;

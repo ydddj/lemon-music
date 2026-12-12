@@ -83,26 +83,40 @@ function matchAnyPasswordToken(passwords, token, salt) {
   return false
 }
 
+function hasNonEmptyParam(value) {
+  return value != null && String(value).trim() !== ''
+}
+
+/** 主 API Key 或启用中的访客 API Key → userId */
+function findUserIdByApiKey(apiKey) {
+  const key = String(apiKey || '').trim()
+  if (!key) return null
+  const db = getDB()
+  if (!db) return null
+  const row = db.prepare(`
+    SELECT user_id FROM user_settings WHERE key = ? AND value = ? LIMIT 1
+  `).get(SUBSONIC_API_KEY_KEY, key)
+  if (row?.user_id) return row.user_id
+  return findUserIdByGuestApiKey(key)
+}
+
+function authOkForUserId(userId) {
+  const user = findUserById(userId)
+  if (!user) return { ok: false, code: 44, message: 'Invalid API key' }
+  return { ok: true, user: toPublicUser(user), authUser: user }
+}
+
 export function authenticateSubsonic(params = {}) {
   const apiKey = String(params.apiKey || '').trim()
   if (apiKey) {
-    if (params.u || params.p || params.t || params.s) {
-      // OpenSubsonic apiKeyAuthentication：冲突鉴权 → 43
+    // 扩展文档：apiKey 勿与 u 同传 → 43；但 OpenSubsonic API 参考示例与箭头等客户端常会带 u。
+    // 仅当同时出现密码/token（p / t / s）时判冲突；单独的 u 忽略，按 apiKey 登录。
+    if (hasNonEmptyParam(params.p) || hasNonEmptyParam(params.t) || hasNonEmptyParam(params.s)) {
       return { ok: false, code: 43, message: 'Multiple conflicting authentication mechanisms provided' }
     }
-    const db = getDB()
-    if (!db) return { ok: false, code: 0, message: 'Database unavailable' }
-    // 1) 主 API Key
-    const row = db.prepare(`
-      SELECT user_id FROM user_settings WHERE key = ? AND value = ? LIMIT 1
-    `).get(SUBSONIC_API_KEY_KEY, apiKey)
-    let userId = row?.user_id || null
-    // 2) 访客 API Key（可单独停用）
-    if (!userId) userId = findUserIdByGuestApiKey(apiKey)
+    const userId = findUserIdByApiKey(apiKey)
     if (!userId) return { ok: false, code: 44, message: 'Invalid API key' }
-    const user = findUserById(userId)
-    if (!user) return { ok: false, code: 44, message: 'Invalid API key' }
-    return { ok: true, user: toPublicUser(user), authUser: user }
+    return authOkForUserId(userId)
   }
 
   const username = String(params.u || '').trim()
@@ -143,6 +157,11 @@ export function authenticateSubsonic(params = {}) {
     }
   }
   if (verifyPassword(password, user.password_hash)) {
+    return { ok: true, user: toPublicUser(user), authUser: user }
+  }
+  // OpenSubsonic：允许把 API Key 当作密码（仅密码框的客户端 / 箭头兼容）
+  const keyUserId = findUserIdByApiKey(password)
+  if (keyUserId && keyUserId === user.id) {
     return { ok: true, user: toPublicUser(user), authUser: user }
   }
   return { ok: false, code: 40, message: 'Wrong username or password' }

@@ -665,8 +665,12 @@
                 <span v-else class="track-origin-badge online">{{ onlineBadgeLabel(song) }}</span>
                 <TrackMetaLinks
                   class="track-artist"
+                  :mode="song.isLocal ? 'library' : 'online'"
                   :singer="song.singer"
                   :album="song.album"
+                  :source="song.isLocal ? 'local' : (song.source || playlistSource)"
+                  :album-id="song.albumId || song.albumMid || song.albummid || ''"
+                  :artist-id="song.artistId || song.singerId || song.singerMid || ''"
                 />
                 <span
                   v-if="isPlayRankSelected && song.playCount"
@@ -2237,10 +2241,18 @@ function openFavAlbum(album) {
 
 function openFavArtist(artist) {
   if (!artist?.id && !artist?.name) return
-  // 收藏歌手统一进歌手展示页（本地歌曲 + 全部专辑），不再跳搜索
+  // 统一进音乐库歌手页；有平台 source 时本页会拉网络歌曲/专辑，不再跳搜索展示页
   const name = String(artist.name || artistFromId(artist.id) || '').trim()
   const localId = name ? artistToId(name) : ''
-  router.push({ path: '/library/artist', query: { id: localId || artist.id } })
+  const source = String(artist.source || '').trim()
+  const netId = String(artist.artistId || '').trim()
+    || (/^net:([^:]+):(.+)$/.exec(String(artist.id || ''))?.[2] || '')
+  const query = { id: localId || artist.id }
+  if (source) {
+    query.source = source
+    if (netId) query.netId = netId
+  }
+  router.push({ path: '/library/artist', query })
 }
 
 function openHistoryAlbum(album) {

@@ -38,7 +38,7 @@
       "description": "聚合 QQ / 网易云 / 酷狗 / 酷我 MV：浏览、搜索与播放；可选画质（会员档提示平台会员）；供 Subsonic 扩展 onlineMv 桥接。",
       "capabilities": ["mv"],
       "badge": "第三方",
-      "zipUrl": "https://38.76.209.74:17360/down/D9AhQLkPBl2G.zip"
+      "zipUrl": ""
     },
     {
       //第三方：音源插件包
@@ -55,7 +55,7 @@
         "onlineSubsonic"
       ],
       "badge": "第三方功能包",
-      "zipUrl": "https://38.76.209.74:17360/down/3qRtN3LVNHZf.zip"
+      "zipUrl": ""
     }
   ]
 }

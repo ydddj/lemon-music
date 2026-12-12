@@ -50,6 +50,7 @@
         :loading="discoverState.newSongsLoading"
         :error="discoverState.newSongsError"
         :unsupported="discoverState.newSongsUnsupported"
+        :fallback-source="discoverState.activeSource"
         :region="discoverState.songRegion"
         :regions="discoverState.newSongsRegions"
         @update:region="changeSongRegion"
@@ -272,6 +273,7 @@
             :loading="loadingPlay === item.id"
             :show-album="true"
             :eager-cover="i < 60"
+            :fallback-source="activeSource"
             @toggle-select="toggleSelect(item, i)"
             @play="togglePlay(item)"
           >
@@ -924,7 +926,10 @@ async function loadNewSongs(opts = {}) {
     const res = await api.discover.newSongs(source, region, 1, 42, { signal: opts.signal })
     if (source !== discoverState.activeSource) return
     const data = res.data || {}
-    discoverState.newSongs = data.list || []
+    discoverState.newSongs = (data.list || []).map((t) => ({
+      ...t,
+      source: t.source || source,
+    }))
     discoverState.newSongsRegions = data.regions || []
     discoverState.newSongsUnsupported = Boolean(data.unsupported)
     if (data.region != null && data.region !== '') discoverState.songRegion = String(data.region)

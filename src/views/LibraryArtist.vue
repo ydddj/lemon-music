@@ -89,7 +89,10 @@
                   <span v-if="album.isLocal" class="album-local-badge">本地</span>
                 </div>
                 <div class="album-card-name" :title="album.name">{{ album.name }}</div>
-                <div class="album-card-meta">{{ album.trackCount || album.songCount || 0 }} 首</div>
+                <div
+                  v-if="Number(album.trackCount || album.songCount || 0) > 0"
+                  class="album-card-meta"
+                >{{ Number(album.trackCount || album.songCount) }} 首</div>
               </button>
             </div>
             <ListPager
@@ -104,7 +107,11 @@
           </template>
         </template>
 
-        <div v-else-if="!displayTracks.length" class="detail-empty">该歌手暂无本地歌曲</div>
+        <p v-if="networkSongsLoading && contentTab === 'songs'" class="detail-hint">正在拉取网络歌曲…</p>
+        <div v-else-if="!displayTracks.length" class="detail-empty">
+          <p>{{ preferOnlineSongs ? '该歌手暂无网络歌曲' : '该歌手暂无本地歌曲' }}</p>
+          <p v-if="!preferOnlineSongs" class="detail-empty-hint">本页可展示本地曲；从发现页/网络歌单进入时会加载网络搜索结果。</p>
+        </div>
         <template v-else-if="contentTab === 'songs' && displayTracks.length">
           <div class="track-toolbar">
             <label class="track-select-all">
@@ -171,8 +178,12 @@
                 <div class="track-name" :title="song.name">{{ song.name }}</div>
                 <TrackMetaLinks
                   class="track-artist"
+                  :mode="song.isLocal ? 'library' : 'online'"
                   :singer="song.singer"
                   :album="song.album"
+                  :source="song.isLocal ? 'local' : (song.source || queryOnlineSource || artist?.source || '')"
+                  :album-id="song.albumId || song.albumMid || song.albummid || ''"
+                  :artist-id="song.artistId || song.singerId || song.singerMid || ''"
                 />
                 <div
                   v-if="formatTrackTags({ ...song, album: '' }, { audioSpec: true })"
@@ -282,6 +293,7 @@ import {
 } from '../stores/library.js'
 import { loadSearchSources, searchState } from '../stores/search.js'
 import { encodeAlbumId } from '../utils/albumId.js'
+import { cleanTrackItem } from '../utils/text.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -289,12 +301,14 @@ const artistId = ref('')
 const artist = ref(null)
 const loading = ref(false)
 const networkLoading = ref(false)
+const networkSongsLoading = ref(false)
 const bioLoading = ref(false)
 const descExpanded = ref(false)
 const contentTab = ref('songs')
 const page = ref(1)
 const albumPage = ref(1)
 const networkAlbums = ref([])
+const networkTracks = ref([])
 const localAlbums = ref([])
 const albumGridEl = ref(null)
 const albumCols = ref(6)
@@ -303,6 +317,7 @@ const ALBUM_CARD_MIN = 132
 const ALBUM_GRID_GAP = 14
 let bioSeq = 0
 let networkSeq = 0
+let networkSongSeq = 0
 let albumGridRo = null
 const { pageSize } = useListPageSize()
 const hoverKey = ref('')
@@ -322,10 +337,21 @@ const castBusy = ref(false)
 const selectedMap = ref(new Map())
 let narrowMq = null
 
+/** 发现页/网络歌单带入 source 时：歌曲用网络搜索结果，布局仍用本页 */
+const preferOnlineSongs = computed(() => Boolean(String(route.query.source || '').trim()))
+const queryNetArtistId = computed(() => String(route.query.netId || '').trim())
+const queryOnlineSource = computed(() => String(route.query.source || '').trim())
+
 const artistFavorited = computed(() => (artist.value ? isFavoriteArtist(artist.value) : false))
-const displayTracks = computed(() => (
-  (artist.value?.tracks || []).map((t) => ({ ...t, isLocal: true, source: 'local' }))
+const localTracks = computed(() => (
+  (artist.value?.tracks || []).map((t) => ({ ...t, isLocal: true, source: t.source || 'local' }))
 ))
+const displayTracks = computed(() => {
+  if (preferOnlineSongs.value) {
+    return networkTracks.value.length ? networkTracks.value : localTracks.value
+  }
+  return localTracks.value.length ? localTracks.value : networkTracks.value
+})
 const displayAlbums = computed(() => {
   const seen = new Set()
   const out = []
@@ -337,8 +363,15 @@ const displayAlbums = computed(() => {
   }
   return out
 })
-/** 收藏/本地歌手页：歌曲数只认本地；专辑数用搜索歌手字段，列表仍拉全网专辑 */
-const artistTrackTotal = computed(() => Number(artist.value?.trackCount) || displayTracks.value.length || 0)
+const artistTrackTotal = computed(() => {
+  if (preferOnlineSongs.value && networkTracks.value.length) {
+    return Number(artist.value?.onlineTrackCount) || networkTracks.value.length
+  }
+  if (!preferOnlineSongs.value && localTracks.value.length) {
+    return Number(artist.value?.trackCount) || localTracks.value.length
+  }
+  return displayTracks.value.length || Number(artist.value?.trackCount) || 0
+})
 const albumTotal = computed(() => {
   const declared = Number(artist.value?.albumCount) || 0
   if (declared > 0) return declared
@@ -484,10 +517,88 @@ function albumKey(album) {
 }
 
 function pickArtistSource() {
+  const fromQuery = queryOnlineSource.value
+  if (fromQuery) return fromQuery
   const keys = Object.keys(searchState.sources || {})
   if (!keys.length) return ''
   if (keys.includes(searchState.activeSource)) return searchState.activeSource
   return keys[0]
+}
+
+function mapNetworkTrack(t, source) {
+  const item = cleanTrackItem({ ...t, source: t.source || source })
+  const id = String(item.id || item.songmid || item.hash || '').trim()
+  return {
+    ...item,
+    id,
+    isLocal: false,
+    source: item.source || source,
+    key: item.key || (id ? `${item.source || source}:${id}` : ''),
+  }
+}
+
+/** 按平台歌手详情（或先搜歌手 id）拉网络歌曲，填进本页歌曲列表 */
+async function loadNetworkSongs(name) {
+  const seq = ++networkSongSeq
+  const source = pickArtistSource()
+  if (!source || !name) {
+    networkTracks.value = []
+    return
+  }
+  networkSongsLoading.value = true
+  try {
+    await loadSearchSources(api)
+    if (seq !== networkSongSeq) return
+    if (source) searchState.activeSource = source
+
+    let artistPlatformId = queryNetArtistId.value
+    if (!artistPlatformId) {
+      const searchRes = await api.search.searchArtists(name, source, 1).catch(() => null)
+      if (seq !== networkSongSeq) return
+      const list = searchRes?.data?.list || searchRes?.list || []
+      const hit = list.find((a) => String(a.name || '').trim() === name) || list[0]
+      artistPlatformId = String(hit?.id || '').trim()
+      if (hit?.img || hit?.picUrl || hit?.cover) {
+        if (artist.value && artist.value.name === name && !artist.value.cover) {
+          artist.value = {
+            ...artist.value,
+            cover: hit.img || hit.picUrl || hit.cover || '',
+          }
+        }
+      }
+    }
+    if (!artistPlatformId) {
+      networkTracks.value = []
+      return
+    }
+
+    const detailRes = await api.search.fetchArtist(source, artistPlatformId).catch(() => null)
+    if (seq !== networkSongSeq) return
+    const data = detailRes?.data || detailRes || {}
+    const info = data?.info || {}
+    const rawList = data?.list || data?.songs || []
+    const tracks = rawList.map((t) => mapNetworkTrack(t, source))
+    networkTracks.value = tracks
+
+    if (artist.value && artist.value.name === name) {
+      artist.value = {
+        ...artist.value,
+        source,
+        onlineArtistId: artistPlatformId,
+        onlineTrackCount: Number(info.songCount || info.trackCount || tracks.length) || tracks.length,
+        albumCount: Math.max(
+          Number(artist.value.albumCount) || 0,
+          Number(info.albumCount) || 0,
+        ),
+        cover: artist.value.cover || info.img || info.picUrl || info.cover || '',
+        desc: artist.value.desc || String(info.desc || '').trim() || '',
+      }
+    }
+  } catch {
+    if (seq === networkSongSeq) networkTracks.value = []
+  } finally {
+    if (seq === networkSongSeq) networkSongsLoading.value = false
+  }
 }
 
 function mapNetworkAlbum(a, source, artistName) {
@@ -612,12 +723,14 @@ async function loadArtist() {
   if (!name) {
     artist.value = null
     networkAlbums.value = []
+    networkTracks.value = []
     localAlbums.value = []
     return
   }
   loading.value = true
   descExpanded.value = false
   networkAlbums.value = []
+  networkTracks.value = []
   try {
     const [tracksRes, albumsRes, artistsRes] = await Promise.all([
       fetchLibraryTracksPage(api, {
@@ -659,9 +772,14 @@ async function loadArtist() {
       trackCount: localTrackCount,
       albumCount: netAlbumCount,
       tracks: (tracksRes.items || []).map((t) => ({ ...t, isLocal: true, source: 'local' })),
+      source: queryOnlineSource.value || '',
     }
     loadArtistBio(name)
     void loadNetworkAlbums(name)
+    // 带 source（发现/网络歌单）或本地无歌时，拉网络歌曲填本页
+    if (preferOnlineSongs.value || localTrackCount === 0) {
+      void loadNetworkSongs(name)
+    }
   } catch {
     artist.value = {
       id: artistId.value || artistToId(name),
@@ -671,9 +789,11 @@ async function loadArtist() {
       trackCount: 0,
       albumCount: 0,
       tracks: [],
+      source: queryOnlineSource.value || '',
     }
     loadArtistBio(name)
     void loadNetworkAlbums(name)
+    void loadNetworkSongs(name)
   } finally {
     loading.value = false
   }
@@ -700,22 +820,26 @@ function openAlbum(album) {
   router.push({ path: '/library/album', query })
 }
 
-watch(() => route.query.id, (id) => {
-  artistId.value = id ? String(id) : ''
-  page.value = 1
-  albumPage.value = 1
-  contentTab.value = 'songs'
-  selectedMap.value = new Map()
-})
-
-watch(artistId, (id) => {
-  if (!id) return
-  albumPage.value = 1
-  selectedMap.value = new Map()
-  loadArtist()
-})
+watch(
+  () => [route.query.id, route.query.source, route.query.netId].map((v) => String(v || '')).join('|'),
+  () => {
+    const nextId = route.query.id ? String(route.query.id) : ''
+    artistId.value = nextId
+    page.value = 1
+    albumPage.value = 1
+    contentTab.value = 'songs'
+    selectedMap.value = new Map()
+    networkTracks.value = []
+    if (nextId) void loadArtist()
+  },
+)
 
 watch([page, pageSize], () => {
+  // 网络歌曲整表已在本页，仅翻页切片；本地曲才按页向服务端再取
+  if (preferOnlineSongs.value && networkTracks.value.length) {
+    selectedMap.value = new Map()
+    return
+  }
   const name = artist.value?.name || artistFromId(artistId.value)
   if (!name || !artistId.value) return
   selectedMap.value = new Map()
@@ -761,11 +885,14 @@ onMounted(async () => {
   narrowMq = window.matchMedia('(max-width: 768px)')
   updateNarrow()
   narrowMq.addEventListener('change', updateNarrow)
-  if (route.query.id) artistId.value = String(route.query.id)
   if (!libraryScanned.value) {
     try { await scanLibrary(api, { resync: true }) } catch {}
   }
-  if (artistId.value) await loadArtist()
+  // 初次进入：与 route watch 对齐，避免漏加载
+  if (route.query.id && !artist.value) {
+    artistId.value = String(route.query.id)
+    await loadArtist()
+  }
   if (contentTab.value === 'albums') {
     await nextTick()
     bindAlbumGridObserver()
@@ -865,6 +992,12 @@ async function onTrackCoverClick(song, index = 0) {
 }
 
 async function loadAllArtistTracks() {
+  if (preferOnlineSongs.value && networkTracks.value.length) {
+    return [...networkTracks.value]
+  }
+  if (!preferOnlineSongs.value && !localTracks.value.length && networkTracks.value.length) {
+    return [...networkTracks.value]
+  }
   const name = artist.value?.name || artistFromId(artistId.value)
   if (!name) return []
   const list = await fetchAllLibraryTracks(api, { artist: name, sort: 'album' })
@@ -1158,6 +1291,13 @@ function showToast(text, type = 'info') {
   color: var(--text-muted);
   font-size: 14px;
   padding: 12px 0;
+}
+.detail-empty p { margin: 0; }
+.detail-empty-hint {
+  margin-top: 8px !important;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.85;
 }
 .track-origin-badge {
   display: inline-flex;

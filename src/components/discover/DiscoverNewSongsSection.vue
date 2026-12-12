@@ -51,6 +51,8 @@
             :paused="isPaused"
             :loading="loadingKey !== '' && loadingKey === trackKey(item)"
             :show-time="false"
+            :show-album="true"
+            :fallback-source="fallbackSource"
             @play="$emit('play', item)"
           />
         </div>
@@ -76,6 +78,7 @@ const props = defineProps({
   region: { type: String, default: '' },
   regions: { type: Array, default: () => [] },
   pageSize: { type: Number, default: 0 },
+  fallbackSource: { type: String, default: '' },
 })
 defineEmits(['play', 'play-all', 'more', 'update:region', 'retry'])
 

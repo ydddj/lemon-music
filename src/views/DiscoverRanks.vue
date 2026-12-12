@@ -214,6 +214,7 @@
               :loading="loadingPlay === item.id"
               :show-album="true"
               :eager-cover="i < 60"
+              :fallback-source="source"
               @toggle-select="toggleSelect(item, i)"
               @play="playOne(item)"
             >

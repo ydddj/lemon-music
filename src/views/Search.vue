@@ -2281,7 +2281,8 @@ function showToast(text, type = 'info') {
 .result-list-body.is-virtual {
   max-height: min(70vh, 720px);
   overflow-y: auto;
-  overscroll-behavior: contain;
+  /* 滚到顶/底后继续滚轮应带动外层页面，勿 contain 截断链式滚动 */
+  overscroll-behavior-y: auto;
 }
 
 .result-list-spacer {

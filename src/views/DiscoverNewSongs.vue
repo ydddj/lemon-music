@@ -45,6 +45,8 @@
           :paused="isPaused"
           :loading="loadingPlay === item.id"
           :eager-cover="i < 24"
+          :show-album="true"
+          :fallback-source="source"
           @play="playOne(item)"
         >
           <template #actions>
@@ -175,7 +177,10 @@ async function load() {
     unsupported.value = Boolean(data.unsupported)
     regions.value = data.regions || []
     if (data.region != null && data.region !== '') region.value = String(data.region)
-    const batch = data.list || []
+    const batch = (data.list || []).map((t) => ({
+      ...t,
+      source: t.source || source.value,
+    }))
     list.value = batch
     allPage.value = Math.max(1, Number(data.allPage) || 1)
     if (data.allPage) {

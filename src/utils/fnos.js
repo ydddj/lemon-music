@@ -197,3 +197,4 @@ export async function pickFolder(options = {}) {
   const result = await app.pickUserFile(pickerParams)
   return firstPickedPath(result?.data) || firstPickedPath(result) || null
 }
+

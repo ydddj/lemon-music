@@ -14,40 +14,9 @@
 
 **怎么填：** 多数客户端（Symfonium、Amperfy、Ultrasonic、Flacbox 等）服务器栏只需填**服务根地址**，App 会自动请求 `/rest`，**不必**在路径里手写 `/rest`。仅当客户端明确要求「REST / API Base URL」时，再填带 `/rest` 的完整地址。
 
-Web 端：**设置 → 账号管理 → Subsonic 连接** 可复制地址与 API Key；也可使用「一键连接箭头音乐」。
+Web 端：**设置 → 账号管理 → Subsonic 连接** 可复制服务根地址与 API Key，再到箭头等客户端手动填写。
 
-### 一键连接箭头音乐（深链）
-
-箭头官方「新增平台」深链（参数值须 **URL 编码**）：
-
-```text
-amcfy://app/api?type=add-platform&platform={platform}&url={url}&auth={password|api-key}&username={username}&password={password}&remark={remark}
-```
-
-- `type`：固定 `add-platform`
-- `platform`：柠檬填 `subsonic`（箭头举例还有 `navidrome` / `jellyfin`）
-- `url`：柠檬**服务根地址**（不要带 `/rest`）
-- `auth`：`api-key`（仅 Subsonic 系）或 `password`
-- `api-key` 时追加 `apiKey=`，不要带 `username` / `password`
-- `password` 时带 `username` + `password`（登录密码或连接密码）
-- `remark`：连接列表备注，默认可用「柠檬音乐」
-
-设置页「连接箭头音乐」按条分开操作（箭头一次只收一条深链）：
-
-- **新增平台**：打开 / 复制 `type=add-platform`（服务根地址 + 主 API Key）
-- **歌词 / 封面 / 头像 / 简介**：分别打开，或「复制四类媒体深链」
-
-默认用主 API Key。深链含密钥，勿转发；给家人请发访客凭证后让对方自行添加。
-
-| 箭头 `type` | 柠檬服务地址 |
-| --- | --- |
-| `add-platform` | 服务根地址 + `auth=api-key` + `apiKey`（或 password） |
-| `lyric` | `HOST/rest/getLyricsByMeta.view?artist={artist}&title={title}&c=amcfy&v=1.16.1` |
-| `album-cover` | `HOST/rest/getCoverByMeta.view?title={title}&artist={artist}&album={album}&size=500&c=amcfy&v=1.16.1` |
-| `artist-avatar` | `HOST/rest/getArtistAvatarByName.view?artist={artist}&size=500&c=amcfy&v=1.16.1` |
-| `artist-info` | `HOST/rest/getArtistInfoByName.view?artist={artist}&c=amcfy&v=1.16.1` |
-
-Headers（有 API Key 时）：`Authorization: Bearer <apiKey>`。详见 [箭头自定义接口](#media-apis)。
+箭头若要用自定义歌词 / 封面 / 艺人头像 / 简介，可在客户端按 [箭头自定义接口](#media-apis) 自行配置（柠檬 Web 不再提供一键深链）。
 
 ## 鉴权（三种方式）
 
@@ -86,7 +55,9 @@ curl -s "http://127.0.0.1:7983/rest/ping.view?u=USER&p=PASS&v=1.16.1&c=curl&f=js
 ### 3. API Key 鉴权（`apiKey`）
 
 - 在账号页复制 **API Key**，客户端只填 Key，**不必**再填用户名/密码  
-- 与 `u`/`p`/`t`/`s` **互斥**，不要同时传  
+- 推荐只传 `apiKey`（或 `Authorization: Bearer <apiKey>`）。若客户端顺带传了 `u`，柠檬会忽略用户名、仍按 Key 登录  
+- 不要把 `apiKey` 与密码/Token（`p` / `t`+`s`）混用，否则返回错误 43  
+- 仅有用户名+密码框的客户端：用户名填柠檬账号，密码栏可直接填 API Key  
 - 属 OpenSubsonic 扩展；不支持 apiKey 的老客户端请用方式 1 或 2  
 
 账号页可「更换 API Key」使旧 Key 立即失效。

@@ -37,7 +37,14 @@
           <div class="song-info-main">
             <div class="song-info-name" :title="title">{{ title || '未知歌曲' }}</div>
             <div class="song-info-links" @click.capture="onMetaNavigate">
-              <TrackMetaLinks :singer="singer" :album="album" />
+              <TrackMetaLinks
+                :mode="metaMode"
+                :singer="singer"
+                :album="album"
+                :source="metaSource"
+                :album-id="metaAlbumId"
+                :artist-id="metaArtistId"
+              />
             </div>
           </div>
         </div>
@@ -84,7 +91,14 @@
       <div class="song-info-main">
         <div class="song-info-name" :title="title">{{ title || '未知歌曲' }}</div>
         <div class="song-info-links" @click.capture="onMetaNavigate">
-          <TrackMetaLinks :singer="singer" :album="album" />
+          <TrackMetaLinks
+            :mode="metaMode"
+            :singer="singer"
+            :album="album"
+            :source="metaSource"
+            :album-id="metaAlbumId"
+            :artist-id="metaArtistId"
+          />
         </div>
       </div>
     </div>
@@ -148,6 +162,18 @@ const singer = computed(() => (
   || ''
 ))
 const album = computed(() => String(fileMeta.value?.album || track.value?.album || '').trim())
+const metaSource = computed(() => String(track.value?.source || '').trim())
+const metaAlbumId = computed(() => String(
+  track.value?.albumId || track.value?.albumMid || track.value?.albummid || '',
+).trim())
+const metaArtistId = computed(() => String(
+  track.value?.artistId || track.value?.singerId || track.value?.singerMid || '',
+).trim())
+const metaMode = computed(() => (
+  filePath.value || metaSource.value === 'local' || !metaSource.value
+    ? 'library'
+    : 'online'
+))
 const cover = computed(() => {
   const fromTrack = coverUrl.value || track.value?.picUrl || track.value?.img || ''
   if (fromTrack) return fromTrack

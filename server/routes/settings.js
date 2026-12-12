@@ -44,28 +44,73 @@ import {
 
 export const settingsRouter = Router()
 
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return !h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0'
+}
+
+function parseHostHeader(raw) {
+  const hostHdr = String(raw || '').split(',')[0].trim()
+  if (!hostHdr) return { hostname: '', port: '' }
+  if (hostHdr.startsWith('[')) {
+    const m = hostHdr.match(/^\[([^\]]+)\](?::(\d+))?$/)
+    if (m) return { hostname: m[1], port: m[2] || '' }
+  }
+  const idx = hostHdr.lastIndexOf(':')
+  if (idx > 0 && /^\d+$/.test(hostHdr.slice(idx + 1))) {
+    return { hostname: hostHdr.slice(0, idx), port: hostHdr.slice(idx + 1) }
+  }
+  return { hostname: hostHdr, port: '' }
+}
+
+function formatHttpHost(hostname, port) {
+  const host = String(hostname || '').includes(':') && !String(hostname).startsWith('[')
+    ? `[${hostname}]`
+    : String(hostname || '')
+  return port ? `${host}:${port}` : host
+}
+
+/** 按当前接入请求推断第三方可连的服务根地址（公网域名/IP 优先，本机回环才退回局域网） */
+function resolveAccessServerUrl(req, { port, lanIp } = {}) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase() || 'http'
+  const hostRaw = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim()
+  const { hostname, port: hostPort } = parseHostHeader(hostRaw)
+  if (hostname && !isLoopbackHost(hostname)) {
+    return `${proto}://${formatHttpHost(hostname, hostPort)}`
+  }
+  const tcpHost = lanIp || '127.0.0.1'
+  return `http://${tcpHost}:${port}`
+}
+
 function buildSubsonicServerUrls(req) {
   const port = getServicePort()
   const runtime = getRuntimeListenHost()
   const lanIp = pickLanIpv4()
-  const tcpHost = lanIp || '127.0.0.1'
-  // 第三方 App 认 host:port；网页入口走统一网关
-  const serverUrl = `http://${tcpHost}:${port}`
+  const lanServerUrl = `http://${lanIp || '127.0.0.1'}:${port}`
+  // 按当前浏览器接入环境生成；公网打开就给公网 host，不要写死局域网 IP
+  const serverUrl = resolveAccessServerUrl(req, { port, lanIp })
   const restBaseUrl = `${serverUrl}/rest`
-  const hostHdr = String(req.get('host') || '').split(',')[0].trim()
-  const proto = req.protocol || 'http'
-  const webUrl = hostHdr ? `${proto}://${hostHdr}` : ''
+  const webUrl = serverUrl
+  const accessIsLan = Boolean(lanIp) && serverUrl.includes(lanIp)
   return {
     serverUrl,
     restBaseUrl,
     webUrl,
+    lanServerUrl,
     port,
     listenHost: runtime,
     lanIp: lanIp || '',
     native: isNativeRuntime(),
     gatewayHint: isNativeRuntime()
-      ? '飞牛桌面/App 经统一网关 /app/lemon-music 在系统浏览器打开；Amcfy 等第三方请用下方「服务根地址」（局域网 IP:端口）。'
-      : '',
+      ? (accessIsLan
+        ? '当前按局域网地址生成。若你是公网打开本页，请刷新；飞牛桌面经统一网关时，第三方 App 需能直连下方端口。'
+        : '当前按你打开本页的地址生成（公网/域名）。同局域网设备也可改用局域网地址。')
+      : (accessIsLan ? '' : '当前按你打开本页的地址生成；同局域网可改用局域网 IP:端口。'),
   }
 }
 
@@ -206,8 +251,8 @@ settingsRouter.get('/subsonic', (req, res) => {
       credentials,
       ...urls,
       tips: {
-        password: '三种鉴权：① 密码 u+p（登录密码或连接密码）；② Token u+t+s（必须先设连接密码）；③ apiKey（OpenSubsonic，勿与 u/p/t/s 混用）。',
-        apiKey: '支持 OpenSubsonic apiKey 的客户端可只填 API Key，无需用户名密码。',
+        password: '三种鉴权：① 密码 u+p（登录密码或连接密码）；② Token u+t+s（必须先设连接密码）；③ apiKey（OpenSubsonic；可顺带 u，勿与 p/t/s 混用）。',
+        apiKey: '支持 OpenSubsonic apiKey 的客户端可只填 API Key；密码框亦可填 Key。勿与连接密码/Token 同时传。',
         token: 'Token 鉴权客户端（如 Flacbox 默认）须先设置连接密码；密码框填连接密码，不是登录密码。',
         guests: '可为家人朋友单独创建 API Key 或连接密码，随时停用或删除，不影响主凭证。',
         network: urls.gatewayHint || '服务根地址供第三方 App 使用；须能访问该主机端口。',

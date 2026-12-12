@@ -1,11 +1,14 @@
-# 柠檬音乐 v1.2.33
+# 柠檬音乐 v1.2.34
 
 ## 本版重点
 
-- 修复 FPK 启用失败：`shared/pinyinInitial.js` 等未打进包，进程报 `ERR_MODULE_NOT_FOUND`；已并入 `server/shared` 随服务端打包
-- 承接 v1.2.32：搜歌稳定性、插件更新提示、箭头深链修复
+- Subsonic 服务根地址按当前接入环境生成（公网/域名打开即显示公网，局域网即局域网）
+- OpenSubsonic API Key / 连接密码鉴权与 Bearer 注入更稳
+- 发现页歌手、专辑可点；在线艺人进入本地艺人页并填充网络歌曲/专辑；专辑「0首」隐藏
+- 去掉设置页箭头一键深链（飞牛 App 内无法可靠唤起）；仍可手动复制连接信息到第三方客户端
+- 音源管理顶部排版整理：模式与全员默认合并、切换/监测分区更清晰
 
 ## 安装包
 
-- x86：`lemon-music-1.2.33-x86.fpk`
-- ARM：`lemon-music-1.2.33-arm.fpk`
+- x86：`lemon-music-1.2.34-x86.fpk`
+- ARM：`lemon-music-1.2.34-arm.fpk`

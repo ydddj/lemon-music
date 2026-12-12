@@ -1,5 +1,5 @@
 appname        = lemon-music
-version        = 1.2.33
+version        = 1.2.34
 display_name   = 柠檬音乐
 desc           = <b>本地音乐库、标签整理、播放、播客与网络电台</b>。支持 Subsonic / OpenSubsonic 与柠檬开放 API，第三方播放器可连本机曲库与播客。<br><br><b>亮点</b><br>· 音乐库：扫库、每日推荐、推荐歌单、漫游<br>· 播客 / 电台：订阅收听、拟物收音机、Radio Browser<br>· 文件：标签编辑、清理、伪 FLAC 检测、按歌手整理<br>· 播放：全屏逐字歌词、风格配色；在线试听优先直连 CDN<br><br><b>依赖</b>：应用中心 <b>Node.js v22</b>。目录可在安装向导或「访问权限」中指定；卸载可选保留配置。<br><br><b>免责声明</b>：仅供个人合法使用，请遵守当地法律与平台条款。
 platform       = arm

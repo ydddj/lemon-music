@@ -35,9 +35,20 @@
         </svg>
       </span>
     </button>
-    <div class="song-meta" @click="$emit('play')">
-      <div class="song-name" :title="cleanText(item.name)">{{ cleanText(item.name) }}</div>
-      <div class="song-sub" :title="subText">{{ subText }}</div>
+    <div class="song-meta">
+      <div class="song-name" :title="cleanText(item.name)" @click="$emit('play')">{{ cleanText(item.name) }}</div>
+      <TrackMetaLinks
+        v-if="hasMetaLinks"
+        class="song-sub"
+        mode="online"
+        :singer="metaSinger"
+        :album="metaAlbum"
+        :source="metaSource"
+        :album-id="metaAlbumId"
+        :artist-id="metaArtistId"
+        :show-album-link="showAlbum"
+      />
+      <div v-else class="song-sub">未知歌手</div>
     </div>
     <span v-if="showTime" class="song-time">{{ item.interval || '' }}</span>
     <div v-if="$slots.actions" class="song-actions" @click.stop>
@@ -49,7 +60,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import CoverArt from '../CoverArt.vue'
-import { cleanText, formatArtists } from '../../utils/text.js'
+import TrackMetaLinks from '../TrackMetaLinks.vue'
+import { cleanText } from '../../utils/text.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -59,11 +71,14 @@ const props = defineProps({
   selected: Boolean,
   selectable: Boolean,
   showTime: { type: Boolean, default: true },
-  showAlbum: Boolean,
+  /** 副行显示专辑并允许点击进专辑页；默认开 */
+  showAlbum: { type: Boolean, default: true },
   index: { type: Number, default: null },
   coverDisabled: Boolean,
   /** 首屏曲目封面优先加载，避免等整表滚完才出图 */
   eagerCover: Boolean,
+  /** 曲目无 source 时的平台回退（发现页当前音源） */
+  fallbackSource: { type: String, default: '' },
 })
 
 const emit = defineEmits(['play', 'toggle-select'])
@@ -76,12 +91,22 @@ let rippleTimer = 0
 let mql
 
 const coverSrc = computed(() => props.item?.picUrl || props.item?.img || '')
-const subText = computed(() => {
-  const singer = formatArtists(props.item?.singer) || cleanText(props.item?.singer) || '未知歌手'
-  if (!props.showAlbum) return singer
-  const album = cleanText(props.item?.album || props.item?.albumName || '')
-  return album ? `${singer} · ${album}` : singer
-})
+const metaSinger = computed(() => String(props.item?.singer || props.item?.artist || '').trim())
+const metaAlbum = computed(() => (
+  props.showAlbum
+    ? String(props.item?.album || props.item?.albumName || '').trim()
+    : ''
+))
+const metaSource = computed(() => String(
+  props.item?.source || props.fallbackSource || '',
+).trim())
+const metaAlbumId = computed(() => String(
+  props.item?.albumId || props.item?.albumMid || props.item?.albummid || '',
+).trim())
+const metaArtistId = computed(() => String(
+  props.item?.artistId || props.item?.singerId || props.item?.singerMid || '',
+).trim())
+const hasMetaLinks = computed(() => Boolean(metaSinger.value || metaAlbum.value))
 const showOverlay = computed(() => (
   isNarrow.value || hovered.value || props.playing || props.loading || rippling.value
 ))
@@ -229,19 +254,19 @@ onUnmounted(() => {
 .song-meta {
   min-width: 0;
   flex: 1;
+}
+.song-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
 }
-.song-name,
 .song-sub {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.song-name {
-  font-size: 13px;
-  font-weight: 500;
-}
-.song-sub {
   font-size: 12px;
   color: var(--text-muted);
   margin-top: 2px;

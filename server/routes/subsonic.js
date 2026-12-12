@@ -202,6 +202,14 @@ function mergeParams(req) {
   return { ...req.query, ...req.body }
 }
 
+/** 箭头等客户端用 Authorization: Bearer <apiKey> 挂自定义封面/头像；query 无 apiKey 时从 Header 补齐 */
+function apiKeyFromAuthorizationHeader(req) {
+  const header = String(req?.headers?.authorization || '').trim()
+  if (!header) return ''
+  const m = header.match(/^Bearer\s+(\S+)/i)
+  return m ? String(m[1] || '').trim() : ''
+}
+
 function actionName(req) {
   const raw = String(req.params.action || '').replace(/\.view$/i, '')
   return raw
@@ -209,6 +217,17 @@ function actionName(req) {
 
 function requireAuth(req, res) {
   const params = mergeParams(req)
+  if (!String(params.apiKey || '').trim()) {
+    const bearer = apiKeyFromAuthorizationHeader(req)
+    if (bearer) {
+      // 已有密码/token 时不把 Bearer 当成 apiKey，避免与 u+p / u+t+s 冲突成 43
+      const hasPasswordOrToken =
+        (params.p != null && String(params.p) !== '')
+        || String(params.t || '').trim()
+        || (params.s != null && String(params.s) !== '')
+      if (!hasPasswordOrToken) params.apiKey = bearer
+    }
+  }
   req.subsonicFormat = String(params.f || 'xml').toLowerCase()
   if (!params.v) {
     sendSubsonicError(res, req, 10, 'Required parameter is missing: v')
@@ -828,7 +847,7 @@ const handlers = {
   },
 
   getOpenSubsonicExtensions(req, res) {
-    // JSON 客户端期望数组；XML 也用同结构由构建器展开
+    // JSON 为数组；XML 由构建器展开为重复的 <openSubsonicExtensions name="…">（与 Navidrome 一致）
     return sendSubsonicOk(res, req, {
       openSubsonicExtensions: SUBSONIC_OPEN_EXTENSIONS.map((ext) => ({
         name: ext.name,
