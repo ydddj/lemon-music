@@ -52,7 +52,6 @@ import {
   setUserSourcePolicy,
 } from '../utils/activeSources.js'
 import {
-  validateExistingSourceIds,
   syncSourceSandboxes,
 } from '../utils/sourcePolicySync.js'
 import { requireAdmin, requireAuth } from '../middleware/auth.js'
@@ -463,10 +462,15 @@ function parseAdminSourcePolicyUpdate(body = {}, targetRole = 'user') {
   const hasIdsField = body.sourceIds != null || body.customSourceIds != null
   if (!hasPolicyField && !hasIdsField) return null
 
-  const rawPolicy = hasPolicyField ? body.sourcePolicy : 'custom'
-  const policy = normalizeSourcePolicy(rawPolicy, null)
+  if (!hasPolicyField) {
+    const err = new Error('不再支持个人自定义音源策略，仅支持 default / disabled')
+    err.status = 400
+    err.code = 'INVALID_SOURCE_POLICY'
+    throw err
+  }
+  const policy = normalizeSourcePolicy(body.sourcePolicy, null)
   if (!policy) {
-    const err = new Error('无效的音源策略，仅支持 default / custom / disabled')
+    const err = new Error('无效的音源策略，仅支持 default / disabled')
     err.status = 400
     err.code = 'INVALID_SOURCE_POLICY'
     throw err
@@ -477,12 +481,7 @@ function parseAdminSourcePolicyUpdate(body = {}, targetRole = 'user') {
     err.code = 'ADMIN_SOURCE_DISABLE_FORBIDDEN'
     throw err
   }
-  let validIds = null
-  if (policy === 'custom') {
-    const rawIds = body.sourceIds != null ? body.sourceIds : body.customSourceIds
-    validIds = rawIds != null ? validateExistingSourceIds(rawIds) : []
-  }
-  return { policy, validIds }
+  return { policy }
 }
 
 /** @deprecated 使用 withUserAccessFlags */
@@ -542,7 +541,7 @@ authRouter.post('/users', requireAuth, requireAdmin, async (req, res) => {
     let loadErrors = []
     if (sourcePolicyUpdate) {
       const prevUnion = getUnionActiveSourceIds()
-      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy, sourcePolicyUpdate.validIds)
+      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy)
       const synced = await syncSourceSandboxes(prevUnion)
       loadErrors = synced.loadErrors
     }
@@ -584,10 +583,10 @@ authRouter.put('/users/:id/source-policy', requireAuth, requireAdmin, async (req
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const parsed = parseAdminSourcePolicyUpdate(body, target.role)
     if (!parsed) {
-      return res.status(400).json({ error: '请提供有效的音源策略（default / custom / disabled）' })
+      return res.status(400).json({ error: '请提供有效的音源策略（default / disabled）', code: 'INVALID_SOURCE_POLICY' })
     }
     const prevUnion = getUnionActiveSourceIds()
-    setUserSourcePolicy(target.id, parsed.policy, parsed.validIds)
+    setUserSourcePolicy(target.id, parsed.policy)
     const { loadErrors } = await syncSourceSandboxes(prevUnion)
     res.json({ ok: true, user: withUserAccessFlags(target), loadErrors })
   } catch (e) {
@@ -624,7 +623,7 @@ authRouter.patch('/users/:id', requireAuth, requireAdmin, async (req, res) => {
 
     let loadErrors = []
     if (sourcePolicyUpdate) {
-      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy, sourcePolicyUpdate.validIds)
+      setUserSourcePolicy(user.id, sourcePolicyUpdate.policy)
       const synced = await syncSourceSandboxes(prevUnion)
       loadErrors = synced.loadErrors
     } else if (user.role === 'admin' && prevPolicy === 'disabled') {

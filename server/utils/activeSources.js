@@ -4,13 +4,46 @@ export const ACTIVE_SOURCE_KEY = 'source.active'
 export const SOURCE_POLICY_KEY = 'source.policy'
 const DEFAULT_INITIALIZED_KEY = 'source.defaultInitialized'
 
-export const SOURCE_POLICIES = new Set(['default', 'custom', 'disabled'])
+export const SOURCE_POLICIES = new Set(['default', 'disabled'])
 
-/** 规范化用户音源策略 */
+const sourcePolicyChangedListeners = new Set()
+
+/** 注册用户音源策略变更监听（例如禁用在线源时实时中止该账号在途下载） */
+export function onUserSourcePolicyChanged(listener) {
+  if (typeof listener !== 'function') return () => {}
+  sourcePolicyChangedListeners.add(listener)
+  return () => sourcePolicyChangedListeners.delete(listener)
+}
+
+/** 规范化用户音源策略（仅接受 default / disabled） */
 export function normalizeSourcePolicy(raw, fallback = 'default') {
   const v = String(raw || '').trim().toLowerCase()
   if (SOURCE_POLICIES.has(v)) return v
   return fallback
+}
+
+/**
+ * 解析数据库中已落库的原始音源策略值（严格 fail-closed）：
+ * - 未设置（null / undefined / 空串）及历史存量 'custom' → 平滑兼容为 'default'
+ * - 显式 'default' → 'default'
+ * - 显式 'disabled' 或任何不可识别/损坏的原始策略值 → 统一按 'disabled' 收紧，绝不静默折叠放权
+ */
+export function resolveStoredSourcePolicy(raw) {
+  if (raw == null) return 'default'
+  const v = String(raw).trim().toLowerCase()
+  if (!v || v === 'default' || v === 'custom') return 'default'
+  return 'disabled'
+}
+
+export function createSourceDisabledError(message = '管理员已禁用当前账号的在线音源权限') {
+  const err = new Error(message)
+  err.status = 403
+  err.code = 'SOURCE_POLICY_DISABLED'
+  return err
+}
+
+export function isUserSourceDisabled(userId = null) {
+  return Boolean(userId) && getUserSourcePolicy(userId) === 'disabled'
 }
 
 /** 解析已激活音源 ID 列表（兼容旧版单个字符串） */
@@ -79,45 +112,34 @@ export function setGlobalDefaultSourceIds(ids) {
 }
 
 /**
- * 读取用户的音源策略（严格只读，绝不惰性写库）：
- * - 显式配置了 source.policy → 按其返回（default | custom | disabled）
- * - 历史老用户无 source.policy：
- *   - 个人 source.active 非空 → 视为 custom（平滑保留历史自定义不丢失）
- *   - 个人 source.active 为空或未设置 → 视为 default（修复旧版写死 '[]' 导致无音源的问题）
+ * 读取用户的音源策略（严格只读，绝不惰性写库；未知/损坏值 fail-closed）：
+ * - 未设置（null / 空串）、'default' 以及历史存量 'custom' → 返回 'default'（跟随管理员维护的全员默认启用源）
+ * - 'disabled' 以及数据库中出现的任何不可识别/损坏的原始策略值 → 统一 fail-closed 返回 'disabled'
  */
 export function getUserSourcePolicy(userId = null) {
   if (!userId) return 'default'
   const rawPolicy = readUserSettingRaw(userId, SOURCE_POLICY_KEY)
-  if (rawPolicy != null) {
-    const normalized = normalizeSourcePolicy(rawPolicy, null)
-    if (normalized) return normalized
-  }
-  const rawActive = readUserSettingRaw(userId, ACTIVE_SOURCE_KEY)
-  if (rawActive != null && parseActiveSourceIds(rawActive).length > 0) {
-    return 'custom'
-  }
-  return 'default'
+  return resolveStoredSourcePolicy(rawPolicy)
 }
 
-/** 读取用户独立配置的自定义源列表（仅 custom 语义下生效） */
-export function getUserCustomSourceIds(userId = null) {
-  if (!userId) return []
-  return parseActiveSourceIds(readUserSettingRaw(userId, ACTIVE_SOURCE_KEY))
+/**
+ * @deprecated 个人自定义音源模式已移除；保留导出兼容，固定返回空数组。
+ */
+export function getUserCustomSourceIds(_userId = null) {
+  return []
 }
 
 /**
  * 读取用户当前生效的激活音源 ID 列表（严格只读，不产生写副作用）：
  * - 无 userId：返回全员默认列表
  * - disabled：严格 fail-closed 返回 []
- * - custom：返回个人自定义 source.active
- * - default：实时动态跟随全局默认 settings['source.active']
+ * - default（含历史 custom 平滑回落）：实时动态跟随全局默认 settings['source.active']
  */
 export function getStoredActiveSourceIds(userId = null) {
   if (!userId) return getGlobalActiveSourceIds()
 
   const policy = getUserSourcePolicy(userId)
   if (policy === 'disabled') return []
-  if (policy === 'custom') return getUserCustomSourceIds(userId)
   return getGlobalActiveSourceIds()
 }
 
@@ -135,48 +157,39 @@ export function getUserSourceAccessSummary(userId = null) {
     }
   }
   const policy = getUserSourcePolicy(userId)
-  const customSourceIds = policy === 'custom' ? getUserCustomSourceIds(userId) : []
-  const effectiveSourceIds = policy === 'disabled'
-    ? []
-    : (policy === 'custom' ? customSourceIds : globalDefaultIds)
+  const effectiveSourceIds = policy === 'disabled' ? [] : globalDefaultIds
   return {
     sourcePolicy: policy,
     isFollowingDefault: policy === 'default',
     effectiveSourceIds,
     effectiveSourceCount: effectiveSourceIds.length,
-    customSourceIds,
+    customSourceIds: [],
     globalDefaultIds,
   }
 }
 
 /**
- * 保存激活音源列表：
- * - userId 为空：保存全员默认激活源
- * - userId 非空：保存该用户个人自定义激活源，并将策略切换为 custom
+ * 保存全员默认激活音源列表（方案 B 不再支持用户级独立 custom 源；
+ * 保留第二参数以兼容历史内部调用，均写入全员默认 settings['source.active']）。
  */
-export function saveActiveSourceIds(ids, userId = null) {
+export function saveActiveSourceIds(ids, _userId = null) {
   const unique = normalizeIds(ids)
-  if (!userId) {
-    return setGlobalDefaultSourceIds(unique)
-  }
-  writeUserSetting(userId, SOURCE_POLICY_KEY, 'custom')
-  writeUserSetting(userId, ACTIVE_SOURCE_KEY, unique.length ? JSON.stringify(unique) : '[]')
-  return unique
+  return setGlobalDefaultSourceIds(unique)
 }
 
-export function addActiveSourceId(id, userId = null) {
+export function addActiveSourceId(id, _userId = null) {
   const sid = String(id || '').trim()
-  const ids = getStoredActiveSourceIds(userId)
+  const ids = getGlobalActiveSourceIds()
   if (sid && !ids.includes(sid)) ids.push(sid)
-  return saveActiveSourceIds(ids, userId)
+  return setGlobalDefaultSourceIds(ids)
 }
 
-export function removeActiveSourceId(id, userId = null) {
+export function removeActiveSourceId(id, _userId = null) {
   const sid = String(id || '').trim()
-  return saveActiveSourceIds(getStoredActiveSourceIds(userId).filter((x) => x !== sid), userId)
+  return setGlobalDefaultSourceIds(getGlobalActiveSourceIds().filter((x) => x !== sid))
 }
 
-/** 重置用户为跟随全局默认模式（清除个人 source.active，写 source.policy = default） */
+/** 重置用户为跟随全局默认模式（清除历史个人 source.active，写 source.policy = default） */
 export function resetUserActiveSourcesToDefault(userId) {
   if (!userId) return getGlobalActiveSourceIds()
   writeUserSetting(userId, SOURCE_POLICY_KEY, 'default')
@@ -184,33 +197,27 @@ export function resetUserActiveSourcesToDefault(userId) {
   return getGlobalActiveSourceIds()
 }
 
-/** 管理员设置指定用户的音源策略（default | custom | disabled） */
-export function setUserSourcePolicy(userId, policy, customIds = null) {
+/** 管理员设置指定用户的音源策略（仅支持 default | disabled） */
+export function setUserSourcePolicy(userId, policy) {
   if (!userId) throw new Error('缺少用户 ID')
   const normalized = normalizeSourcePolicy(policy, null)
   if (!normalized) {
-    throw new Error('无效的音源策略，仅支持 default / custom / disabled')
+    const err = new Error('无效的音源策略，仅支持 default / disabled')
+    err.status = 400
+    err.code = 'INVALID_SOURCE_POLICY'
+    throw err
   }
-  if (normalized === 'default') {
-    writeUserSetting(userId, SOURCE_POLICY_KEY, 'default')
-    deleteUserSetting(userId, ACTIVE_SOURCE_KEY)
-    return getUserSourceAccessSummary(userId)
+  writeUserSetting(userId, SOURCE_POLICY_KEY, normalized)
+  deleteUserSetting(userId, ACTIVE_SOURCE_KEY)
+  for (const listener of sourcePolicyChangedListeners) {
+    try {
+      listener({ userId, policy: normalized })
+    } catch {}
   }
-  if (normalized === 'disabled') {
-    writeUserSetting(userId, SOURCE_POLICY_KEY, 'disabled')
-    deleteUserSetting(userId, ACTIVE_SOURCE_KEY)
-    return getUserSourceAccessSummary(userId)
-  }
-  // custom
-  const nextIds = Array.isArray(customIds)
-    ? normalizeIds(customIds)
-    : getStoredActiveSourceIds(userId)
-  writeUserSetting(userId, SOURCE_POLICY_KEY, 'custom')
-  writeUserSetting(userId, ACTIVE_SOURCE_KEY, nextIds.length ? JSON.stringify(nextIds) : '[]')
   return getUserSourceAccessSummary(userId)
 }
 
-/** 从所有用户（及全局默认）中移除某音源激活 */
+/** 从全局默认（及历史用户表残留）中移除某音源激活 */
 export function removeActiveSourceIdFromAllUsers(id) {
   const sid = String(id || '').trim()
   if (!sid) return getGlobalActiveSourceIds()
@@ -222,7 +229,8 @@ export function removeActiveSourceIdFromAllUsers(id) {
     const parsed = parseActiveSourceIds(row.value)
     if (!parsed.includes(sid)) continue
     const next = parsed.filter((x) => x !== sid)
-    writeUserSetting(row.user_id, ACTIVE_SOURCE_KEY, next.length ? JSON.stringify(next) : '[]')
+    if (next.length) writeUserSetting(row.user_id, ACTIVE_SOURCE_KEY, JSON.stringify(next))
+    else deleteUserSetting(row.user_id, ACTIVE_SOURCE_KEY)
   }
   const global = getGlobalActiveSourceIds()
   const nextGlobal = global.filter((x) => x !== sid)
@@ -232,47 +240,27 @@ export function removeActiveSourceIdFromAllUsers(id) {
   return nextGlobal
 }
 
-/** 启动与同步用：全员默认激活源 + 所有 custom 用户激活源的并集（严格排除 disabled 用户） */
+/** 启动与同步用：全员默认激活源列表（不再存在个人 custom 源） */
 export function getUnionActiveSourceIds() {
-  const set = new Set(getGlobalActiveSourceIds())
-  const rows = getDB().prepare(
-    'SELECT user_id, key, value FROM user_settings WHERE key IN (?, ?)',
-  ).all(ACTIVE_SOURCE_KEY, SOURCE_POLICY_KEY)
-
-  const byUser = new Map()
-  for (const row of rows) {
-    let rec = byUser.get(row.user_id)
-    if (!rec) {
-      rec = { policy: null, activeRaw: null }
-      byUser.set(row.user_id, rec)
-    }
-    if (row.key === SOURCE_POLICY_KEY) rec.policy = normalizeSourcePolicy(row.value, null)
-    else if (row.key === ACTIVE_SOURCE_KEY) rec.activeRaw = row.value
-  }
-
-  for (const rec of byUser.values()) {
-    if (rec.policy === 'disabled' || rec.policy === 'default') continue
-    const ids = parseActiveSourceIds(rec.activeRaw)
-    for (const id of ids) set.add(id)
-  }
-  return [...set]
+  return getGlobalActiveSourceIds()
 }
 
-/** 是否仍有全局默认或任意 custom 用户激活了该音源 */
+/** 该音源是否处于全员默认激活列表中 */
 export function isSourceActiveForAnyUser(id) {
   const sid = String(id || '').trim()
   if (!sid) return false
-  return getUnionActiveSourceIds().includes(sid)
+  return getGlobalActiveSourceIds().includes(sid)
 }
 
-/** 列出当前实际生效使用某音源的全部用户 ID（覆盖 default 跟随用户与 custom 用户，排除 disabled） */
+/** 列出当前实际生效使用某音源的全部用户 ID（覆盖所有非 disabled 用户） */
 export function listUserIdsUsingSource(sourceId) {
   const sid = String(sourceId || '').trim()
   if (!sid) return []
+  if (!getGlobalActiveSourceIds().includes(sid)) return []
   const users = getDB().prepare('SELECT id FROM users').all()
   const out = []
   for (const u of users) {
-    if (getStoredActiveSourceIds(u.id).includes(sid)) out.push(u.id)
+    if (getUserSourcePolicy(u.id) !== 'disabled') out.push(u.id)
   }
   return out
 }
@@ -281,10 +269,8 @@ export function listUserIdsUsingSource(sourceId) {
  * 启动平滑升级迁移（幂等）：
  * 1. 若全局默认 settings['source.active'] 仍为空且尚未显式初始化，
  *    自动从现有管理员账号的非空激活源中提取有效音源填充为全员默认（只执行一次，不覆盖后续管理员清空操作）；
- * 2. 清理历史版本惰性写死的无策略空行（无 source.policy 且 source.active 为空），
- *    让旧建普通用户（如 mubridge/家庭成员）自动恢复跟随全局默认；
- * 3. 对历史已拥有非空个人 source.active 且无 source.policy 的用户显式落盘 source.policy = 'custom'，
- *    确保其自定义列表永不丢失。
+ * 2. 清理历史版本惰性写死的无策略空行（无 source.policy 且 source.active 为空）；
+ * 3. 不破坏历史 custom 数据，运行时一律按 default 平滑回落跟随全员默认。
  */
 export function migrateGlobalActiveSourcesToUsers() {
   const db = getDB()
@@ -319,10 +305,8 @@ export function migrateGlobalActiveSourcesToUsers() {
     const rawActive = readUserSettingRaw(user.id, ACTIVE_SOURCE_KEY)
     if (rawActive == null) continue
     const parsed = parseActiveSourceIds(rawActive)
-    if (parsed.length > 0) {
-      writeUserSetting(user.id, SOURCE_POLICY_KEY, 'custom')
-    } else {
-      // 清除旧版惰性复制留下的 '[]'，使其动态跟随全局默认
+    if (!parsed.length) {
+      // 清除旧版惰性复制留下的 '[]'
       deleteUserSetting(user.id, ACTIVE_SOURCE_KEY)
     }
   }

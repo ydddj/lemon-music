@@ -3,7 +3,7 @@ import { Router } from 'express'
 import { isAllowedMediaPath, getMusicPathsForUser, getDownloadSavePath } from '../utils/filePaths.js'
 import { getAllCachedTracks } from '../utils/libraryCache.js'
 import { hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { isPlaceholderName } from '../utils/filenameParse.js'
 import {
   scanLossyLibraryTracks,
@@ -95,6 +95,10 @@ qualityUpgradeRouter.post('/scan', (req, res) => {
 qualityUpgradeRouter.post('/match', async (req, res) => {
   try {
     const userId = req.user?.id
+    if (isUserSourceDisabled(userId)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     if (!hasActiveSource(getStoredActiveSourceIds(userId))) {
       return res.status(400).json(noSourcePayload())
     }
@@ -142,6 +146,10 @@ qualityUpgradeRouter.post('/match', async (req, res) => {
 qualityUpgradeRouter.post('/start', (req, res) => {
   try {
     const userId = req.user?.id
+    if (isUserSourceDisabled(userId)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     if (!hasActiveSource(getStoredActiveSourceIds(userId))) {
       return res.status(400).json(noSourcePayload())
     }

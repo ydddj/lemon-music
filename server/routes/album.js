@@ -2,10 +2,18 @@
 import { searchAlbums, fetchAlbum } from '../plugin/onlineMediaRegistry.js'
 import { requireOnlineMediaCapability } from '../plugin/guards.js'
 import { getDisplaySources } from '../utils/displaySources.js'
+import { createSourceDisabledError, isUserSourceDisabled } from '../utils/activeSources.js'
 import { formatUserError } from '../utils/userError.js'
 
 export const albumRouter = Router()
 albumRouter.use(requireOnlineMediaCapability())
+albumRouter.use((req, res, next) => {
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
+  return next()
+})
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 

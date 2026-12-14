@@ -383,7 +383,12 @@
         <p class="downgrade-desc">{{ noActiveSourcePrompt.message }}</p>
         <div class="downgrade-actions">
           <button class="btn-ghost" type="button" @click="clearNoActiveSourcePrompt">关闭</button>
-          <router-link to="/settings?tab=source" class="btn-primary fault-settings-btn" @click="clearNoActiveSourcePrompt">前往设置 → 音源管理</router-link>
+          <router-link
+            v-if="noActiveSourcePrompt.canManageSource !== false && currentUser?.role === 'admin'"
+            to="/settings?tab=source"
+            class="btn-primary fault-settings-btn"
+            @click="clearNoActiveSourcePrompt"
+          >前往设置 → 音源管理</router-link>
         </div>
       </div>
     </div>
@@ -1623,9 +1628,9 @@ function toggleTheme() {
 }
 
 function resetSessionScopedAppState() {
+  try { resetPluginUiState() } catch {}
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
-  try { resetPluginUiState() } catch {}
   downgradePrompt.value = null
   downgradeQueue.splice(0, downgradeQueue.length)
   downloadSourcePrompt.value = null
@@ -1714,14 +1719,15 @@ watch(
     if (valid && userId) {
       if ((prevId && prevId !== userId) || (prevRole && role && prevRole !== role)) {
         resetSessionScopedAppState()
+      } else if (!prevId) {
+        resetPluginUiState()
       }
       initLibraryUserData(api, currentUser.value).catch(() => {})
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
       initSessionScopedAppState()
     } else {
-      resetPluginUiState()
-      resetLibraryUserData()
+      resetSessionScopedAppState()
     }
   },
   { immediate: true },

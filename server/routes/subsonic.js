@@ -169,7 +169,7 @@ import {
   updateUserByAdmin,
   updateUserPassword,
 } from '../utils/auth.js'
-import { getUnionActiveSourceIds } from '../utils/activeSources.js'
+import { getUnionActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { syncSourceSandboxes } from '../utils/sourcePolicySync.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
 import { isDownloadAllowedForUser } from '../utils/downloadPermission.js'
@@ -3114,7 +3114,7 @@ handlers.getVideos = async (req, res) => {
         count: page.count,
         total: page.total,
         hasMore: page.hasMore,
-        pluginReady: isMvPluginReady(),
+        pluginReady: isMvPluginReady() && !isUserSourceDisabled(req.user?.id),
       },
     })
   } catch (e) {

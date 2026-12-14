@@ -584,7 +584,10 @@ export async function searchRadioBrowserDetailed(opts = {}) {
 
   try {
     const remote = await fetchRadioBrowserRemote(query)
-    scheduleIndexUpsert(remote)
+    if (remote.length) {
+      // 同步回写公共电台索引，确保客户端拿到搜索结果后立刻点播时服务端可按索引验真
+      try { upsertRadioBrowserStations(remote) } catch {}
+    }
     if (remote.length) {
       const localInPage = remote.filter((s) => localUuids.has(s.stationuuid)).length
       return {

@@ -32,6 +32,16 @@ import {
   PLUGIN_ACCESS_ALL,
   sanitizeAccessOverrides,
 } from './accessControl.js'
+import { getUserSourcePolicy } from '../utils/activeSources.js'
+
+const ONLINE_SOURCE_CAPABILITIES = new Set([
+  'onlineSearch',
+  'discover',
+  'playUrlResolve',
+  'onlineDownload',
+  'sourceManage',
+  'onlineSubsonic',
+])
 
 /** 首次启动默认启用：官方预置播客 / 电台（MV / 在线音源等为第三方，不内置） */
 const DEFAULT_ENABLED = ['lemon.podcast', 'lemon.radio']
@@ -554,20 +564,62 @@ export async function bootPlugins({ force = false } = {}) {
   }
 }
 
-export function getPluginBootstrap({ user } = {}) {
+export function getPluginBootstrap(userOrOpts = null, deps = {}) {
+  const isOptsObject = Boolean(
+    userOrOpts
+    && typeof userOrOpts === 'object'
+    && (
+      Object.prototype.hasOwnProperty.call(userOrOpts, 'user')
+      || Object.prototype.hasOwnProperty.call(userOrOpts, 'getUserSourcePolicyFn')
+    ),
+  )
+  const user = isOptsObject ? (userOrOpts.user || null) : (userOrOpts || null)
+  const effectiveDeps = isOptsObject ? { ...userOrOpts, ...deps } : (deps || {})
+
+  const getPolicyFn = typeof effectiveDeps?.getUserSourcePolicyFn === 'function'
+    ? effectiveDeps.getUserSourcePolicyFn
+    : getUserSourcePolicy
+  let sourcePolicy = 'default'
+  if (user?.id) {
+    try {
+      const resolved = getPolicyFn(user.id)
+      sourcePolicy = resolved === 'default' || resolved === 'disabled' ? resolved : 'disabled'
+    } catch {
+      // fail-closed：读取账号策略发生异常时一律按 disabled 收紧在线能力，严禁回退 default
+      sourcePolicy = 'disabled'
+    }
+  }
+  const sourceDisabled = sourcePolicy === 'disabled'
   const isAdmin = user?.role === 'admin'
   const canAccess = (pluginId) => isAdmin || getEffectivePluginAccess(pluginId) !== PLUGIN_ACCESS_ADMIN
   const catalog = listPluginCatalog({ includeAdminOnly: isAdmin })
+
+  const hiddenCaps = new Set()
+  if (sourceDisabled) {
+    for (const c of ONLINE_SOURCE_CAPABILITIES) hiddenCaps.add(c)
+  } else if (!isAdmin) {
+    hiddenCaps.add('sourceManage')
+  }
+
   const rawRegistry = snapshotRegistry()
-  const visibleDetails = rawRegistry.details.filter((row) => canAccess(row.pluginId))
+  const visibleDetails = (rawRegistry.details || []).filter((row) => (
+    canAccess(row?.pluginId) && !hiddenCaps.has(row?.id)
+  ))
   const visibleCapabilities = [...new Set(visibleDetails.map((row) => row.id))].sort()
   const visibleCapSet = new Set(visibleCapabilities)
   const hasVisibleCap = (capId) => visibleCapSet.has(capId)
   const rawUi = getPluginUiSnapshot()
   const ui = {
-    nav: rawUi.nav.filter((row) => canAccess(row.pluginId)),
-    routes: rawUi.routes.filter((row) => canAccess(row.pluginId)),
+    nav: (rawUi.nav || []).filter((row) => canAccess(row.pluginId)),
+    routes: (rawUi.routes || []).filter((row) => canAccess(row.pluginId)),
   }
+
+  const hasOnlineSearch = hasVisibleCap('onlineSearch')
+  const hasDiscover = hasVisibleCap('discover')
+  const hasPlayUrl = hasVisibleCap('playUrlResolve')
+  const hasOnlineDownload = hasVisibleCap('onlineDownload')
+  const hasSourceManage = hasVisibleCap('sourceManage')
+  const hasOnlineSubsonic = hasVisibleCap('onlineSubsonic')
 
   return {
     ...catalog,
@@ -582,16 +634,17 @@ export function getPluginBootstrap({ user } = {}) {
       hasPodcast: hasVisibleCap('podcast'),
       hasRadio: hasVisibleCap('radio'),
       hasMv: hasVisibleCap('mv'),
-      hasOnlineSearch: hasVisibleCap('onlineSearch'),
-      hasDiscover: hasVisibleCap('discover'),
-      hasPlayUrl: hasVisibleCap('playUrlResolve'),
-      hasOnlineDownload: hasVisibleCap('onlineDownload'),
-      // 音源管理 UI 随音源包；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
-      hasSourceManage: hasVisibleCap('sourceManage'),
+      hasOnlineSearch,
+      hasDiscover,
+      hasPlayUrl,
+      hasOnlineDownload,
+      // 音源管理 UI 仅管理员可见；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
+      hasSourceManage,
       hasLyricCoverMeta: true,
-      hasOnlineSubsonic: hasVisibleCap('onlineSubsonic'),
-      hasAnyOnline: ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload', 'sourceManage', 'onlineSubsonic']
-        .some((c) => hasVisibleCap(c)),
+      hasOnlineSubsonic,
+      hasAnyOnline: hasOnlineSearch || hasDiscover || hasPlayUrl || hasOnlineDownload || hasSourceManage || hasOnlineSubsonic,
+      sourcePolicy,
+      onlineDisabled: sourceDisabled,
     },
   }
 }

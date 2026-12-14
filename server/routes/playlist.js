@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { AVAILABLE_SOURCES, fetchPlaylist, fetchRecommendPlaylists } from '../plugin/onlineMediaRegistry.js'
 import { requireOnlineMediaCapability } from '../plugin/guards.js'
 import { fetchPluginSheet } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { getDisplaySources } from '../utils/displaySources.js'
 import { formatUserError } from '../utils/userError.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
@@ -14,6 +14,14 @@ import {
 
 export const playlistRouter = Router()
 playlistRouter.use(requireOnlineMediaCapability())
+playlistRouter.use((req, res, next) => {
+  if (req.path === '/sources') return next()
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
+  return next()
+})
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 const playlistLimiter = createLimiter(3)

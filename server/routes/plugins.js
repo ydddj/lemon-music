@@ -124,7 +124,7 @@ pluginsRouter.get('/', (req, res) => {
 
 pluginsRouter.get('/bootstrap', (req, res) => {
   try {
-    res.json({ ok: true, data: getPluginBootstrap({ user: req.user }) })
+    res.json({ ok: true, data: getPluginBootstrap({ user: req.user || null }) })
   } catch (e) {
     res.status(500).json({ error: formatUserError(e, '读取插件状态失败') })
   }

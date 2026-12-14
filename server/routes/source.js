@@ -14,11 +14,12 @@ import {
   clearSourceUpdateAlert,
 } from '../sourceManager.js'
 import {
+  createSourceDisabledError,
   getGlobalActiveSourceIds,
   getStoredActiveSourceIds,
   getUnionActiveSourceIds,
   getUserSourceAccessSummary,
-  getUserSourcePolicy,
+  isUserSourceDisabled,
   addActiveSourceId,
   removeActiveSourceId,
   removeActiveSourceIdFromAllUsers,
@@ -178,20 +179,27 @@ function repairUnnamedSourceNames() {
 }
 
 function assertUserSourceNotDisabled(userId) {
-  if (getUserSourcePolicy(userId) === 'disabled') {
-    const err = new Error('管理员已禁用当前账号的在线音源权限')
-    err.status = 403
-    err.code = 'SOURCE_POLICY_DISABLED'
-    throw err
+  if (isUserSourceDisabled(userId)) {
+    throw createSourceDisabledError()
   }
+}
+
+function requireSourceWriteAdmin(req, res, next) {
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
+  return requireAdmin(req, res, next)
 }
 
 sourceRouter.get('/list', (req, res) => {
   // 勿在每次列表时 refreshStoredSourceMeta：会把全部脚本读进内存并同步解析，大音源导入后易把事件循环卡住
   repairUnnamedSourceNames()
   const summary = getUserSourceAccessSummary(req.user?.id)
+  const isDisabledUser = summary.sourcePolicy === 'disabled' && req.user?.role !== 'admin'
   const activeIds = new Set(summary.effectiveSourceIds)
-  const globalDefaultSet = new Set(summary.globalDefaultIds)
+  const visibleDefaultIds = isDisabledUser ? [] : summary.globalDefaultIds
+  const globalDefaultSet = new Set(visibleDefaultIds)
   const healthMap = getAllSourceHealth()
   const probeView = getSourceProbeStatus()
   const rows = getDB().prepare('SELECT id, name, description, author, version, homepage, sources FROM user_apis').all()
@@ -212,7 +220,7 @@ sourceRouter.get('/list', (req, res) => {
       sources: items,
       sourcePolicy: summary.sourcePolicy,
       isFollowingDefault: summary.isFollowingDefault,
-      globalDefaultIds: summary.globalDefaultIds,
+      globalDefaultIds: visibleDefaultIds,
       activeIds: summary.effectiveSourceIds,
     })
   }
@@ -222,10 +230,12 @@ sourceRouter.get('/list', (req, res) => {
 /** 读取全员默认激活源 ID 与当前账号音源策略（不泄露脚本源码或凭据） */
 sourceRouter.get('/default-active', (req, res) => {
   const summary = getUserSourceAccessSummary(req.user?.id)
+  const isDisabledUser = summary.sourcePolicy === 'disabled' && req.user?.role !== 'admin'
+  const visibleDefaultIds = isDisabledUser ? [] : summary.globalDefaultIds
   res.json({
     ok: true,
-    ids: summary.globalDefaultIds,
-    count: summary.globalDefaultIds.length,
+    ids: visibleDefaultIds,
+    count: visibleDefaultIds.length,
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
     activeIds: summary.effectiveSourceIds,
@@ -237,7 +247,7 @@ sourceRouter.put('/default-active', requireAdmin, async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const rawIds = body.copyFromCurrent
-      ? getStoredActiveSourceIds(req.user?.id)
+      ? getGlobalActiveSourceIds()
       : body.ids
     const validIds = validateExistingSourceIds(rawIds)
     const prevUnion = getUnionActiveSourceIds()
@@ -252,6 +262,7 @@ sourceRouter.put('/default-active', requireAdmin, async (req, res) => {
       sourcePolicy: summary.sourcePolicy,
       isFollowingDefault: summary.isFollowingDefault,
       activeIds: summary.effectiveSourceIds,
+      globalDefaultIds: summary.globalDefaultIds,
     })
   } catch (e) {
     const status = Number(e.status) || 500
@@ -259,10 +270,12 @@ sourceRouter.put('/default-active', requireAdmin, async (req, res) => {
   }
 })
 
-/** 个人一键恢复跟随全局默认激活源（disabled 策略严格拒绝） */
-sourceRouter.post('/reset-default', async (req, res) => {
+/**
+ * 历史兼容接口：方案 B 已移除个人自定义模式，普通用户调用按 fail-closed 拦截（403）；
+ * 管理员调用幂等对齐当前全员默认激活源。
+ */
+sourceRouter.post('/reset-default', requireSourceWriteAdmin, async (req, res) => {
   try {
-    assertUserSourceNotDisabled(req.user?.id)
     const prevUnion = getUnionActiveSourceIds()
     const activeIds = resetUserActiveSourcesToDefault(req.user.id)
     const { loadErrors } = await syncSourceSandboxes(prevUnion)
@@ -939,7 +952,7 @@ function normalizeSourceIds(raw) {
   return [...new Set(list.map((id) => String(id || '').trim()).filter(Boolean))]
 }
 
-async function activateUserApi(id, userId) {
+async function activateUserApi(id) {
   const row = getDB().prepare('SELECT * FROM user_apis WHERE id = ?').get(id)
   if (!row) {
     const err = new Error('音源不存在')
@@ -959,7 +972,7 @@ async function activateUserApi(id, userId) {
   const sources = alreadyLoaded
     ? (getActiveSources().find((s) => s.id === row.id)?.sources || JSON.parse(row.sources || '{}'))
     : await loadSource(row.id, row.script)
-  const ids = addActiveSourceId(row.id, userId)
+  const ids = addActiveSourceId(row.id)
   getDB().prepare(`
     UPDATE user_apis SET name = ?, description = ?, author = ?, version = ?, homepage = ?, sources = ? WHERE id = ?
   `).run(fields.name, fields.description, fields.author, fields.version, fields.homepage, JSON.stringify(sources), row.id)
@@ -968,8 +981,8 @@ async function activateUserApi(id, userId) {
   return { id: row.id, sources, name: fields.name, activeIds: ids }
 }
 
-function deactivateUserApi(id, userId) {
-  const ids = removeActiveSourceId(id, userId)
+function deactivateUserApi(id) {
+  const ids = removeActiveSourceId(id)
   if (!isSourceActiveForAnyUser(id)) unloadSource(id)
   return ids
 }
@@ -986,20 +999,15 @@ function deleteUserApi(id) {
     .catch(() => {})
 }
 
-sourceRouter.post('/batch/activate', async (req, res) => {
-  try {
-    assertUserSourceNotDisabled(req.user?.id)
-  } catch (e) {
-    return res.status(e.status || 403).json({ error: e.message, code: e.code })
-  }
+sourceRouter.post('/batch/activate', requireSourceWriteAdmin, async (req, res) => {
   const ids = normalizeSourceIds(req.body?.ids)
   if (!ids.length) return res.status(400).json({ error: '请选择要启用的音源' })
   const results = []
   const errors = []
-  let activeIds = getStoredActiveSourceIds(req.user.id)
+  let activeIds = getGlobalActiveSourceIds()
   for (const id of ids) {
     try {
-      const result = await activateUserApi(id, req.user.id)
+      const result = await activateUserApi(id)
       activeIds = result.activeIds
       results.push({ id, name: result.name, sources: result.sources })
     } catch (e) {
@@ -1017,26 +1025,23 @@ sourceRouter.post('/batch/activate', async (req, res) => {
     results,
     errors,
     activeIds,
+    globalDefaultIds: summary.globalDefaultIds,
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
     mergedSources: getMergedSources(activeIds),
   })
 })
 
-sourceRouter.post('/batch/deactivate', (req, res) => {
-  try {
-    assertUserSourceNotDisabled(req.user?.id)
-  } catch (e) {
-    return res.status(e.status || 403).json({ error: e.message, code: e.code })
-  }
+sourceRouter.post('/batch/deactivate', requireSourceWriteAdmin, (req, res) => {
   const ids = normalizeSourceIds(req.body?.ids)
   if (!ids.length) return res.status(400).json({ error: '请选择要停用的音源' })
-  let activeIds = getStoredActiveSourceIds(req.user.id)
-  for (const id of ids) activeIds = deactivateUserApi(id, req.user.id)
+  let activeIds = getGlobalActiveSourceIds()
+  for (const id of ids) activeIds = deactivateUserApi(id)
   const summary = getUserSourceAccessSummary(req.user.id)
   res.json({
     ok: true,
     activeIds,
+    globalDefaultIds: summary.globalDefaultIds,
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
   })
@@ -1061,16 +1066,16 @@ sourceRouter.post('/batch/delete', requireAdmin, (req, res) => {
   })
 })
 
-sourceRouter.post('/activate/:id', async (req, res) => {
+sourceRouter.post('/activate/:id', requireSourceWriteAdmin, async (req, res) => {
   try {
-    assertUserSourceNotDisabled(req.user?.id)
-    const result = await activateUserApi(req.params.id, req.user.id)
+    const result = await activateUserApi(req.params.id)
     const summary = getUserSourceAccessSummary(req.user.id)
     res.json({
       ok: true,
       sources: result.sources,
       name: result.name,
       activeIds: result.activeIds,
+      globalDefaultIds: summary.globalDefaultIds,
       sourcePolicy: summary.sourcePolicy,
       isFollowingDefault: summary.isFollowingDefault,
       mergedSources: getMergedSources(result.activeIds),
@@ -1090,30 +1095,21 @@ sourceRouter.post('/activate/:id', async (req, res) => {
   }
 })
 
-sourceRouter.post('/deactivate/:id', (req, res) => {
-  try {
-    assertUserSourceNotDisabled(req.user?.id)
-  } catch (e) {
-    return res.status(e.status || 403).json({ error: e.message, code: e.code })
-  }
-  const ids = deactivateUserApi(req.params.id, req.user.id)
+sourceRouter.post('/deactivate/:id', requireSourceWriteAdmin, (req, res) => {
+  const ids = deactivateUserApi(req.params.id)
   const summary = getUserSourceAccessSummary(req.user.id)
   res.json({
     ok: true,
     activeIds: ids,
+    globalDefaultIds: summary.globalDefaultIds,
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
   })
 })
 
-sourceRouter.post('/deactivate', (req, res) => {
-  try {
-    assertUserSourceNotDisabled(req.user?.id)
-  } catch (e) {
-    return res.status(e.status || 403).json({ error: e.message, code: e.code })
-  }
-  const prev = getStoredActiveSourceIds(req.user.id)
-  saveActiveSourceIds([], req.user.id)
+sourceRouter.post('/deactivate', requireSourceWriteAdmin, (req, res) => {
+  const prev = getGlobalActiveSourceIds()
+  saveActiveSourceIds([])
   for (const id of prev) {
     if (!isSourceActiveForAnyUser(id)) unloadSource(id)
   }
@@ -1121,6 +1117,7 @@ sourceRouter.post('/deactivate', (req, res) => {
   res.json({
     ok: true,
     activeIds: [],
+    globalDefaultIds: summary.globalDefaultIds,
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
   })
@@ -1128,6 +1125,7 @@ sourceRouter.post('/deactivate', (req, res) => {
 
 sourceRouter.get('/active', (req, res) => {
   const summary = getUserSourceAccessSummary(req.user?.id)
+  const isDisabledUser = summary.sourcePolicy === 'disabled' && req.user?.role !== 'admin'
   const ids = summary.effectiveSourceIds
   const loaded = new Set(getActiveSourceIds())
   const list = getActiveSources()
@@ -1136,7 +1134,7 @@ sourceRouter.get('/active', (req, res) => {
   const metaFields = {
     sourcePolicy: summary.sourcePolicy,
     isFollowingDefault: summary.isFollowingDefault,
-    globalDefaultIds: summary.globalDefaultIds,
+    globalDefaultIds: isDisabledUser ? [] : summary.globalDefaultIds,
   }
   if (!list.length) {
     return res.json({ id: null, ids, sources: {}, list: [], ...metaFields })
@@ -1153,12 +1151,16 @@ sourceRouter.get('/active', (req, res) => {
 
 sourceRouter.post('/request', async (req, res) => {
   try {
+    assertUserSourceNotDisabled(req.user?.id)
     const { source, action, info } = req.body
     const result = await requestSource(source, action, info, {
       allowedSourceIds: getStoredActiveSourceIds(req.user?.id),
     })
     res.json({ ok: true, data: result })
   } catch (e) {
+    if (e.status === 403) {
+      return res.status(403).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+    }
     const { formatUserError } = await import('../utils/userError.js')
     res.status(500).json({ error: formatUserError(e, '音源请求失败，请稍后重试') })
   }

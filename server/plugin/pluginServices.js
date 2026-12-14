@@ -34,7 +34,7 @@ import {
 } from '../utils/filePaths.js'
 import { sanitizePathSegment } from '../utils/downloadPath.js'
 import { hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
 import { assertWriteTargetBinding, captureFileIdentity, writeMeta } from '../meta.js'
 
@@ -542,6 +542,10 @@ export function createPluginServices({ pluginId, permissions, enqueueImpl, probe
     const source = String(track.source || '').trim()
     if (!name || !source || source === 'local') {
       throw Object.assign(new Error('曲目缺少有效的 name 或在线 source'), { code: 'INVALID_TRACK' })
+    }
+
+    if (isUserSourceDisabled(user.id)) {
+      throw createSourceDisabledError()
     }
 
     if (!hasActiveSource(getStoredActiveSourceIds(user.id))) {

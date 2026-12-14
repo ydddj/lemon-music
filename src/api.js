@@ -225,10 +225,6 @@ export const api = {
       body: payload,
       timeout: 60000,
     }),
-    resetToDefault: () => request('/source/reset-default', {
-      method: 'POST',
-      timeout: 30000,
-    }),
     importScript: (script, { confirmTrusted = false } = {}) => request('/source/import', {
       method: 'POST',
       body: { script, confirmTrusted: Boolean(confirmTrusted) },

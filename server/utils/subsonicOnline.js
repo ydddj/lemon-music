@@ -46,7 +46,7 @@ import {
   fetchPluginAlbum,
   fetchPluginSheet,
 } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from './activeSources.js'
+import { getStoredActiveSourceIds, isUserSourceDisabled } from './activeSources.js'
 import { getSourceFallbackMode } from './sourceFallback.js'
 import { extractMusicUrl } from './sourceResult.js'
 import { isPlatformEnabled } from './enabledPlatforms.js'
@@ -503,6 +503,7 @@ function commitEnrichedSnap(userId, want, source, songId, cur, patch = {}) {
 export async function enrichOnlineSongSnapshot(userId, key, snap = null) {
   const want = String(key || '').trim()
   if (!want || !userId) return snap
+  if (isUserSourceDisabled(userId)) return snap
   let cur = snap && typeof snap === 'object' ? { ...snap, key: want } : findOnlineSnapshot(userId, want)
   if (readableSnapTitle(cur) && String(cur?.singer || cur?.artist || '').trim()) return cur
 
@@ -896,7 +897,7 @@ export async function searchOnlinePlaylists(userId, query, {
   const q = String(query || '').trim()
   const limit = Math.min(100, Math.max(1, Number(size) || 30))
   const off = Math.max(0, Math.min(5000, Number(offset) || 0))
-  if (!q || !userId) return []
+  if (!q || !userId || isUserSourceDisabled(userId)) return []
 
   const allowedSourceIds = getStoredActiveSourceIds(userId)
   const preferSource = String(source || '').trim()
@@ -944,6 +945,7 @@ export async function searchOnlinePlaylists(userId, query, {
 }
 
 async function loadOnlinePlaylistData(userId, source, playlistId) {
+  if (isUserSourceDisabled(userId)) return null
   const allowedSourceIds = getStoredActiveSourceIds(userId)
   const cacheKey = buildPlaylistCacheKey(source, playlistId, false)
   return getOrFetchPlaylist(cacheKey, async () => {
@@ -954,6 +956,7 @@ async function loadOnlinePlaylistData(userId, source, playlistId) {
 
 /** 网络歌单详情（柠檬扩展 getOnlinePlaylist；标准 getPlaylist 也可传 op-） */
 export async function getOnlinePlaylistDetail(userId, onlinePlaylistId) {
+  if (isUserSourceDisabled(userId)) return null
   const parsed = parseOnlinePlaylistId(onlinePlaylistId)
   if (!parsed) return null
   const snap = findOnlinePlaylistSnapshot(userId, parsed.key) || {
@@ -1089,7 +1092,7 @@ export async function searchOnlineCatalog(userId, query, {
   const sLimit = Math.min(100, Math.max(0, Number(songLimit) || 0))
   const aLimit = Math.min(100, Math.max(0, Number(albumLimit) || 0))
   const arLimit = Math.min(100, Math.max(0, Number(artistLimit) || 0))
-  if (!q || !userId || (sLimit <= 0 && aLimit <= 0 && arLimit <= 0)) {
+  if (!q || !userId || isUserSourceDisabled(userId) || (sLimit <= 0 && aLimit <= 0 && arLimit <= 0)) {
     return { song: [], album: [], artist: [] }
   }
 
@@ -1221,6 +1224,7 @@ export async function searchOnlineSongs(userId, query, { limit = 20, offset = 0 
 }
 
 async function loadOnlineAlbumData(userId, source, albumId) {
+  if (isUserSourceDisabled(userId)) return null
   const allowedSourceIds = getStoredActiveSourceIds(userId)
   const cacheKey = buildAlbumCacheKey(source, albumId)
   return getOrFetchAlbum(cacheKey, async () => {
@@ -1231,6 +1235,7 @@ async function loadOnlineAlbumData(userId, source, albumId) {
 
 /** getAlbum / getMusicDirectory：网络专辑详情 */
 export async function getOnlineAlbumDetail(userId, onlineAlbumId) {
+  if (isUserSourceDisabled(userId)) return null
   const parsed = parseOnlineAlbumId(onlineAlbumId)
   if (!parsed) return null
   const snap = findOnlineAlbumSnapshot(userId, parsed.key) || {
@@ -1302,6 +1307,7 @@ export async function getOnlineAlbumDetail(userId, onlineAlbumId) {
 
 /** getArtist：网络艺人 → 用艺人名搜专辑 */
 export async function getOnlineArtistDetail(userId, onlineArtistId) {
+  if (isUserSourceDisabled(userId)) return null
   const name = parseOnlineArtistId(onlineArtistId)
   if (!name) return null
   const snap = findOnlineArtistSnapshot(userId, name) || { name }
@@ -1375,6 +1381,11 @@ async function resolveOnlinePlayUrl(userId, snap, { params = {}, isDownload = fa
   if (!source || source === 'local') {
     const err = new Error('Song not found')
     err.code = 70
+    throw err
+  }
+  if (isUserSourceDisabled(userId)) {
+    const err = new Error('管理员已禁用当前账号的在线音源权限')
+    err.code = 50
     throw err
   }
   if (!isPlatformEnabled(userId, source)) {

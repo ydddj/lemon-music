@@ -7,6 +7,7 @@ import {
   getDiscoverRegions,
 } from '../plugin/onlineMediaRegistry.js'
 import { getDisplaySources } from '../utils/displaySources.js'
+import { createSourceDisabledError, isUserSourceDisabled } from '../utils/activeSources.js'
 import { formatUserError } from '../utils/userError.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
 import {
@@ -17,6 +18,13 @@ import { requirePluginCapability } from '../plugin/guards.js'
 
 export const discoverRouter = Router()
 discoverRouter.use(requirePluginCapability('discover', '请先在插件商店安装并启用在线音源插件'))
+discoverRouter.use((req, res, next) => {
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
+  return next()
+})
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 const discoverLimiter = createLimiter(4)

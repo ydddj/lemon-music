@@ -154,6 +154,43 @@ export function getRadioBrowserStationFromIndex(stationuuid) {
   return rowToStation(row)
 }
 
+function normalizeComparableHttpUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
+export function getRadioBrowserStationByUrlFromIndex(url) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return null
+  const target = String(url || '').trim()
+  if (!target) return null
+  const stmt = db.prepare('SELECT * FROM radio_browser_index WHERE url = ? LIMIT 1')
+  let row = stmt.get(target)
+  if (!row) {
+    const normalized = normalizeComparableHttpUrl(target)
+    if (normalized && normalized !== target) {
+      row = stmt.get(normalized)
+    }
+    if (!row && normalized) {
+      try {
+        const parsed = new URL(normalized)
+        if (parsed.pathname === '/' && !parsed.search && !parsed.hash && normalized.endsWith('/')) {
+          row = stmt.get(normalized.slice(0, -1))
+        }
+      } catch {}
+    }
+  }
+  return rowToStation(row)
+}
+
 function escapeLike(s) {
   return String(s || '').replace(/[\\%_]/g, (ch) => `\\${ch}`)
 }

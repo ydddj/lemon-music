@@ -137,10 +137,8 @@ export function ensurePluginUiSync() {
   watching = true
   watch(
     () => [pluginBootstrapReady.value, pluginUiRoutes.value],
-    async () => {
-      if (!pluginBootstrapReady.value && (getToken() || isSessionValid.value)) {
-        await refreshPluginBootstrap().catch(() => {})
-      }
+    () => {
+      // 仅根据当前 bootstrap 路由表做同步注册/卸载；切号重置为未就绪时绝不反手用旧会话重拉 bootstrap
       syncPluginUiRoutes()
     },
     { immediate: true, deep: true },
