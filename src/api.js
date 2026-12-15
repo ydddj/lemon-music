@@ -225,10 +225,6 @@ export const api = {
       body: payload,
       timeout: 60000,
     }),
-    resetToDefault: () => request('/source/reset-default', {
-      method: 'POST',
-      timeout: 30000,
-    }),
     importScript: (script, { confirmTrusted = false } = {}) => request('/source/import', {
       method: 'POST',
       body: { script, confirmTrusted: Boolean(confirmTrusted) },
@@ -266,9 +262,12 @@ export const api = {
       body: id ? { id } : {},
       timeout: 180000,
     }),
-    updateSource: (id, url) => request(`/source/update/${encodeURIComponent(id)}`, {
+    updateSource: (id, url, { confirmTrusted = false } = {}) => request(`/source/update/${encodeURIComponent(id)}`, {
       method: 'POST',
-      body: url ? { url } : {},
+      body: {
+        ...(url ? { url } : {}),
+        confirmTrusted: Boolean(confirmTrusted),
+      },
       timeout: 90000,
     }),
     exportScript: (id) => request(`/source/${encodeURIComponent(id)}/export`),
@@ -854,9 +853,13 @@ export const api = {
   },
   backup: {
     export: () => request('/backup/export', { timeout: 60000 }),
-    import: (payload, mode = 'replace') => request('/backup/import', {
+    import: (payload, mode = 'replace', { confirmTrusted = false } = {}) => request('/backup/import', {
       method: 'POST',
-      body: { ...payload, mode },
+      body: {
+        ...payload,
+        mode,
+        ...(confirmTrusted ? { confirmTrusted: true } : {}),
+      },
       timeout: 60000,
     }),
     /** 管理员：立即写入下载目录 lemon-backups/ */
@@ -958,6 +961,7 @@ export const api = {
     }),
     enable: (id) => request('/plugins/enable', { method: 'POST', body: { id } }),
     disable: (id) => request('/plugins/disable', { method: 'POST', body: { id } }),
+    setAccess: (id, access) => request('/plugins/access', { method: 'PUT', body: { id, access } }),
     uninstall: (id) => request('/plugins/uninstall', { method: 'POST', body: { id } }),
     importZip: async (file) => {
       const form = new FormData()

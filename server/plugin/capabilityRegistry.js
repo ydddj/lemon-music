@@ -6,6 +6,7 @@
 import { unregisterPluginHttp } from './httpRegistry.js'
 import { unregisterPluginUi } from './uiRegistry.js'
 import { unsubscribePluginEvents } from './eventBus.js'
+import { forgetPluginDefaultAccess } from './accessControl.js'
 
 export const PLUGIN_API_VERSION = 1
 
@@ -68,6 +69,7 @@ export function unregisterPlugin(pluginId) {
   unregisterPluginHttp(id)
   unregisterPluginUi(id)
   unsubscribePluginEvents(id)
+  forgetPluginDefaultAccess(id)
 }
 
 export function hasCapability(capabilityId) {

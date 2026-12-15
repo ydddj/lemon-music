@@ -27,8 +27,10 @@ import {
 } from './subsonicIds.js'
 import {
   findOnlineAlbumSnapshot,
+  findOnlineSnapshot,
   rememberOnlineAlbumSnapshotFromFav,
   rememberOnlineArtistSnapshotFromFav,
+  toChildOnlineSong,
   toOnlineAlbum,
   toOnlineArtist,
 } from './subsonicOnline.js'
@@ -1127,13 +1129,28 @@ export function recentSongs(userId, { size = 50, offset = 0 } = {}) {
   for (const row of data.recentPlays || []) {
     if (isRadioOrPodcastPlayRow(row)) continue
     const track = resolvePlayRowTrack(row, dirs)
-    if (!track) continue
-    const id = trackIdOf(track)
-    if (!id || seen.has(id)) continue
-    seen.add(id)
+    if (track) {
+      const id = trackIdOf(track)
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      const playedAt = playRowPlayedAt(row)
+      out.push({
+        ...toChildSong(track),
+        played: new Date(playedAt).toISOString(),
+      })
+      continue
+    }
+    // 在线曲目快照（如 wy:/kw:/qq:）：本地库无同名曲时仍以 ol-... 返回，与 getStarred2 口径一致
+    const key = String(row?.key || '').trim()
+    if (!key || key.startsWith('local:')) continue
+    const cachedSnap = findOnlineSnapshot(userId, key)
+    const mergedSnap = cachedSnap ? { ...cachedSnap, ...row, key } : { ...row, key }
+    const child = toChildOnlineSong(mergedSnap, key, { userId })
+    if (!child?.id || seen.has(child.id)) continue
+    seen.add(child.id)
     const playedAt = playRowPlayedAt(row)
     out.push({
-      ...toChildSong(track),
+      ...child,
       played: new Date(playedAt).toISOString(),
     })
   }

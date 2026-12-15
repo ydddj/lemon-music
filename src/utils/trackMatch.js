@@ -10,6 +10,7 @@ import {
   findSameSongIndex,
   mergeSameSongSnapshots,
   dedupeSameSongs,
+  mergeRecentPlaysLists,
 } from '../../shared/songIdentity.js'
 
 export {
@@ -24,6 +25,7 @@ export {
   findSameSongIndex,
   mergeSameSongSnapshots,
   dedupeSameSongs,
+  mergeRecentPlaysLists,
 }
 
 const MATCH_THRESHOLD = 7

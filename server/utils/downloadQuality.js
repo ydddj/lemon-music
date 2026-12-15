@@ -199,7 +199,7 @@ export function encodeDownloadUrlSafe(rawUrl) {
  * @param {{ assertUrlFn?: (url: string) => Promise<any> }} [opts]
  * @returns {Promise<string>}
  */
-export async function assertSafeDownloadUrl(rawUrl, { assertUrlFn = assertPublicHttpUrl } = {}) {
+export async function assertSafeDownloadUrl(rawUrl, { assertUrlFn = assertPublicHttpUrl, onValidated } = {}) {
   const safeUrl = encodeDownloadUrlSafe(rawUrl)
   if (!safeUrl || !/^https?:\/\//i.test(safeUrl)) {
     throw new SafeHttpUrlError('仅允许 http/https')
@@ -209,7 +209,8 @@ export async function assertSafeDownloadUrl(rawUrl, { assertUrlFn = assertPublic
     err.code = 'ENCRYPTED_AUDIO_URL'
     throw err
   }
-  await assertUrlFn(safeUrl)
+  const validated = await assertUrlFn(safeUrl)
+  if (typeof onValidated === 'function') onValidated(validated)
   return safeUrl
 }
 

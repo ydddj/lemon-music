@@ -97,6 +97,11 @@ router.beforeEach(async (to, from) => {
     return '/library'
   }
 
+  if (to.path === '/settings/source-probe' && currentUser.value?.role !== 'admin') {
+    finishRouteLoading()
+    return '/settings'
+  }
+
   if (to.path === '/download' || to.path.startsWith('/download/')) {
     if (!canUseDownload.value) {
       finishRouteLoading()
@@ -109,11 +114,11 @@ router.beforeEach(async (to, from) => {
     const flags = pluginFlags.value
     if ((to.path === '/search' || to.path.startsWith('/search/')) && !flags.hasOnlineSearch && !flags.hasAnyOnline) {
       finishRouteLoading()
-      return { path: '/plugins', query: { need: 'onlineSearch' } }
+      return flags.onlineDisabled ? '/library' : { path: '/plugins', query: { need: 'onlineSearch' } }
     }
     if ((to.path === '/discover' || to.path.startsWith('/discover/')) && !flags.hasDiscover && !flags.hasAnyOnline) {
       finishRouteLoading()
-      return { path: '/plugins', query: { need: 'discover' } }
+      return flags.onlineDisabled ? '/library' : { path: '/plugins', query: { need: 'discover' } }
     }
     if ((to.path === '/podcasts' || to.path.startsWith('/podcasts/')) && !flags.hasPodcast) {
       finishRouteLoading()

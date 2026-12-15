@@ -3,7 +3,7 @@
     <div class="source-probe-head">
       <div>
         <h3 v-if="showTitle" class="source-probe-title">音源状态监测</h3>
-        <p class="source-probe-desc">按周期探测各激活音源的平台取链；结果写入权重排序，连续失败可自动关闭解析。</p>
+        <p class="source-probe-desc">按周期探测各激活音源的平台取链；结果按耗时决定播放取链顺序（快先慢后），连续失败可自动关闭解析。</p>
       </div>
       <div class="source-probe-actions">
         <button

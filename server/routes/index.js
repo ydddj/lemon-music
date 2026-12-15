@@ -19,9 +19,9 @@ import { backupRouter } from './backup.js'
 import { podcastRouter } from './podcast.js'
 import { radioRouter } from './radio.js'
 import { dlnaRouter } from './dlna.js'
-import { pluginsRouter, sendPluginAsset } from './plugins.js'
+import { handlePluginPublicHttp, pluginsRouter, sendPluginAsset } from './plugins.js'
 import { openApiPublicRouter } from './openApi.js'
-import { requireAuth, requireStreamAuth } from '../middleware/auth.js'
+import { optionalAuth, requireAuth, requireStreamAuth } from '../middleware/auth.js'
 import { isTicketEligibleRequest } from '../utils/streamTicket.js'
 import { featureUsageMiddleware } from '../utils/featureUsage.js'
 
@@ -33,8 +33,11 @@ apiRouter.use(openApiPublicRouter)
 apiRouter.use('/auth', authRouter)
 apiRouter.use('/health', healthRouter)
 
-// 插件前端 ES module / CSS：浏览器 dynamic import 不带 Authorization，须在鉴权前放行
-apiRouter.get('/plugins/assets/:pluginId/*relPath', sendPluginAsset)
+// 插件前端 ES module / CSS：浏览器 dynamic import 不带 Authorization，经 optionalAuth 解析 Cookie/Token 后按插件权限拦截
+apiRouter.get('/plugins/assets/:pluginId/*relPath', optionalAuth, sendPluginAsset)
+
+// 插件声明 routes.public 时注册的公开子路由（免全局 Web 会话鉴权，由插件自身或 api.services.authenticateRequest 控制访问）
+apiRouter.use('/plugins/pub/:pluginId', handlePluginPublicHttp)
 
 // 媒体票据仅限明确的媒体播放/封面/代理 GET/HEAD 路由；其余业务与管理接口一律强制会话鉴权
 apiRouter.use((req, res, next) => {

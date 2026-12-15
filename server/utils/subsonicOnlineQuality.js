@@ -6,7 +6,7 @@ const SUBSONIC_DEFAULT_DOWNLOAD_ORDER = ['flac24bit', 'flac', '320k', '128k']
 /** 试听偏好「原音质」：按曲目最高可用档取链，非真实音质 token */
 export function isOriginalPlayQuality(raw) {
   const q = String(raw || '').trim().toLowerCase()
-  return q === 'original' || q === '原音质' || q === 'source'
+  return q === 'original' || q === '原音质' || q === '原格式' || q === 'source'
 }
 
 export function normalizeSubsonicOnlineQuality(raw) {

@@ -17,6 +17,15 @@ import {
   onlineMvIdOf,
   parseOnlineMvId,
 } from './subsonicIds.js'
+import { isUserSourceDisabled } from './activeSources.js'
+
+function createSubsonicSourceDisabledError() {
+  const err = new Error('管理员已禁用当前账号的在线音源权限')
+  err.code = 50
+  err.status = 403
+  err.reasonCode = 'SOURCE_POLICY_DISABLED'
+  return err
+}
 
 const MV_SNAP_TTL_MS = 6 * 60 * 60 * 1000
 const MV_SNAP_MAX = 2000
@@ -168,6 +177,9 @@ export async function searchOnlineMvs(userId, query, {
   platform = 'all',
   page,
 } = {}) {
+  if (isUserSourceDisabled(userId)) {
+    throw createSubsonicSourceDisabledError()
+  }
   const api = await loadCommunityMvApi()
   if (!api) {
     const err = new Error('未安装或未启用 community.mv 插件')
@@ -203,6 +215,9 @@ export async function listOnlineMvs(userId, {
   type,
   order,
 } = {}) {
+  if (isUserSourceDisabled(userId)) {
+    return { video: [], platform: String(platform || 'all'), offset: 0, count: 0, total: 0, hasMore: false }
+  }
   const api = await loadCommunityMvApi()
   if (!api) {
     return { video: [], platform: String(platform || 'all'), offset: 0, count: 0, total: 0 }
@@ -229,6 +244,9 @@ export async function listOnlineMvs(userId, {
 }
 
 export async function getOnlineMvDetail(userId, onlineMvId) {
+  if (isUserSourceDisabled(userId)) {
+    throw createSubsonicSourceDisabledError()
+  }
   const parsed = parseOnlineMvId(onlineMvId)
   if (!parsed) return null
   let snap = findMvSnapshot(userId, onlineMvId)
@@ -267,6 +285,7 @@ export async function getOnlineMvDetail(userId, onlineMvId) {
 }
 
 export async function coverArtForOnlineMv(userId, onlineMvId, size = 0) {
+  if (isUserSourceDisabled(userId)) return null
   let snap = findMvSnapshot(userId, onlineMvId)
   let pic = String(snap?.cover || snap?.picUrl || snap?.img || '').trim()
   if (!pic) {
@@ -293,6 +312,14 @@ export async function coverArtForOnlineMv(userId, onlineMvId, size = 0) {
 export async function streamOnlineMv(req, res, onlineMvId) {
   const parsed = parseOnlineMvId(onlineMvId)
   if (!parsed) return { ok: false, code: 70, message: 'Video not found' }
+  if (isUserSourceDisabled(req?.user?.id)) {
+    return {
+      ok: false,
+      code: 50,
+      message: '管理员已禁用当前账号的在线音源权限',
+      reasonCode: 'SOURCE_POLICY_DISABLED',
+    }
+  }
   if (!isMvPluginReady()) {
     return { ok: false, code: 50, message: '未安装或未启用 community.mv 插件' }
   }

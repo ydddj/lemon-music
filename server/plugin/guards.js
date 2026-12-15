@@ -1,5 +1,6 @@
-import { hasCapability } from './capabilityRegistry.js'
+import { getCapabilityOwner, hasCapability } from './capabilityRegistry.js'
 import { isOnlineMediaBound } from './onlineMediaRegistry.js'
+import { canUserAccessPlugin } from './accessControl.js'
 
 export function pluginCapabilityDenied(capabilityId, message) {
   const err = new Error(message || `能力未启用：${capabilityId}`)
@@ -9,9 +10,30 @@ export function pluginCapabilityDenied(capabilityId, message) {
   return err
 }
 
-export function assertPluginCapability(capabilityId, message) {
-  if (hasCapability(capabilityId)) return
-  throw pluginCapabilityDenied(capabilityId, message)
+export function pluginAdminOnlyError(capabilityId) {
+  const err = new Error('仅管理员可使用该插件')
+  err.status = 403
+  err.code = 'PLUGIN_ADMIN_ONLY'
+  err.capabilityId = capabilityId
+  return err
+}
+
+function checkCapabilityAccess(capabilityId, user) {
+  if (!hasCapability(capabilityId)) return 'disabled'
+  const owner = getCapabilityOwner(capabilityId)
+  if (owner && !canUserAccessPlugin(owner, user)) return 'admin_only'
+  return 'ok'
+}
+
+export function assertPluginCapability(capabilityId, message, user) {
+  const status = checkCapabilityAccess(capabilityId, user)
+  if (status === 'ok') return
+  if (status === 'admin_only' && arguments.length >= 3) {
+    throw pluginAdminOnlyError(capabilityId)
+  }
+  if (status === 'disabled') {
+    throw pluginCapabilityDenied(capabilityId, message)
+  }
 }
 
 function denyCapability(res, capabilityId, message) {
@@ -22,26 +44,42 @@ function denyCapability(res, capabilityId, message) {
   })
 }
 
-/** Express 中间件：缺能力则 403 */
+function denyAdminOnly(res, capabilityId) {
+  return res.status(403).json({
+    error: '仅管理员可使用该插件',
+    code: 'PLUGIN_ADMIN_ONLY',
+    capabilityId,
+  })
+}
+
+/** Express 中间件：缺能力或无权限则 403 */
 export function requirePluginCapability(capabilityId, message) {
-  return (_req, res, next) => {
-    if (hasCapability(capabilityId)) return next()
+  return (req, res, next) => {
+    const status = checkCapabilityAccess(capabilityId, req.user)
+    if (status === 'ok') return next()
+    if (status === 'admin_only') return denyAdminOnly(res, capabilityId)
     return denyCapability(res, capabilityId, message)
   }
 }
 
+function checkAnyOnlineCapabilities(capIds, user) {
+  let sawAdminOnly = false
+  for (const capId of capIds) {
+    const status = checkCapabilityAccess(capId, user)
+    if (status === 'ok') return 'ok'
+    if (status === 'admin_only') sawAdminOnly = true
+  }
+  if (sawAdminOnly) return 'admin_only'
+  return isOnlineMediaBound() ? 'ok' : 'disabled'
+}
+
 /** 在线媒体（搜索/专辑/歌单等）：任一在线能力或已 bind 即可 */
 export function requireOnlineMediaCapability(message) {
-  return (_req, res, next) => {
-    if (
-      isOnlineMediaBound()
-      || hasCapability('onlineSearch')
-      || hasCapability('discover')
-      || hasCapability('playUrlResolve')
-      || hasCapability('onlineDownload')
-    ) {
-      return next()
-    }
+  const caps = ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload']
+  return (req, res, next) => {
+    const status = checkAnyOnlineCapabilities(caps, req.user)
+    if (status === 'ok') return next()
+    if (status === 'admin_only') return denyAdminOnly(res, 'onlineSearch')
     return denyCapability(
       res,
       'onlineSearch',
@@ -52,14 +90,11 @@ export function requireOnlineMediaCapability(message) {
 
 /** 网络下载入队：onlineDownload 或在线媒体已就绪 */
 export function requireOnlineDownloadCapability(message) {
-  return (_req, res, next) => {
-    if (
-      hasCapability('onlineDownload')
-      || isOnlineMediaBound()
-      || hasCapability('playUrlResolve')
-    ) {
-      return next()
-    }
+  const caps = ['onlineDownload', 'playUrlResolve']
+  return (req, res, next) => {
+    const status = checkAnyOnlineCapabilities(caps, req.user)
+    if (status === 'ok') return next()
+    if (status === 'admin_only') return denyAdminOnly(res, 'onlineDownload')
     return denyCapability(
       res,
       'onlineDownload',

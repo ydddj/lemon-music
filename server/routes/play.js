@@ -3,7 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import needle from 'needle'
 import { requestSourceWithMeta, hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { buildMusicInfo } from '../utils/musicInfo.js'
 import { fetchTrackLyric, fetchTrackCover } from '../utils/trackMeta.js'
 import { resolveCoverUrl } from '../utils/cover.js'
@@ -30,7 +30,7 @@ import { buildSourceFallbackOffer, buildSourceInfoPayload, getSourceFallbackMode
 import { extractMusicUrl } from '../utils/sourceResult.js'
 import { appendStreamToken } from '../utils/streamAuth.js'
 import { clampTicketTtl, createStreamTicket, ticketClaimsFromStreamUrl } from '../utils/streamTicket.js'
-import { assertPublicHttpUrl, isLikelyPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, isLikelyPublicHttpUrl, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { resolvePathByTrackId } from '../utils/libraryCache.js'
 import { ensureApePlayWav } from '../utils/apePlay.js'
 import { buildMusicCdnHeaders } from '../utils/musicCdnHeaders.js'
@@ -56,6 +56,10 @@ import { isPlatformEnabled } from '../utils/enabledPlatforms.js'
 import { AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import { getEpisodeForUser } from '../utils/podcastStore.js'
 import { getStationForUser, resolveStreamUrl } from '../utils/radioStore.js'
+import {
+  getRadioBrowserStationFromIndex,
+  getRadioBrowserStationByUrlFromIndex,
+} from '../utils/radioBrowserIndex.js'
 
 export const playRouter = Router()
 
@@ -183,6 +187,103 @@ function httpError(status, message, extra = {}) {
   return e
 }
 
+const NON_ONLINE_PROXY_URL_TTL_MS = 12 * 60 * 60 * 1000
+const NON_ONLINE_PROXY_URL_MAX = 4000
+/** 经由 resolvePlayStreamRel 合法签发的播客/电台代理地址白名单，防止 disabled 账号手拼 ?source=radio|podcast 绕过 */
+const allowedNonOnlineProxyUrls = new Map()
+
+function nonOnlineProxyKey(userId, source, url) {
+  return `${String(userId || '')}|${String(source || '').trim().toLowerCase()}|${String(url || '').trim()}`
+}
+
+export function rememberAllowedNonOnlineProxyUrl(userId, source, url) {
+  const src = String(source || '').trim().toLowerCase()
+  const target = String(url || '').trim()
+  if (!userId || (src !== 'podcast' && src !== 'radio') || !target) return
+  const key = nonOnlineProxyKey(userId, src, target)
+  allowedNonOnlineProxyUrls.set(key, Date.now() + NON_ONLINE_PROXY_URL_TTL_MS)
+  while (allowedNonOnlineProxyUrls.size > NON_ONLINE_PROXY_URL_MAX) {
+    const oldest = allowedNonOnlineProxyUrls.keys().next().value
+    allowedNonOnlineProxyUrls.delete(oldest)
+  }
+}
+
+function isAllowedNonOnlineProxyUrl(userId, source, url) {
+  const src = String(source || '').trim().toLowerCase()
+  const target = String(url || '').trim()
+  if (!userId || (src !== 'podcast' && src !== 'radio') || !target) return false
+  const key = nonOnlineProxyKey(userId, src, target)
+  const exp = allowedNonOnlineProxyUrls.get(key)
+  if (!exp) return false
+  if (exp < Date.now()) {
+    allowedNonOnlineProxyUrls.delete(key)
+    return false
+  }
+  return true
+}
+
+function normalizeComparableHttpUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 仅当最终待播放的电台 URL 能在服务端公共目录索引（radio_browser_index）中被验真匹配时，
+ * 才视为服务端可验证的合法电台来源；个人收藏（radio_stations）允许普通用户自由写入与改址，
+ * 绝不能凭收藏归属或 externalId 信任被改写过的 URL。
+ */
+function resolveVerifiedRadioStation({ station, lookupId, directUrl }) {
+  if (station) {
+    const candidateUrl = String(station.url || '').trim()
+    let catalog = candidateUrl ? getRadioBrowserStationByUrlFromIndex(candidateUrl) : null
+    if (!catalog && candidateUrl && station.externalId) {
+      const byExt = getRadioBrowserStationFromIndex(station.externalId)
+      const extNorm = normalizeComparableHttpUrl(byExt?.url)
+      const candNorm = normalizeComparableHttpUrl(candidateUrl)
+      if (byExt && extNorm && candNorm && extNorm === candNorm) {
+        catalog = byExt
+      }
+    }
+    return {
+      verifiedCatalogStation: catalog || null,
+      rawUrl: String(catalog?.url || candidateUrl || '').trim(),
+    }
+  }
+
+  if (lookupId) {
+    const byId = getRadioBrowserStationFromIndex(lookupId)
+    if (byId?.url) {
+      return {
+        verifiedCatalogStation: byId,
+        rawUrl: String(byId.url).trim(),
+      }
+    }
+  }
+
+  const candidateUrl = String(directUrl || '').trim()
+  if (candidateUrl) {
+    const byUrl = getRadioBrowserStationByUrlFromIndex(candidateUrl)
+    if (byUrl?.url) {
+      return {
+        verifiedCatalogStation: byUrl,
+        rawUrl: String(byUrl.url).trim(),
+      }
+    }
+  }
+
+  return {
+    verifiedCatalogStation: null,
+    rawUrl: candidateUrl,
+  }
+}
+
 /**
  * 解析为未签名的本站流路径（/api/play/local|proxy|…），供试听与 DLNA 共用。
  * @returns {Promise<{ rel: string, extra?: object }>}
@@ -192,24 +293,38 @@ export async function resolvePlayStreamRel(req) {
   const { songId, source, quality, sourceApiId, skipSourceIds, refresh } = body
   const podcastEpisodeId = String(body.podcastEpisodeId || body.episodeId || '').trim()
   if (source === 'podcast' || podcastEpisodeId) {
-    assertPluginCapability('podcast', '播客插件已停用，请在插件商店启用后再收听')
+    assertPluginCapability('podcast', '播客插件已停用，请在插件商店启用后再收听', req.user)
     const ep = getEpisodeForUser(req.user?.id, podcastEpisodeId || String(body.id || '').trim())
     if (!ep?.audioUrl) throw httpError(404, '播客节目不存在', { code: 'PODCAST_NOT_FOUND' })
+    rememberAllowedNonOnlineProxyUrl(req.user?.id, 'podcast', ep.audioUrl)
     return { rel: wrapPlayUrl(ep.audioUrl, 'podcast'), extra: { podcast: true } }
   }
   const radioStationId = String(body.radioStationId || '').trim()
   if (source === 'radio' || radioStationId) {
-    assertPluginCapability('radio', '电台插件已停用，请在插件商店启用后再收听')
-    const station = getStationForUser(req.user?.id, radioStationId || String(body.id || '').trim())
+    assertPluginCapability('radio', '电台插件已停用，请在插件商店启用后再收听', req.user)
+    const lookupId = radioStationId || String(body.id || '').trim()
+    const station = getStationForUser(req.user?.id, lookupId)
     // 允许未收藏的公共台：用请求里的 streamUrl/url 直播放（与先收藏再播等价的取链路径）
     const directUrl = String(body.streamUrl || body.url || '').trim()
-    const rawUrl = String(station?.url || directUrl || '').trim()
+    const { verifiedCatalogStation, rawUrl } = resolveVerifiedRadioStation({
+      station,
+      lookupId,
+      directUrl,
+    })
     if (!rawUrl) throw httpError(404, '电台不存在', { code: 'RADIO_NOT_FOUND' })
+    if (!verifiedCatalogStation && isUserSourceDisabled(req.user?.id)) {
+      throw createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可播放公共目录电台、已订阅播客或本地音乐库')
+    }
     let streamUrl = rawUrl
     try {
       streamUrl = await resolveStreamUrl(rawUrl)
     } catch (e) {
       throw httpError(400, e?.message || '电台流解析失败', { code: 'RADIO_RESOLVE_FAILED' })
+    }
+    // 仅将命中服务端公共目录索引（radio_browser_index）验真通过的电台流写入 disabled 代理放行白名单；
+    // 未禁用在线源账号可继续兼容播放个人自定义收藏或直链，但绝不写入白名单，防止切为 disabled 后沿用绕过代理。
+    if (verifiedCatalogStation) {
+      rememberAllowedNonOnlineProxyUrl(req.user?.id, 'radio', streamUrl)
     }
     return { rel: wrapPlayUrl(streamUrl, 'radio'), extra: { radio: true, live: true } }
   }
@@ -259,11 +374,10 @@ export async function resolvePlayStreamRel(req) {
   if (!songId || !source) throw httpError(400, '缺少歌曲信息')
 
   // 仅拦截网络取链试听；/lyric、/cover、标签匹配仍属核心，不检查此能力
-  if (!hasCapability('playUrlResolve')) {
-    throw httpError(403, '当前无网络平台播放功能，请在插件商店导入并启用相应插件', {
-      code: 'PLUGIN_CAPABILITY_DISABLED',
-      capabilityId: 'playUrlResolve',
-    })
+  assertPluginCapability('playUrlResolve', '当前无网络平台播放功能，请在插件商店导入并启用相应插件', req.user)
+
+  if (isUserSourceDisabled(req.user?.id)) {
+    throw createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库')
   }
 
   if (!isPlatformEnabled(req.user?.id, source)) {
@@ -881,8 +995,10 @@ async function castAudioHandler(req, res) {
       return res.status(404).json({ error: '远程音频不可用' })
     }
     let remote = remoteRaw
+    let validatedRemote = null
     try {
-      remote = (await assertPlayRemoteUrl(remoteRaw)).href
+      validatedRemote = await assertPlayRemoteUrl(remoteRaw)
+      remote = validatedRemote.href
     } catch {
       return res.status(400).json({ error: '远程音频地址不安全' })
     }
@@ -936,6 +1052,8 @@ async function castAudioHandler(req, res) {
       activePlayProxies = Math.max(0, activePlayProxies - 1)
     }
     const headers = buildMusicCdnHeaders(slot.source || '', req.headers.range ? { Range: req.headers.range } : {})
+    const pinnedAgent = createPinnedAgent(validatedRemote)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     const upstream = needle.get(remote, {
       follow_max: 0,
       headers,
@@ -943,6 +1061,8 @@ async function castAudioHandler(req, res) {
       open_timeout: PLAY_PROXY_OPEN_TIMEOUT_MS,
       response_timeout: PLAY_PROXY_RESPONSE_TIMEOUT_MS,
       read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
+      ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
     })
     const abortUpstream = () => {
       try { upstream.request?.abort?.() } catch {}
@@ -1024,11 +1144,12 @@ const NON_AUDIO_CONTENT_TYPE_RE = /^(text\/html|text\/plain|application\/json|ap
 /**
  * 仅探测单跳响应头（收到 header 即 abort，零响应体缓冲），避免对忽略 Range 的 CDN 整曲缓冲进内存。
  */
-function probePlayRedirectHeader(targetUrl, headers = {}, { signal } = {}) {
+function probePlayRedirectHeader(targetUrl, headers = {}, { signal, agent } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       return reject(Object.assign(new Error('ABORTED'), { code: 'ABORTED' }))
     }
+    const lookup = agent?.options?.lookup
     const probeStream = needle.get(targetUrl, {
       follow_max: 0,
       headers: {
@@ -1039,6 +1160,8 @@ function probePlayRedirectHeader(targetUrl, headers = {}, { signal } = {}) {
       open_timeout: Math.min(PLAY_PROXY_OPEN_TIMEOUT_MS, 5000),
       response_timeout: Math.min(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 8000),
       read_timeout: 8000,
+      ...(agent ? { agent } : {}),
+      ...(lookup ? { lookup } : {}),
     })
     let settled = false
     const destroyProbe = () => {
@@ -1086,15 +1209,19 @@ export async function resolvePlayProxyRedirects(startUrl, headers = {}, opts = {
     signal,
     assertUrlFn = assertPlayRemoteUrl,
     probeHeaderFn = probePlayRedirectHeader,
+    onValidated,
   } = opts
-  let current = (await assertUrlFn(startUrl)).href
+  let validated = await assertUrlFn(startUrl)
+  if (typeof onValidated === 'function') onValidated(validated)
+  let current = typeof validated === 'string' ? validated : validated.href
   for (let hop = 0; hop < PLAY_PROXY_MAX_REDIRECTS; hop += 1) {
     if (signal?.aborted) {
       throw Object.assign(new Error('ABORTED'), { code: 'ABORTED' })
     }
     let res
     try {
-      res = await probeHeaderFn(current, headers, { signal })
+      const hopAgent = createPinnedAgent(validated)
+      res = await probeHeaderFn(current, headers, { signal, agent: hopAgent })
     } catch (e) {
       if (e?.code === 'ABORTED' || signal?.aborted) throw e
       break
@@ -1110,7 +1237,9 @@ export async function resolvePlayProxyRedirects(startUrl, headers = {}, opts = {
         break
       }
       // 跳转落点若命中私网/回环/元数据地址，直接抛出 SafeHttpUrlError 阻断并返回 400
-      current = (await assertUrlFn(nextRaw)).href
+      validated = await assertUrlFn(nextRaw)
+      if (typeof onValidated === 'function') onValidated(validated)
+      current = typeof validated === 'string' ? validated : validated.href
       continue
     }
     break
@@ -1150,23 +1279,42 @@ export function createPlayProxyHandler(deps = {}) {
     resolveRedirectsFn = resolvePlayProxyRedirects,
     getStreamFn = (targetUrl, opts) => needle.get(targetUrl, opts),
     clearCacheFn = clearCachedPlayUrl,
+    isUserSourceDisabledFn = isUserSourceDisabled,
+    hasCapabilityFn = hasCapability,
+    isAllowedNonOnlineProxyUrlFn = isAllowedNonOnlineProxyUrl,
   } = deps
 
   return async function playProxyHandler(req, res) {
+    const url = req.query.url
+    const source = typeof req.query.source === 'string' ? req.query.source : ''
+    const normalizedSource = source.trim().toLowerCase()
+    const cacheKey = typeof req.query.ck === 'string' ? req.query.ck : ''
+    const userId = req.user?.id || null
+
+    if (userId && isUserSourceDisabledFn(userId)) {
+      const allowedNonOnline = (normalizedSource === 'podcast' || normalizedSource === 'radio')
+        && hasCapabilityFn(normalizedSource)
+        && typeof url === 'string'
+        && isAllowedNonOnlineProxyUrlFn(userId, normalizedSource, url)
+      if (!allowedNonOnline) {
+        const err = createSourceDisabledError('管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库')
+        return res.status(err.status).json({ error: err.message, code: err.code })
+      }
+    }
+
     if (activePlayProxies >= MAX_PLAY_PROXIES) {
       return res.status(503).json({ error: '播放服务繁忙，请稍后重试' })
     }
 
-    const url = req.query.url
-    const source = typeof req.query.source === 'string' ? req.query.source : ''
-    const cacheKey = typeof req.query.ck === 'string' ? req.query.ck : ''
     if (!url || typeof url !== 'string' || !isAllowedUrlFn(url)) {
       return res.status(400).json({ error: '无效播放链接' })
     }
 
     let validatedUrl = url
+    let validatedObj = null
     try {
-      validatedUrl = (await assertUrlFn(url)).href
+      validatedObj = await assertUrlFn(url)
+      validatedUrl = typeof validatedObj === 'string' ? validatedObj : validatedObj.href
     } catch (e) {
       return res.status(e.status || 400).json({ error: e.message || '无效播放链接', code: e.code })
     }
@@ -1224,6 +1372,7 @@ export function createPlayProxyHandler(deps = {}) {
         validatedUrl = await resolveRedirectsFn(validatedUrl, probeHeaders, {
           signal: redirectAbort.signal,
           assertUrlFn,
+          onValidated: (v) => { validatedObj = v },
         })
       } catch (e) {
         if (e?.code === 'ABORTED' || aborted || req.destroyed || res.destroyed || res.writableEnded) {
@@ -1255,6 +1404,9 @@ export function createPlayProxyHandler(deps = {}) {
 
     // 直播：首包更慢常见，拉长开连/响应超时；read_timeout 仍为 0（无限流）
     // follow_max:0 — 禁止自动跳转到未校验的内网地址（SSRF）
+    // 固定绑定刚校验通过的公网 IP（Pinned Agent），消除 DNS Rebinding 窗口
+    const pinnedAgent = createPinnedAgent(validatedObj)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     try {
       upstream = getStreamFn(validatedUrl, {
         follow_max: 0,
@@ -1263,6 +1415,8 @@ export function createPlayProxyHandler(deps = {}) {
         open_timeout: isLiveRadio ? Math.max(PLAY_PROXY_OPEN_TIMEOUT_MS, 15000) : PLAY_PROXY_OPEN_TIMEOUT_MS,
         response_timeout: isLiveRadio ? Math.max(PLAY_PROXY_RESPONSE_TIMEOUT_MS, 25000) : PLAY_PROXY_RESPONSE_TIMEOUT_MS,
         read_timeout: PLAY_PROXY_READ_TIMEOUT_MS,
+        ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+        ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
       })
     } catch (err) {
       failProxy(502, formatUserError(err, isLiveRadio ? '电台流传输失败' : '音频流传输失败'))
@@ -1353,6 +1507,14 @@ playRouter.post('/lyric', async (req, res) => {
     const lookupSource = source === 'local' ? '' : (source || '')
     const canLookup = Boolean(songId || musicInfo.name)
 
+    // 禁用在线源的账号：不触发外部/SDK 歌词补全，仅回传客户端自带本地歌词
+    if (isUserSourceDisabled(req.user?.id)) {
+      if (clientLyric) {
+        return res.json({ ok: true, lyric: clientLyric, tlyric: '', rlyric: '', ylyric: clientYlyric })
+      }
+      return res.json({ ok: true, lyric: '', tlyric: '', rlyric: '', ylyric: '' })
+    }
+
     // 仅本地嵌入/无法在线检索时，直接回传客户端歌词；勿因已有逐行 LRC 跳过拉取（否则永远拿不到 YRC）
     if (clientLyric && !canLookup) {
       return res.json({ ok: true, lyric: clientLyric, tlyric: '', rlyric: '', ylyric: clientYlyric })
@@ -1390,6 +1552,9 @@ playRouter.post('/lyric', async (req, res) => {
 // 核心补全：不检查 online* 插件能力（停用音源包后仍可拉封面）
 playRouter.post('/cover', async (req, res) => {
   try {
+    if (isUserSourceDisabled(req.user?.id)) {
+      return res.json({ ok: true, url: '' })
+    }
     const { source, coverFallback } = req.body
     const rawInfo = buildMusicInfo(req.body)
     const musicInfo = coverFallback

@@ -161,9 +161,9 @@ export function getProbeCell(sourceId, platform) {
 }
 
 /**
- * 取链权重分：同平台成功音源按监测耗时连续打分（越快越高），
+ * 取链权重分：成功音源按监测耗时连续打分（越快越高），
  * 例如 0.2s > 0.5s > 1.2s > 3s；失败/宕机大幅降权。
- * 与播放健康分叠加使用。
+ * 播放端默认按此耗时全局排序取链；服务端同平台候选亦叠加此分。
  */
 export function getProbeScore(sourceId, platform) {
   const summary = getProbeCell(sourceId, platform)

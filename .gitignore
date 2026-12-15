@@ -90,3 +90,11 @@ docs/feiniu-forum*.md
 # Cursor 本地规则（不进仓库，本机保留）
 .cursor/
 1/
+
+# 第三方社区插件：本机可保留源码/zip，禁止提交到公开远程仓库
+plugin-packs/community.online-sources/
+plugin-packs/community.online-sources.zip
+plugin-packs/community.online-sources-*.zip
+plugin-packs/community.mv/
+plugin-packs/community.mv.zip
+plugin-packs/community.mv-*.zip

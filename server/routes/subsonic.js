@@ -59,7 +59,12 @@ import {
   setCachedCover,
 } from '../utils/coverCache.js'
 import { readEmbeddedCover } from '../meta.js'
-import { getLibraryUserData, setItemRating, setLibraryUserData } from '../utils/libraryUserData.js'
+import {
+  getLibraryUserData,
+  setItemRating,
+  setLibraryUserData,
+  MAX_USER_DATA_REVISION,
+} from '../utils/libraryUserData.js'
 import { notifyLibraryUserDataChanged } from '../utils/libraryNotify.js'
 import { ensureDlnaPlayMp3 } from '../utils/dlnaTranscode.js'
 import { m4aNeedsBrowserTranscode } from '../utils/audioFormat.js'
@@ -169,7 +174,7 @@ import {
   updateUserByAdmin,
   updateUserPassword,
 } from '../utils/auth.js'
-import { getUnionActiveSourceIds } from '../utils/activeSources.js'
+import { getUnionActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { syncSourceSandboxes } from '../utils/sourcePolicySync.js'
 import { hasCapability } from '../plugin/capabilityRegistry.js'
 import { isDownloadAllowedForUser } from '../utils/downloadPermission.js'
@@ -502,7 +507,9 @@ async function streamLocalFile(req, res, filePath, { forceTranscode = false, tim
 
 /** Subsonic 写库后通知 Web（WS library:user-data-changed） */
 function bumpAndNotifyUserData(userId, patch, baseRevision = 0) {
-  const revision = (Number(baseRevision) || 0) + 1
+  const base = Number(baseRevision) || 0
+  // 与网页端 bumpLocalRevision() 对齐使用毫秒时间戳下界，防止旧浏览器页签的 localRev 长期高于 Subsonic 的 +1 版本号
+  const revision = Math.min(Math.max(Date.now(), base + 1), MAX_USER_DATA_REVISION)
   setLibraryUserData(userId, { ...patch, revision }, { origin: 'subsonic' })
   notifyLibraryUserDataChanged(userId, { revision })
   return revision
@@ -2075,74 +2082,113 @@ const handlers = {
 
   scrobble(req, res) {
     const params = mergeParams(req)
-    const id = String(params.id || '')
+    const id = String(params.id || '').trim()
     if (!id) return sendSubsonicOk(res, req, {})
+    const submission = parseBoolParam(params.submission, true)
     const dirs = userMusicDirs(req.user.id)
-    const track = getTrackById(id, dirs)
-    if (!track) return sendSubsonicOk(res, req, {})
-    const data = getLibraryUserData(req.user.id)
-    const tid = trackIdOf(track)
-    const filePath = String(track.filePath || '').trim()
-    const pathNorm = filePath.replace(/\\/g, '/').toLowerCase()
     const now = Date.now()
-    const entry = {
-      trackId: tid,
-      id: tid,
-      name: track.title || '',
-      artist: track.artist || '',
-      album: track.album || '',
-      localPath: filePath,
-      key: filePath ? `local:${filePath}` : `local:${tid}`,
-      playedAt: now,
-    }
-    const recentPlays = [entry, ...(data.recentPlays || []).filter((x) => {
-      if (String(x.trackId || x.id) === entry.trackId) return false
-      const xPath = String(x.localPath || (String(x.key || '').startsWith('local:') ? x.key.slice(6) : '') || '')
-        .replace(/\\/g, '/')
-        .toLowerCase()
-      if (pathNorm && xPath && xPath === pathNorm) return false
-      return true
-    })].slice(0, 200)
-    const playStats = [...(data.playStats || [])]
-    const idx = playStats.findIndex((x) => {
-      if (String(x.trackId || x.id || '') === entry.trackId) return true
-      if (entry.key && String(x.key || '') === entry.key) return true
-      const xPath = String(x.localPath || (String(x.key || '').startsWith('local:') ? x.key.slice(6) : '') || '')
-        .replace(/\\/g, '/')
-        .toLowerCase()
-      return Boolean(pathNorm && xPath && xPath === pathNorm)
-    })
-    if (idx >= 0) {
-      const prev = playStats[idx]
-      const nextCount = (Number(prev.playCount || prev.count) || 0) + 1
-      const recentAts = [
-        ...(Array.isArray(prev.recentAts) ? prev.recentAts.map(Number).filter(Boolean) : []),
-        now,
-      ].slice(-30)
-      playStats[idx] = {
-        ...prev,
-        ...entry,
-        playCount: nextCount,
-        count: nextCount,
-        lastPlayedAt: now,
-        updatedAt: now,
-        recentAts,
+
+    let entry = null
+    let pathNorm = ''
+    let child = null
+
+    if (isOnlineTrackId(id)) {
+      const key = parseOnlineTrackId(id)
+      if (!key) return sendSubsonicOk(res, req, {})
+      const snap = findOnlineSnapshot(req.user.id, key) || { key }
+      const title = snap.name || snap.title || ''
+      const artist = snap.singer || snap.artist || ''
+      const album = snap.album || snap.albumName || ''
+      const source = snap.source || key.split(':')[0] || 'online'
+      entry = {
+        ...snap,
+        trackId: id,
+        id,
+        key,
+        name: title,
+        title,
+        singer: artist,
+        artist,
+        album,
+        source,
+        picUrl: snap.picUrl || snap.img || '',
+        img: snap.img || snap.picUrl || '',
+        playedAt: now,
       }
+      child = resolveChildById(req.user.id, id)
     } else {
-      playStats.unshift({
-        ...entry,
-        playCount: 1,
-        count: 1,
-        lastPlayedAt: now,
-        updatedAt: now,
-        recentAts: [now],
-      })
+      // 复用 resolveLocalTrack（含 getTrackById(id, null) 容器路径映射回退）
+      const track = resolveLocalTrack(dirs, id)
+      if (!track) return sendSubsonicOk(res, req, {})
+      const tid = trackIdOf(track)
+      const filePath = String(track.filePath || '').trim()
+      pathNorm = filePath.replace(/\\/g, '/').toLowerCase()
+      entry = {
+        trackId: tid,
+        id: tid,
+        name: track.title || '',
+        title: track.title || '',
+        singer: track.artist || '',
+        artist: track.artist || '',
+        album: track.album || '',
+        localPath: filePath,
+        key: filePath ? `local:${filePath}` : `local:${tid}`,
+        source: 'local',
+        playedAt: now,
+      }
+      child = getSongDetail(req.user.id, tid) || resolveChildById(req.user.id, tid)
     }
-    bumpAndNotifyUserData(req.user.id, {
-      recentPlays,
-      playStats: playStats.slice(0, 500),
-    }, data.revision)
-    const child = getSongDetail(req.user.id, tid) || resolveChildById(req.user.id, tid)
+
+    if (submission) {
+      const data = getLibraryUserData(req.user.id)
+      const matchesEntry = (x) => {
+        if (!x) return false
+        if (String(x.trackId || x.id || '') === String(entry.trackId)) return true
+        if (entry.key && String(x.key || '') === entry.key) return true
+        if (pathNorm) {
+          const xPath = String(x.localPath || (String(x.key || '').startsWith('local:') ? x.key.slice(6) : '') || '')
+            .replace(/\\/g, '/')
+            .toLowerCase()
+          if (xPath && xPath === pathNorm) return true
+        }
+        return false
+      }
+      const recentPlays = [entry, ...(data.recentPlays || []).filter((x) => !matchesEntry(x))].slice(0, 200)
+      const playStats = [...(data.playStats || [])]
+      const idx = playStats.findIndex(matchesEntry)
+      if (idx >= 0) {
+        const prev = playStats[idx]
+        const nextCount = (Number(prev.playCount || prev.count) || 0) + 1
+        // 与网页端 PLAY_STATS_RECENT_CAP = 200 对齐，避免截断成 30 条诱发网页端反向覆盖
+        const recentAts = [
+          ...(Array.isArray(prev.recentAts) ? prev.recentAts.map(Number).filter(Boolean) : []),
+          now,
+        ].slice(-200)
+        playStats[idx] = {
+          ...prev,
+          ...entry,
+          playCount: nextCount,
+          count: nextCount,
+          lastPlayedAt: now,
+          updatedAt: now,
+          recentAts,
+        }
+      } else {
+        playStats.unshift({
+          ...entry,
+          playCount: 1,
+          count: 1,
+          lastPlayedAt: now,
+          updatedAt: now,
+          recentAts: [now],
+        })
+      }
+      bumpAndNotifyUserData(req.user.id, {
+        recentPlays,
+        playStats: playStats.slice(0, 500),
+      }, data.revision)
+    }
+
     if (child) {
       touchNowPlaying(req.user, child, {
         client: String(params.c || ''),
@@ -3114,7 +3160,7 @@ handlers.getVideos = async (req, res) => {
         count: page.count,
         total: page.total,
         hasMore: page.hasMore,
-        pluginReady: isMvPluginReady(),
+        pluginReady: isMvPluginReady() && !isUserSourceDisabled(req.user?.id),
       },
     })
   } catch (e) {

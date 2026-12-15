@@ -57,6 +57,15 @@ backupRouter.get('/auto-options', requireAdmin, (_req, res) => {
   })
 })
 
+function hasExecutableSources(sources) {
+  return Array.isArray(sources) && sources.some((s) => String(s?.script || '').trim().length > 0)
+}
+
+function isBackupSourceTrustConfirmed(req) {
+  const raw = req.body?.confirmTrusted ?? req.headers['x-lemon-source-trusted']
+  return raw === true || raw === 'true' || raw === '1' || raw === 1
+}
+
 backupRouter.post('/import', (req, res) => {
   try {
     const body = req.body || {}
@@ -90,9 +99,16 @@ backupRouter.post('/import', (req, res) => {
     const settingsIn = data.settings && typeof data.settings === 'object' ? data.settings : {}
     const podcastFeedsIn = Array.isArray(data.podcastFeeds) ? data.podcastFeeds : null
 
-    // 音源是全局数据，仅管理员可恢复；播客按当前用户恢复
-    const canRestoreSources = req.user.role === 'admin' && Boolean(sourcesIn?.length)
+    // 音源是全局数据，仅管理员可恢复；若包含非空可执行音源脚本，须显式信任确认
+    const canRestoreSources = req.user.role === 'admin' && hasExecutableSources(sourcesIn)
     const hasPodcastFeeds = Boolean(podcastFeedsIn?.length)
+
+    if (canRestoreSources && !isBackupSourceTrustConfirmed(req)) {
+      return res.status(400).json({
+        error: '该备份包含可执行音源脚本，恢复前须显式确认来源可信（脚本将以管理员受信任代码同进程运行）',
+        code: 'SOURCE_TRUST_REQUIRED',
+      })
+    }
 
     if (!playlists && !favorites && !favoriteAlbums && !favoriteArtists && !recentPlays && !playStats && !Object.keys(settingsIn).length && !canRestoreSources && !hasPodcastFeeds) {
       return res.status(400).json({ error: '备份中没有可导入的数据' })

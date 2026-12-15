@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090a0f">
+<link rel="icon" type="image/png" href="/logo.png">
+<title>LMPlayer · 扫码点歌</title>
+<link rel="stylesheet" href="room.css">
+<script defer src="room.js"></script>
+</head>
+<body>
+<main id="app" class="h5-app">
+  <div class="h5-ambient" aria-hidden="true">
+    <div id="ambientArt" class="h5-ambient-art"></div>
+  </div>
+
+  <!-- 独立冻结顶部品牌栏：严格与滚屏内容分层，杜绝刘海遮挡与滚屏压字 -->
+  <header class="h5-header">
+    <div class="h5-topbar">
+      <div class="brand-badge">
+        <img class="brand-logo" src="/logo.png" alt="LMPlayer">
+      </div>
+      <div class="brand-meta">
+        <span class="brand-title">LMPlayer</span>
+        <div class="live-chip">
+          <i id="liveDot" class="dot-live" aria-hidden="true"></i>
+          <span id="host" class="live-text">连接中</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="guest" class="nick-pill" hidden type="button" aria-label="修改点歌昵称">
+          <span id="guestLabel" class="nick-text"></span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        </button>
+        <button id="rules" class="icon-circle" hidden type="button" aria-label="点歌规则">?</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 独立滚动内容区（始终位于 .h5-header 之下） -->
+  <div id="scroller" class="h5-scroll">
+    <div id="offline" class="offline-bar" hidden role="status">
+      <span id="offlineText">暂时联系不上大屏，请检查同一局域网</span>
+      <button id="again" class="btn-outline" type="button">重试</button>
+    </div>
+
+    <section class="empty-screen" id="intro">
+      <div class="intro-logo-ring">
+        <img class="brand-logo" src="/logo.png" alt="LMPlayer">
+      </div>
+      <h2 id="headline">正在加入房间…</h2>
+      <p id="hint">请确认手机与大屏连接同一局域网</p>
+    </section>
+
+    <section id="content" class="body" hidden>
+      <!-- 正在播放磨砂玻璃浮卡（点击直达遥控） -->
+      <div id="now" class="np-card" role="button" tabindex="0" aria-label="查看正在播放与遥控">
+        <div id="art" class="np-cover"></div>
+        <div class="np-info">
+          <div class="np-kicker">
+            <span id="npEq" class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span id="status" class="np-kicker-label">正在播放</span>
+            <span id="npGuest" class="np-guest-pill" hidden></span>
+          </div>
+          <h1 id="title" class="np-title">暂未播放</h1>
+          <p id="by" class="np-artist"></p>
+        </div>
+        <span class="np-chev" aria-hidden="true">›</span>
+        <progress id="npProg" class="np-prog" max="1000" value="0"></progress>
+      </div>
+
+      <!-- Tab 1: 点歌（含曲库歌单滑栏 / 全部歌单网格 / 歌单详情 / 全库+在线搜索） -->
+      <div id="search">
+        <!-- 子视图 A：点歌主页（搜索 + 曲库歌单 + 曲库推荐） -->
+        <div id="pickHome">
+          <div class="search-wrap">
+            <div class="search-pill">
+              <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="q" type="search" maxlength="40" placeholder="搜索歌名、歌手或专辑" aria-label="搜索歌名、歌手或专辑" autocomplete="off">
+              <button id="clearQ" class="clear-x" hidden type="button" aria-label="清空搜索">×</button>
+            </div>
+            <div id="scopeBar" class="scope-row" hidden>
+              <button class="scope-chip" data-scope="all" aria-pressed="true" type="button">全部</button>
+              <button class="scope-chip" data-scope="local" aria-pressed="false" type="button">曲库</button>
+              <button class="scope-chip" data-scope="online" aria-pressed="false" type="button">在线</button>
+            </div>
+          </div>
+
+          <div id="searchWarn" class="soft-warn" hidden role="status">
+            <span id="searchWarnText"></span>
+            <button id="searchWarnRetry" class="soft-warn-btn" type="button">重查在线</button>
+          </div>
+
+          <!-- 曲库歌单横向滑栏（未搜索且有歌单时显示） -->
+          <section id="plSection" class="pl-section" hidden>
+            <div class="sec-bar">
+              <span class="sec-title">曲库歌单</span>
+              <button id="plAllBtn" class="sec-action" type="button">全部 ›</button>
+            </div>
+            <div id="plRail" class="pl-rail"></div>
+          </section>
+
+          <div class="sec-bar">
+            <span id="caption" class="sec-title">曲库推荐</span>
+            <button id="batch" class="sec-action" type="button">换一批</button>
+          </div>
+          <div id="results" class="song-group" aria-live="polite"></div>
+          <button id="more" class="more-btn" hidden type="button">加载更多</button>
+        </div>
+
+        <!-- 子视图 B：全部歌单双列网格 -->
+        <div id="plAllPane" hidden>
+          <button id="plBackHome" class="pl-back" type="button">‹ 返回曲库</button>
+          <div class="sec-bar">
+            <span id="plAllCap" class="sec-title">全部歌单</span>
+          </div>
+          <div id="plGrid" class="pl-grid"></div>
+        </div>
+
+        <!-- 子视图 C：歌单详情曲目列表 -->
+        <div id="plDetailPane" hidden>
+          <button id="plBackDetail" class="pl-back" type="button">‹ 返回</button>
+          <div class="pl-hero">
+            <div id="plDetArt" class="pl-hero-art"></div>
+            <div class="pl-hero-meta">
+              <h2 id="plDetTitle"></h2>
+              <p id="plDetMeta"></p>
+            </div>
+          </div>
+          <div id="plSongs" class="song-group" aria-live="polite"></div>
+          <button id="plMore" class="more-btn" hidden type="button">加载更多</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: 已点待播 -->
+      <div id="ordered" hidden>
+        <div class="sec-bar">
+          <span id="waitingCap" class="sec-title">待播队列</span>
+          <div class="sec-right">
+            <span id="authBadge" class="sec-badge" hidden>已获管理权</span>
+            <span id="mine" class="sec-quota"></span>
+            <button id="clearQueueBtn" class="btn-mini danger" hidden type="button">清空</button>
+          </div>
+        </div>
+        <div id="waiting" class="song-group"></div>
+        <p class="list-foot" id="tail"></p>
+      </div>
+
+      <!-- Tab 3: 沉浸遥控 -->
+      <div id="remotePane" class="rc-pane" hidden>
+        <div class="rc-stage">
+          <div class="rc-visual">
+            <div id="rcArt" class="rc-cover-hero"></div>
+            <div class="rc-meta">
+              <h2 id="rcTitle">暂未播放</h2>
+              <p id="rcSub"></p>
+            </div>
+          </div>
+
+          <div class="rc-panel">
+            <div class="rc-progress">
+              <div class="slider-stack">
+                <progress id="rcSeekFill" class="slider-fill" max="1000" value="0"></progress>
+                <input id="rcSeek" class="slider-input" type="range" min="0" max="1000" value="0" aria-label="播放进度">
+              </div>
+              <div class="slider-times"><span id="rcPos">00:00</span><span id="rcDur">00:00</span></div>
+            </div>
+
+            <div id="rcUnlocked" class="rc-unlocked" hidden>
+              <div class="rc-deck">
+                <button id="rcMode" class="rc-side-btn" type="button">循环</button>
+                <button id="rcPrev" class="rc-skip-btn" type="button" aria-label="上一首">
+                  <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+                </button>
+                <button id="rcPlay" class="rc-play-hero" type="button" aria-label="播放或暂停">
+                  <svg id="rcPlayIco" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                  <svg id="rcPauseIco" viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+                </button>
+                <button id="rcNext" class="rc-skip-btn" type="button" aria-label="下一首">
+                  <svg viewBox="0 0 24 24"><path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+                </button>
+                <button id="rcQueueJump" class="rc-side-btn" type="button">已点 0</button>
+              </div>
+
+              <div class="rc-vol-pill">
+                <button id="rcMute" class="rc-vol-btn" type="button" aria-label="静音">
+                  <svg id="rcVolOn" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></svg>
+                  <svg id="rcVolOff" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="m22 9-6 6M16 9l6 6"/></svg>
+                </button>
+                <div class="slider-stack">
+                  <progress id="rcVolFill" class="slider-fill" max="100" value="50"></progress>
+                  <input id="rcVol" class="slider-input" type="range" min="0" max="100" value="50" aria-label="大屏音量">
+                </div>
+                <span id="rcVolText" class="rc-vol-num">50%</span>
+              </div>
+
+              <div class="rc-auth-foot">
+                <span>已获得大屏播控权限</span>
+                <button id="rcRelease" type="button">退出控制</button>
+              </div>
+            </div>
+
+            <div id="rcLocked" class="rc-lock-glass">
+              <div class="rc-lock-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </div>
+              <h3 id="rcLockTitle">申请大屏播放控制权</h3>
+              <p id="rcLockHint">需要房主在大屏顶部同意后，方可控制播放、音量及管理待播队列。</p>
+              <button id="rcRequestBtn" class="btn-cta-full" type="button">申请播控权限</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 轻提示 Toast（非重叠悬停在 Dock 上方） -->
+  <div role="status" id="notice" class="h5-toast" hidden>
+    <span id="noticeText"></span>
+    <button id="undo" class="btn-outline" type="button">撤回</button>
+  </div>
+
+  <!-- 底部悬浮液态玻璃 Dock -->
+  <nav id="dockBar" class="h5-dock-wrap" hidden aria-label="主导航">
+    <button id="rank" class="h5-rank-chip" hidden type="button">
+      <span id="rankText"></span>
+      <span class="rank-chev" aria-hidden="true">›</span>
+    </button>
+    <div class="h5-dock">
+      <button id="pick" class="dock-tab" aria-pressed="true" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span>点歌</span>
+      </button>
+      <button id="list" class="dock-tab" aria-pressed="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+        <span>已点</span>
+        <span id="count" class="dock-badge" hidden>0</span>
+      </button>
+      <button id="remoteTab" class="dock-tab" aria-pressed="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polygon points="10 8 16 12 10 16 10 8" class="ico-fill"/></svg>
+        <span>遥控</span>
+        <i id="ctrlDot" class="dock-ctrl-dot" hidden aria-hidden="true"></i>
+      </button>
+    </div>
+  </nav>
+
+  <!-- iOS 底部抽屉：点歌规则 -->
+  <div id="sheet" class="sheet-scrim" hidden>
+    <section class="bottom-sheet" role="dialog" aria-modal="true" aria-label="点歌规则">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <h2>点歌规则</h2>
+      <p>每 10 秒可点 1 首，每人最多 3 首待播，全房上限 50 首。30 分钟内不重复点播刚播过的曲目，可随时撤回自己仍在排队的歌曲。</p>
+      <p>如需控制播放、音量或调整待播队列（置顶、删除、清空），可在「遥控」页向房主申请临时播控权限。</p>
+      <div class="sheet-btns">
+        <button id="ok" class="btn-solid" type="button">知道了</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- iOS 底部抽屉：设置昵称 -->
+  <div id="nickSheet" class="sheet-scrim" hidden>
+    <section class="bottom-sheet" role="dialog" aria-modal="true" aria-label="设置昵称">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <h2>设置点歌昵称</h2>
+      <p class="sub">仅本次房间有效，退出或关闭后自动清除</p>
+      <div class="nick-field">
+        <input id="nickInput" type="text" maxlength="8" placeholder="输入 1~8 字昵称" autocomplete="off">
+        <span id="nickCounter" class="nick-counter">0/8</span>
+      </div>
+      <div class="sheet-btns">
+        <button id="nickCancel" class="btn-ghost" type="button">取消</button>
+        <button id="nickSave" class="btn-red" type="button">保存</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- iOS 底部抽屉：清空待播队列 -->
+  <div id="clearSheet" class="sheet-scrim" hidden>
+    <section class="bottom-sheet" role="dialog" aria-modal="true" aria-label="清空待播队列">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <h2>清空全部待播歌曲？</h2>
+      <p class="sub">当前正在播放的歌曲不受影响。</p>
+      <div class="sheet-btns">
+        <button id="clearCancel" class="btn-ghost" type="button">取消</button>
+        <button id="clearConfirm" class="btn-red" type="button">确认清空</button>
+      </div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

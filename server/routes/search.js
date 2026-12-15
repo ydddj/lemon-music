@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { AVAILABLE_SOURCES, searchMusic, searchAlbums, searchArtists, searchPlaylists, fetchAlbum, fetchArtist } from '../plugin/onlineMediaRegistry.js'
 import { fetchPluginAlbum, hasPluginSource, searchPluginMedia } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 import { getDisplaySources } from '../utils/displaySources.js'
 import { formatUserError } from '../utils/userError.js'
 import { createLimiter, withTimeout } from '../utils/asyncLimit.js'
@@ -10,6 +10,14 @@ import { requirePluginCapability } from '../plugin/guards.js'
 
 export const searchRouter = Router()
 searchRouter.use(requirePluginCapability('onlineSearch', '请先在插件商店安装并启用在线音源插件'))
+searchRouter.use((req, res, next) => {
+  if (req.path === '/sources') return next()
+  if (isUserSourceDisabled(req.user?.id)) {
+    const err = createSourceDisabledError()
+    return res.status(403).json({ error: err.message, code: err.code })
+  }
+  return next()
+})
 
 const availableSources = (req) => getDisplaySources(req.user?.id)
 const pluginAllowIds = (req) => (req.user?.id ? getStoredActiveSourceIds(req.user.id) : null)

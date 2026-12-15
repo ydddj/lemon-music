@@ -5,7 +5,7 @@
 import needle from 'needle'
 import { buildMusicCdnHeaders } from './musicCdnHeaders.js'
 import { assertSafeDownloadUrl } from './downloadQuality.js'
-import { assertPublicHttpUrl, SafeHttpUrlError } from './safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './safeHttpUrl.js'
 
 export function parseDurationMsToSeconds(value) {
   if (value == null || value === '') return 0
@@ -128,18 +128,37 @@ export async function probeFileDurationSeconds(filePath) {
   }
 }
 
+function createProbeAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  const err = new Error('探测已中止')
+  err.name = 'AbortError'
+  return err
+}
+
+function isAbortLikeError(err, signal) {
+  return Boolean(
+    signal?.aborted
+    || err?.name === 'AbortError'
+    || err?.code === 'SOURCE_POLICY_DISABLED'
+    || err?.code === 'ABORTED',
+  )
+}
+
 /**
  * 流式单跳探测远程音频头部字节（follow_max: 0）：
  * - 3xx 仅读 Location 立即中止底层请求（零体缓冲），由外层逐跳做 SSRF + 加密容器校验；
- * - 200/206 最多收集 maxBytes 即中止请求，避免忽略 Range 的 CDN 撑爆内存。
+ * - 200/206 最多收集 maxBytes 即中止请求，避免忽略 Range 的 CDN 撑爆内存；
+ * - 支持 AbortSignal 实时中止挂起探测请求。
  */
-function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
+function fetchProbeHop(url, { headers, timeoutMs, maxBytes, agent, signal = null }) {
+  if (signal?.aborted) return Promise.reject(createProbeAbortError(signal))
   return new Promise((resolve, reject) => {
     let settled = false
     let statusCode = 0
     let respHeaders = {}
     const chunks = []
     let collected = 0
+    const lookup = agent?.options?.lookup
 
     const stream = needle.get(url, {
       headers,
@@ -148,6 +167,8 @@ function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
       response_timeout: timeoutMs,
       read_timeout: timeoutMs,
       compressed: true,
+      ...(agent ? { agent } : {}),
+      ...(lookup ? { lookup } : {}),
     })
 
     const stopReq = () => {
@@ -156,11 +177,28 @@ function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
       try { stream.resume?.() } catch {}
     }
 
+    const onAbort = () => {
+      // 先 settle 为中止错误再销毁底层请求，避免 needle 抢先抛出普通 socket 错误
+      done(createProbeAbortError(signal))
+      stopReq()
+    }
+
     const done = (err, result) => {
       if (settled) return
       settled = true
+      if (signal) {
+        try { signal.removeEventListener('abort', onAbort) } catch {}
+      }
       if (err) reject(err)
       else resolve(result)
+    }
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
     }
 
     stream.on('header', (code, hdrs) => {
@@ -227,7 +265,7 @@ function fetchProbeHop(url, { headers, timeoutMs, maxBytes }) {
 /**
  * 落盘前探测远程音频自带的总时长（Range 拉头部解析，不完整下载；逐跳执行 SSRF 与加密容器校验）
  * @param {string} url
- * @param {{ timeoutMs?: number, maxBytes?: number, maxRedirects?: number, source?: string, quality?: string, headers?: Record<string, string>, assertUrlFn?: (url: string) => Promise<any> }} [opts]
+ * @param {{ timeoutMs?: number, maxBytes?: number, maxRedirects?: number, source?: string, quality?: string, headers?: Record<string, string>, assertUrlFn?: (url: string) => Promise<any>, signal?: AbortSignal | null }} [opts]
  */
 export async function probeRemoteAudioDurationSeconds(url, {
   timeoutMs = 12000,
@@ -237,7 +275,9 @@ export async function probeRemoteAudioDurationSeconds(url, {
   quality = '',
   headers: extraHeaders = {},
   assertUrlFn = assertPublicHttpUrl,
+  signal = null,
 } = {}) {
+  if (signal?.aborted) throw createProbeAbortError(signal)
   if (!url || typeof url !== 'string') return 0
   const cap = Math.max(64 * 1024, maxBytes)
   const reqHeaders = buildMusicCdnHeaders(source, {
@@ -245,20 +285,32 @@ export async function probeRemoteAudioDurationSeconds(url, {
     ...extraHeaders,
   })
 
-  let current = await assertSafeDownloadUrl(url, { assertUrlFn })
+  let validatedObj = null
+  let current = await assertSafeDownloadUrl(url, {
+    assertUrlFn,
+    onValidated: (v) => { validatedObj = v },
+  })
+  if (signal?.aborted) throw createProbeAbortError(signal)
   let finalResp = null
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (signal?.aborted) throw createProbeAbortError(signal)
     let resp
     try {
       resp = await fetchProbeHop(current, {
         headers: reqHeaders,
         timeoutMs,
         maxBytes: cap,
+        agent: createPinnedAgent(validatedObj),
+        signal,
       })
-    } catch {
+    } catch (e) {
+      if (isAbortLikeError(e, signal)) {
+        throw (signal?.aborted ? createProbeAbortError(signal) : e)
+      }
       return 0
     }
+    if (signal?.aborted) throw createProbeAbortError(signal)
     const status = resp.statusCode || 0
     if (status >= 300 && status < 400) {
       if (!resp.redirectTo) {
@@ -273,13 +325,18 @@ export async function probeRemoteAudioDurationSeconds(url, {
       } catch {
         throw new SafeHttpUrlError('重定向目标 URL 无效')
       }
-      current = await assertSafeDownloadUrl(nextUrl, { assertUrlFn })
+      validatedObj = null
+      current = await assertSafeDownloadUrl(nextUrl, {
+        assertUrlFn,
+        onValidated: (v) => { validatedObj = v },
+      })
       continue
     }
     finalResp = resp
     break
   }
 
+  if (signal?.aborted) throw createProbeAbortError(signal)
   if (!finalResp) return 0
   const status = finalResp.statusCode || 0
   if (status !== 200 && status !== 206) return 0
@@ -289,14 +346,19 @@ export async function probeRemoteAudioDurationSeconds(url, {
     if (!buf?.length) return 0
 
     const { parseBuffer } = await import('music-metadata')
+    if (signal?.aborted) throw createProbeAbortError(signal)
     const metadata = await parseBuffer(buf, {
       mimeType: guessMimeFromUrl(current, finalResp.headers?.['content-type'], quality),
       size: buf.length,
       duration: true,
     })
+    if (signal?.aborted) throw createProbeAbortError(signal)
     const d = Number(metadata?.format?.duration) || 0
     return d > 0 ? d : 0
   } catch (e) {
+    if (isAbortLikeError(e, signal)) {
+      throw (signal?.aborted ? createProbeAbortError(signal) : e)
+    }
     if (e instanceof SafeHttpUrlError || e?.code === 'ENCRYPTED_AUDIO_URL') throw e
     return 0
   }

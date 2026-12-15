@@ -36,40 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.19": {
-          "changelog": "本版重点；**OpenSubsonic / Subsonic 补齐**：`getSongsByGenre`；扩展 `sonicSimilarity`（`getSonicSimilarTracks` / `findSonicPath`）、`transcoding`（`getTranscodeDecision` / `getTranscodeStream`）、`topSongsByArtistId`、`apiKeyAuthentication`；`getOpenSubsonicExtensions` 按协议改为**无需鉴权**；`stream` 支持 `timeOffset` 转码起点（`transcodeOffset`）；网络歌单扩展 `onlinePlaylists`：`searchOnlinePlaylists` / `getOnlinePlaylist`；分享 / Now Playing / Play Queue / 用户管理 / 聊天 / Jukebox 等协议能力对齐；apiKey 冲突鉴权返回 43、无效 key 返回 44；**应用内静默升级**：规范化 `update/t",
-          "updated_at": "2026-12-04T00:41:35+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.19/lemon-music-1.2.19-x86.fpk",
-              "sha256": "e9ca24d87435eb9f931debac270bfa6974d1650f55070c4e80c46137c890c372",
-              "size": 6880727
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.19/lemon-music-1.2.19-arm.fpk",
-              "sha256": "97b25cb60cb92f7d11111c19cd989a0f53baf09b6cf6616f029622f5e1bfc652",
-              "size": 6880760
-            }
-          }
-        },
-        "1.2.20": {
-          "changelog": "本版重点；**落雪自定义音源环境对齐**：混淆源（如 ikun）在柠檬进程内可过「本地环境检测」，不再因沙箱指纹被服务端退回 gitcode 占位链；落雪宿主沙箱：独立 realm、`Function.prototype.toString` 原生伪装、清理 `node:vm` / `evalmachine` 栈帧；去掉非标 `cerumusic` 等 Node 痕迹；识别并拒绝 ikun 类占位播放链接，避免「看似成功实则无法播放」；签名版可在关于页使用「立即更新」静默覆盖安装；若失败请到应用中心手动安装本 FPK。",
-          "updated_at": "2026-12-04T18:44:57+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.20/lemon-music-1.2.20-x86.fpk",
-              "sha256": "7b913b32c06db596a12fa956c878a490dc87ab0c5ab602acfca0ee0c716a0469",
-              "size": 6887035
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.20/lemon-music-1.2.20-arm.fpk",
-              "sha256": "c000473460605c260f01dc69030483c01f0ab05423519c3b97c1730f35b0d4af",
-              "size": 6886947
-            }
-          }
-        },
         "1.2.21": {
           "changelog": "本版重点；**插件商店**：侧栏独立入口；官方预置播客 / 电台可一键启用；支持在线目录与本地导入 zip；**在线媒体能力插件化**：搜索 / 发现 / 取链等迁入 `community.online-sources`（导入后启用）；歌词 / 封面 / 标签补全仍走脚本沙箱，无该包亦可补全；**在线目录**：本机已安装的条目不再重复展示（有新版本时仍会显示「可更新」）；**修复**：直开后端或跳转 `/login` 时出现 `Cannot GET /login`（SPA 回退误排除登录页）；未构建前端时给出明确提示；签名版可在关于页使用「立即更新」静默覆盖安装；若失败请到应用中心手动安装本 FPK。本 Release 仅在私有仓发布。",
           "updated_at": "2026-12-04T22:43:24+08:00",
@@ -237,6 +203,40 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.34/lemon-music-1.2.34-arm.fpk",
               "sha256": "e230a60fe6a7ad054b63dca6273eabf517b8c44eab0925a75320b4899145def7",
               "size": 7231044
+            }
+          }
+        },
+        "1.2.35": {
+          "changelog": "本版重点；修复手机黑屏/锁屏连播：不再提前掐尾切歌，取链前保留当前音频以免丢掉自动播放权限；会话短暂失效时不再清空播放队列与插件路由，避免回前台回到首页、播放栏无曲；普通「播放全部」不再误开漫游已播清理；仅漫游入口在真正开播成功后移除已播曲；插件商店访问权限下拉改为统一 AppSelect 样式；安装包",
+          "updated_at": "2026-12-15T01:14:23+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.35/lemon-music-1.2.35-x86.fpk",
+              "sha256": "3a031437bab27147c436b99311f8750b84fd7c961c190a779c0054acea8c87b8",
+              "size": 7301566
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.35/lemon-music-1.2.35-arm.fpk",
+              "sha256": "51a40b87e3cd5d2eae61fab7505f84c59d49828dcf372312011f3391a945f352",
+              "size": 7301550
+            }
+          }
+        },
+        "1.2.36": {
+          "changelog": "本版重点；进度总时长对齐媒体 `audio.duration`，避免错误元数据导致未播完就结束或进度条偏长；拖到接近曲尾时等待缓冲可听再播放，减少无声空跑；手机端进度条支持按住拖动（pointer capture）；全屏歌词拖动时显示中央时间线（播放三角 + 时间），可跳到选中句播放；MusicFree 音源 duration 统一按秒存储（兼容毫秒字段）",
+          "updated_at": "2026-12-15T03:40:31+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.36/lemon-music-1.2.36-x86.fpk",
+              "sha256": "d423016d5dc08dee2266c6a7edd6f8c8e72dcb39fd5475081cce0448b2fdc999",
+              "size": 7300886
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.36/lemon-music-1.2.36-arm.fpk",
+              "sha256": "4429041e1ce56fc41198aa168e2a3ff18ae319aca77cb78aa183290a5a588288",
+              "size": 7300893
             }
           }
         }

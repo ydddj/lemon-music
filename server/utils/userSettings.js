@@ -75,6 +75,8 @@ export const USER_SETTING_KEYS = new Set([
   'player.visualizer',
   'player.visualizerStyle',
   'player.playQuality',
+  'player.playQualityWifi',
+  'player.playQualityMobile',
   'player.smoothStream',
   'player.audioCacheEnabled',
   'player.audioCacheMaxMB',

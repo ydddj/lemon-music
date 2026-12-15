@@ -383,7 +383,12 @@
         <p class="downgrade-desc">{{ noActiveSourcePrompt.message }}</p>
         <div class="downgrade-actions">
           <button class="btn-ghost" type="button" @click="clearNoActiveSourcePrompt">关闭</button>
-          <router-link to="/settings?tab=source" class="btn-primary fault-settings-btn" @click="clearNoActiveSourcePrompt">前往设置 → 音源管理</router-link>
+          <router-link
+            v-if="noActiveSourcePrompt.canManageSource !== false && currentUser?.role === 'admin'"
+            to="/settings?tab=source"
+            class="btn-primary fault-settings-btn"
+            @click="clearNoActiveSourcePrompt"
+          >前往设置 → 音源管理</router-link>
         </div>
       </div>
     </div>
@@ -852,8 +857,14 @@ import {
   currentUser, canUseDownload, logout as authLogout, isAuthReady, isSessionValid, getToken,
   isAuthenticated, needsSetup,
 } from './utils/auth.js'
-import { pluginFlags, refreshPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
-import { ensurePluginUiSync, pluginContentFixed, pluginHidePlayerBar } from './stores/pluginUi.js'
+import { pluginFlags, refreshPluginBootstrap, resetPluginBootstrap, thirdPartyNavItems } from './stores/plugins.js'
+import {
+  ensurePluginUiSync,
+  loadPluginUi,
+  pluginContentFixed,
+  pluginHidePlayerBar,
+  resetPluginUiState,
+} from './stores/pluginUi.js'
 import { useRouter } from 'vue-router'
 import { applyTheme, theme, THEME_KEY, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY, colorScheme } from './utils/theme.js'
 import {
@@ -1617,8 +1628,10 @@ function toggleTheme() {
 }
 
 function resetSessionScopedAppState() {
+  try { resetPluginBootstrap() } catch {}
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
+  try { resetPluginUiState() } catch {}
   downgradePrompt.value = null
   downgradeQueue.splice(0, downgradeQueue.length)
   downloadSourcePrompt.value = null
@@ -1630,7 +1643,7 @@ function resetSessionScopedAppState() {
 
 function initSessionScopedAppState() {
   if (!getToken() || !isSessionValid.value) return
-  refreshPluginBootstrap({ force: true }).catch(() => {})
+  loadPluginUi({ force: true }).catch(() => {})
   checkPluginStoreUpdates().catch(() => {})
   loadPendingDowngradePrompts()
   loadPendingDownloadSourcePrompts()
@@ -1699,18 +1712,24 @@ watch([isAuthReady, isSessionValid], ([ready, valid]) => {
 }, { immediate: true })
 
 watch(
-  () => [isAuthReady.value, isSessionValid.value, currentUser.value?.id],
-  ([ready, valid, userId], prev = []) => {
+  () => [isAuthReady.value, isSessionValid.value, currentUser.value?.id, currentUser.value?.role],
+  ([ready, valid, userId, role], prev = []) => {
     if (!ready) return
     const prevId = prev?.[2]
-    if (valid && userId) {
-      if (prevId && prevId !== userId) resetSessionScopedAppState()
+    const prevRole = prev?.[3]
+    if (valid && userId && getToken()) {
+      if ((prevId && prevId !== userId) || (prevRole && role && prevRole !== role)) {
+        resetSessionScopedAppState()
+      } else if (!prevId) {
+        resetPluginBootstrap()
+      }
       initLibraryUserData(api, currentUser.value).catch(() => {})
       loadLibrarySongColumns(api).catch(() => {})
       loadLibraryHotUpdateSetting(api).catch(() => {})
       initSessionScopedAppState()
-    } else {
-      resetLibraryUserData()
+    } else if (!getToken()) {
+      // 仅确认无登录态时清空；sessionValid 短暂 false / 回前台抖动勿清播放队列与插件路由
+      resetSessionScopedAppState()
     }
   },
   { immediate: true },

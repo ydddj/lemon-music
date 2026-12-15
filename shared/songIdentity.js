@@ -251,3 +251,93 @@ export function dedupeSameSongs(list) {
   }
   return out
 }
+
+function recentRowLocalPathNorm(row) {
+  if (!row || typeof row !== 'object') return ''
+  const key = String(row.key || '').trim()
+  const raw = row.localPath || row.filePath || (key.startsWith('local:') ? key.slice(6) : '')
+  return String(raw || '').trim().replace(/\\/g, '/').toLowerCase()
+}
+
+function findMatchingRecentIndex(list, item) {
+  if (!Array.isArray(list) || !item) return -1
+  const byIdentity = findSameSongIndex(list, item)
+  if (byIdentity >= 0) return byIdentity
+  const tid = String(item.trackId || item.id || '').trim()
+  const pathNorm = recentRowLocalPathNorm(item)
+  return list.findIndex((row) => {
+    if (!row) return false
+    if (tid) {
+      const rTid = String(row.trackId || row.id || '').trim()
+      if (rTid && rTid === tid) return true
+    }
+    if (pathNorm) {
+      const rPath = recentRowLocalPathNorm(row)
+      if (rPath && rPath === pathNorm) return true
+    }
+    return false
+  })
+}
+
+/**
+ * 合并两份最近播放列表（服务端 + 本地）：
+ * - 同曲（按 key / trackId / localPath / 歌名+歌手）合并元数据并取更晚的 playedAt；
+ * - 按 playedAt 降序排列（同时间戳保持 primary 优先顺序），避免网页端用旧快照覆盖 Subsonic scrobble。
+ */
+export function mergeRecentPlaysLists(primary = [], secondary = [], { limit = 200 } = {}) {
+  const max = Math.max(1, Number(limit) || 200)
+  const merged = []
+  const orderMap = new WeakMap()
+  let seq = 0
+
+  const absorb = (list) => {
+    if (!Array.isArray(list)) return
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue
+      const idx = findMatchingRecentIndex(merged, raw)
+      if (idx < 0) {
+        const singer = raw.singer || raw.artist || ''
+        const artist = raw.artist || raw.singer || ''
+        const name = raw.name || raw.title || ''
+        const title = raw.title || raw.name || ''
+        const normalized = {
+          ...raw,
+          ...(name ? { name } : {}),
+          ...(title ? { title } : {}),
+          ...(singer ? { singer } : {}),
+          ...(artist ? { artist } : {}),
+          playedAt: Number(raw.playedAt) || 0,
+        }
+        orderMap.set(normalized, seq++)
+        merged.push(normalized)
+      } else {
+        const prev = merged[idx]
+        const prevOrder = orderMap.get(prev) ?? seq++
+        const nextPlayedAt = Math.max(Number(prev.playedAt) || 0, Number(raw.playedAt) || 0)
+        const combined = mergeSameSongSnapshots(prev, raw)
+        const singer = combined.singer || combined.artist || prev.singer || prev.artist || raw.singer || raw.artist || ''
+        const artist = combined.artist || combined.singer || prev.artist || prev.singer || raw.artist || raw.singer || ''
+        const name = combined.name || combined.title || prev.name || raw.name || ''
+        const title = combined.title || combined.name || prev.title || raw.title || ''
+        const nextRow = {
+          ...combined,
+          ...(name ? { name } : {}),
+          ...(title ? { title } : {}),
+          ...(singer ? { singer } : {}),
+          ...(artist ? { artist } : {}),
+          playedAt: nextPlayedAt,
+        }
+        orderMap.set(nextRow, prevOrder)
+        merged[idx] = nextRow
+      }
+    }
+  }
+
+  absorb(primary)
+  absorb(secondary)
+
+  return merged
+    .sort((a, b) => (Number(b.playedAt) || 0) - (Number(a.playedAt) || 0)
+      || (orderMap.get(a) ?? 0) - (orderMap.get(b) ?? 0))
+    .slice(0, max)
+}

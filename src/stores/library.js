@@ -3,6 +3,7 @@ import {
   findLocalMatchForTrack,
   findSameSongIndex,
   isLocalPlaylistTrack,
+  mergeRecentPlaysLists,
   mergeSameSongSnapshots,
 } from '../utils/trackMatch.js'
 import { withStreamAuth } from '../utils/streamAuth.js'
@@ -788,6 +789,9 @@ async function saveUserDataToServer() {
         favoriteArtists.value = artists.list
         favoriteAlbums.value = albums.list
         favorites.value = songs.list
+        // 冲突重试时同步合并服务端最近播放与听歌排行，避免网页旧快照覆盖 Subsonic scrobble
+        recentPlays.value = mergeRecentPlaysLists(server.recentPlays || [], recentPlays.value, { limit: RECENT_LIMIT })
+        playStats.value = mergePlayStatsLists(server.playStats || [], playStats.value)
         setServerFavoriteKeySnapshots({
           artists: artists.serverKeys,
           albums: albums.serverKeys,
@@ -796,6 +800,9 @@ async function saveUserDataToServer() {
         writeJson(favoriteArtistsKey(), favoriteArtists.value)
         writeJson(favoriteAlbumsKey(), favoriteAlbums.value)
         writeJson(favoritesKey(), favorites.value)
+        writeJson(recentKey(), recentPlays.value)
+        writeJson(playStatsKey(), playStats.value)
+        bumpPlaylistCardsRevision()
         if (serverRev > 0) writeLocalRevision(serverRev)
         lastAppliedServerRev = Math.max(lastAppliedServerRev, serverRev)
         await putOnce(bumpLocalRevision())
@@ -1194,8 +1201,10 @@ export async function initLibraryUserData(api, user = null) {
     const localFavArtists = readJson(favoriteArtistsKey(), [])
     const localRecent = readJson(recentKey(), [])
     const localPlayStats = normalizePlayStatsList(readJson(playStatsKey(), []))
+    const mergedRecent = mergeRecentPlaysLists(serverRecent, localRecent, { limit: RECENT_LIMIT })
     const mergedPlayStats = mergePlayStatsLists(serverPlayStats, localPlayStats)
     const localRev = readLocalRevision()
+    const recentNeedUpload = recentPlaysSignature(mergedRecent) !== recentPlaysSignature(serverRecent)
     const playStatsNeedUpload = playStatsSignature(mergedPlayStats) !== playStatsSignature(serverPlayStats)
 
     let needUpload = false
@@ -1206,7 +1215,7 @@ export async function initLibraryUserData(api, user = null) {
       || hasItems(serverPlayStats)
 
     if (localRev > serverRev) {
-      // 本端 revision 更新时也不能直接盖掉服务端：Subsonic unstar 可能已删收藏
+      // 本端 revision 更新时也不能直接盖掉服务端：Subsonic unstar 可能已删收藏，scrobble 可能已写最近播放
       const artists = reconcileFavoriteLists(localFavArtists, serverFavArtists, {
         candidateFn: favoriteArtistIdCandidates,
         normalizeFn: normalizeFavoriteArtistsList,
@@ -1227,7 +1236,7 @@ export async function initLibraryUserData(api, user = null) {
         favorites: songs.list,
         favoriteAlbums: albums.list,
         favoriteArtists: artists.list,
-        recentPlays: localRecent,
+        recentPlays: mergedRecent,
         playStats: mergedPlayStats,
         revision: localRev,
       })
@@ -1243,24 +1252,24 @@ export async function initLibraryUserData(api, user = null) {
         favorites: serverFav,
         favoriteAlbums: serverFavAlbums,
         favoriteArtists: serverFavArtists,
-        recentPlays: serverRecent,
-        // 服务端更新时仍合并听歌次数，避免未上传的本机播放被冲掉
+        recentPlays: mergedRecent,
+        // 服务端更新时仍合并最近播放与听歌次数，避免未上传的本机播放被冲掉
         playStats: mergedPlayStats,
         revision: serverRev,
       })
-      needUpload = playStatsNeedUpload
+      needUpload = playStatsNeedUpload || recentNeedUpload
     } else if (hasServerUserData) {
-      // 优先服务端（该用户权威数据），听歌统计仍与本地合并
+      // 优先服务端（该用户权威数据），最近播放与听歌统计仍与本地合并
       applyRemoteUserData({
         playlists: serverPl,
         favorites: serverFav,
         favoriteAlbums: serverFavAlbums,
         favoriteArtists: serverFavArtists,
-        recentPlays: serverRecent,
+        recentPlays: mergedRecent,
         playStats: mergedPlayStats,
         revision: serverRev || localRev,
       })
-      needUpload = playStatsNeedUpload
+      needUpload = playStatsNeedUpload || recentNeedUpload
     } else {
       // 服务端为空：仅使用「本用户」本地缓存做首次迁移上传
       applyLocalUserData({
@@ -1268,7 +1277,7 @@ export async function initLibraryUserData(api, user = null) {
         favorites: localFav,
         favoriteAlbums: localFavAlbums,
         favoriteArtists: localFavArtists,
-        recentPlays: localRecent,
+        recentPlays: mergedRecent,
         playStats: mergedPlayStats,
         revision: localRev || (hasLocalUserData ? Date.now() : 0),
       })
@@ -1324,6 +1333,11 @@ export async function reloadLibraryUserData(hint = {}) {
     const data = res.data || {}
     const serverRev = Number(data.revision) || 0
     const localRev = readLocalRevision()
+    const localRecent = Array.isArray(recentPlays.value) && recentPlays.value.length
+      ? recentPlays.value
+      : readJson(recentKey(), [])
+    const mergedRecent = mergeRecentPlaysLists(data.recentPlays || [], localRecent, { limit: RECENT_LIMIT })
+    const recentNeedUpload = recentPlaysSignature(mergedRecent) !== recentPlaysSignature(data.recentPlays || [])
     const localPlayStats = normalizePlayStatsList(readJson(playStatsKey(), []))
     const mergedPlayStats = mergePlayStatsLists(data.playStats || [], localPlayStats)
     const playStatsNeedUpload = playStatsSignature(mergedPlayStats) !== playStatsSignature(data.playStats || [])
@@ -1374,10 +1388,21 @@ export async function reloadLibraryUserData(hint = {}) {
       bumpPlaylistCardsRevision()
     }
 
-    if (localPending || (serverAdvanced && playStatsNeedUpload)) {
+    if (localPending || (serverAdvanced && (playStatsNeedUpload || recentNeedUpload))) {
+      // 若无本地待写歌单变更而服务端已前进，同步服务端歌单避免被旧歌单覆盖
+      if (serverAdvanced && !localPending && Array.isArray(data.playlists)) {
+        customPlaylists.value = data.playlists.map(normalizePlaylist)
+        writeJson(playlistsKey(), customPlaylists.value)
+      }
+      // 写回前必须合入服务端最近播放与听歌排行，绝不用网页旧 recentPlays 盖掉 Subsonic scrobble
+      recentPlays.value = mergedRecent
+      writeJson(recentKey(), recentPlays.value)
       playStats.value = mergedPlayStats
       writeJson(playStatsKey(), playStats.value)
-      // 本地还有未上传变更：带上已调和的收藏一起写回，不再用旧快照盖服务端
+      if (serverRev > localRev) {
+        writeLocalRevision(serverRev)
+      }
+      bumpPlaylistCardsRevision()
       clearUserDataPersistTimer()
       pendingUserDataPersist = false
       await saveUserDataToServer()
@@ -1388,11 +1413,11 @@ export async function reloadLibraryUserData(hint = {}) {
       // 收藏已在上方调和并写好 lastServer*Keys；这里只同步歌单/最近/统计，避免把本端未上传收藏误记成服务端键
       applyRemoteUserData({
         playlists: data.playlists,
-        recentPlays: data.recentPlays,
+        recentPlays: mergedRecent,
         playStats: mergedPlayStats,
         revision: serverRev,
       })
-      if (playStatsNeedUpload) {
+      if (playStatsNeedUpload || recentNeedUpload) {
         bumpLocalRevision()
         scheduleUserDataPersist()
       }
@@ -1401,10 +1426,11 @@ export async function reloadLibraryUserData(hint = {}) {
 
     applyRemoteUserData({
       ...data,
+      recentPlays: mergedRecent,
       playStats: mergedPlayStats,
       revision: serverRev,
     })
-    if (playStatsNeedUpload) {
+    if (playStatsNeedUpload || recentNeedUpload) {
       bumpLocalRevision()
       scheduleUserDataPersist()
     }
@@ -1885,6 +1911,18 @@ function playStatsSignature(list = []) {
   return normalizePlayStatsList(list)
     .map((r) => `${r.key}:${r.count}:${r.playedSec || 0}:${(r.recentAts || []).length}:${r.updatedAt || 0}`)
     .sort()
+    .join('|')
+}
+
+function recentPlaysSignature(list = []) {
+  if (!Array.isArray(list)) return ''
+  return list
+    .filter(Boolean)
+    .slice(0, RECENT_LIMIT)
+    .map((r) => {
+      const k = String(r.key || (r.localPath ? `local:${r.localPath}` : '') || r.trackId || r.id || '').trim()
+      return `${k}:${Number(r.playedAt) || 0}`
+    })
     .join('|')
 }
 

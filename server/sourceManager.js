@@ -1,13 +1,19 @@
 /**
- * 音源脚本信任模型（P0-6）：
- * Node `vm` 不是安全沙箱。第三方脚本与宿主同进程运行，仅管理员可导入。
- * 导入前须前端勾选确认；沙箱内 fetch / lx.request 走公网校验以降低脚本侧 SSRF。
- * 若需真正隔离，应改为独立子进程 / isolated-vm / 容器（未在本版实现）。
+ * 音源脚本信任模型：
+ * Node `vm` 因注入宿主函数存在 `.constructor` 链路，并非防恶意脚本逃逸的安全隔离沙箱。
+ * 真正的安全边界是「仅管理员可导入/更新/从备份恢复 + 显式信任确认」；
+ * 独立 realm 内建与只读最小 `process` 壳仅用于减少常规脚本意外污染宿主原型链，
+ * 沙箱内 fetch / lx.request / cerumusic.request / axios 统一走公网 SSRF 与 Pinned DNS 校验，
+ * 以降低常规音源网络出口误触内网风险（不能阻止恶意管理员脚本逃逸）。
  */
 import vm from 'vm'
-import needle from 'needle'
 import { getDB } from './db.js'
-import { assertPublicHttpUrl, SafeHttpUrlError } from './utils/safeHttpUrl.js'
+import {
+  assertPublicHttpUrl,
+  createPinnedFetch,
+  safeNeedleRequest,
+  SafeHttpUrlError,
+} from './utils/safeHttpUrl.js'
 import { abortTrackedSourceRequests, runWithSourceAborts, trackSourceAbort } from './utils/sourceRequestScope.js'
 import { parseScriptMeta } from './utils/parseScriptMeta.js'
 import {
@@ -102,7 +108,8 @@ function clearSandboxTimers(entry) {
 }
 
 /** 加载音源脚本并加入激活列表（不卸载其他已激活音源） */
-export async function loadSource(id, script) {
+export async function loadSource(id, script, { assertUrlFn } = {}) {
+  const effectiveAssertUrlFn = typeof assertUrlFn === 'function' ? assertUrlFn : assertPublicHttpUrl
   // 同 id 先卸再装，避免重复沙箱
   unloadSource(id)
   // 让出事件循环，避免激活时同步卡住其它 API
@@ -262,13 +269,13 @@ export async function loadSource(id, script) {
         return Promise.reject(new Error('The event is not supported: ' + event))
       },
       request(url, options = {}, callback) {
-        return lxRequest(url, options, callback)
+        return lxRequest(url, options, callback, { assertUrlFn: effectiveAssertUrlFn })
       },
       utils: createLxUtils(),
     }
 
     const moduleExports = {}
-    const pluginModules = createMusicFreeModules({ pluginId: id })
+    const pluginModules = createMusicFreeModules({ pluginId: id, assertUrlFn: effectiveAssertUrlFn })
     const pluginEnv = createPluginEnv()
     const userVarHelpers = createMusicFreeUserVarHelpers(pluginEnv)
     const lxDocument = createLxDocumentShim(script)
@@ -284,25 +291,26 @@ export async function loadSource(id, script) {
       ? globalThis.btoa.bind(globalThis)
       : (s) => Buffer.from(String(s), 'binary').toString('base64')
 
-    /** 沙箱 fetch：拒绝私网/本机，降低恶意脚本 SSRF（仍非完整隔离） */
-    const hostFetch = globalThis.fetch?.bind(globalThis)
-    const sandboxFetch = hostFetch
-      ? async (input, init) => {
-        const raw = typeof input === 'string'
-          ? input
-          : (input?.url || String(input || ''))
-        try {
-          await assertPublicHttpUrl(raw)
-        } catch (e) {
-          const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
-          throw new TypeError(`音源脚本禁止访问该地址：${msg}`)
-        }
-        return hostFetch(input, init)
-      }
-      : undefined
+    /** 沙箱 fetch：逐跳公网 SSRF 校验 + Pinned DNS 绑定（降低常规脚本网络出口误触内网风险，非防逃逸沙箱） */
+    const sandboxFetch = createPinnedFetch({
+      maxRedirects: 5,
+      timeoutMs: 30000,
+      assertUrlFn: effectiveAssertUrlFn,
+      onTrackAbort: trackSourceAbort,
+    })
 
-    // 落雪宿主：不要注入宿主 Function/Object 等内建，让 createContext 生成独立 realm，
-    // 才能安全伪装 toString / 清理 Error.stack，且不污染主进程。
+    const readonlyProcess = Object.freeze({
+      env: Object.freeze({}),
+      version: 'v22.0.0',
+      versions: Object.freeze({ node: '22.0.0', electron: '28.0.0' }),
+      platform: 'win32',
+      nextTick: (fn, ...args) => process.nextTick(fn, ...args),
+      browser: true,
+      type: 'renderer',
+    })
+
+    // 两种宿主均使用 vm.createContext 生成独立 realm 内建（Object/Array/Function/Promise 等），
+    // 不直接注入宿主原生构造器，以减少常规脚本意外污染宿主原型链（注：vm 非防恶意脚本逃逸的安全沙箱）。
     const sandbox = preferLxHost
       ? {
           lx: lxApi,
@@ -345,60 +353,15 @@ export async function loadSource(id, script) {
           AbortController,
           Request,
           Response,
-          JSON,
-          Promise,
-          Object,
-          Array,
-          String,
-          Number,
-          Boolean,
-          Symbol,
-          Math,
-          Date,
-          RegExp,
-          Error,
-          TypeError,
-          RangeError,
-          SyntaxError,
-          Map,
-          Set,
-          WeakMap,
-          WeakSet,
-          Proxy,
-          Reflect,
-          ArrayBuffer,
-          Uint8Array,
-          Int8Array,
-          Uint16Array,
-          Int16Array,
-          Uint32Array,
-          Int32Array,
-          Float32Array,
-          Float64Array,
-          DataView,
           TextEncoder,
           TextDecoder,
-          Function,
           atob: nativeAtob,
           btoa: nativeBtoa,
           crypto: globalThis.crypto,
-          parseInt,
-          parseFloat,
-          isNaN,
-          isFinite,
-          encodeURIComponent,
-          decodeURIComponent,
-          encodeURI,
-          decodeURI,
-          escape,
-          unescape,
-          Infinity,
-          NaN,
-          undefined,
           document: lxDocument,
           navigator: lxNavigator,
           location: lxDocument.location,
-          // MusicFree / 澜音：保留 Node 兼容面
+          // MusicFree / 澜音：仅保留最小必要 Node/插件兼容面（不暴露 fs/child_process/真实 env）
           cerumusic: createCerumusicApi(),
           Buffer,
           getToneId: userVarHelpers.getToneId,
@@ -407,15 +370,7 @@ export async function loadSource(id, script) {
           axios: pluginModules.axios,
           module: { exports: moduleExports },
           exports: moduleExports,
-          process: {
-            env: {},
-            version: 'v22.0.0',
-            versions: { node: '22.0.0', electron: '28.0.0' },
-            platform: 'win32',
-            nextTick: process.nextTick.bind(process),
-            browser: true,
-            type: 'renderer',
-          },
+          process: readonlyProcess,
         }
 
     vm.createContext(sandbox)
@@ -516,35 +471,25 @@ function lxRequestTimeoutMs(options = {}) {
   return 20000
 }
 
-function lxRequest(url, options = {}, callback) {
+function lxRequest(url, options = {}, callback, { assertUrlFn = assertPublicHttpUrl } = {}) {
   let aborted = false
-  let innerAbort = null
+  const ctrl = new AbortController()
   const abort = () => {
     aborted = true
-    try { innerAbort?.() } catch {}
+    try { ctrl.abort() } catch {}
   }
   trackSourceAbort(abort)
 
   ;(async () => {
-    try {
-      await assertPublicHttpUrl(url)
-    } catch (e) {
-      if (aborted || typeof callback !== 'function') return
-      const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
-      callback(new Error(`音源脚本禁止访问该地址：${msg}`), null, null)
-      return
-    }
-    if (aborted) return
-
     const method = (options.method || 'get').toLowerCase()
     const timeoutMs = lxRequestTimeoutMs(options)
-    // 对齐落雪桌面 preload 的 needle 选项与回调形态
+    // 对齐落雪桌面 preload 的 needle 选项与回调形态，逐跳公网校验 + Pinned DNS + 跨源剥离认证头（最多 5 跳）
     const opts = {
       headers: options.headers,
       response_timeout: timeoutMs,
     }
 
-    let body
+    let body = null
     if (options.body) {
       body = options.body
     } else if (options.form) {
@@ -555,37 +500,37 @@ function lxRequest(url, options = {}, callback) {
       opts.json = false
     }
 
-    const req = needle.request(method, url, body, opts, (err, resp) => {
+    try {
+      const resp = await safeNeedleRequest(method, url, body, opts, {
+        maxRedirects: 5,
+        assertUrlFn,
+        signal: ctrl.signal,
+      })
       if (aborted || typeof callback !== 'function') return
+      // 与落雪一致：先 raw 文本，再尝试 JSON
+      const rawBuf = Buffer.isBuffer(resp?.raw)
+        ? resp.raw
+        : Buffer.from(typeof resp?.body === 'string' ? resp.body : JSON.stringify(resp?.body ?? ''))
+      let parsedBody = rawBuf.toString()
       try {
-        if (err) {
-          callback(err, null, null)
-          return
-        }
-        // 与落雪一致：先 raw 文本，再尝试 JSON
-        let parsedBody = resp.body = resp.raw.toString()
-        try {
-          parsedBody = resp.body = JSON.parse(resp.body)
-        } catch {}
-        callback(null, {
-          statusCode: resp.statusCode,
-          statusMessage: resp.statusMessage,
-          headers: resp.headers,
-          bytes: resp.bytes,
-          raw: resp.raw,
-          body: parsedBody,
-        }, parsedBody)
-      } catch (e) {
-        callback(e instanceof Error ? e : new Error(String(e)), null, null)
-      }
-    })
-
-    innerAbort = () => {
-      try {
-        if (!req?.request?.aborted) req?.request?.abort()
+        parsedBody = JSON.parse(parsedBody)
       } catch {}
+      callback(null, {
+        statusCode: resp.statusCode,
+        statusMessage: resp.statusMessage,
+        headers: resp.headers,
+        bytes: resp.bytes,
+        raw: rawBuf,
+        body: parsedBody,
+      }, parsedBody)
+    } catch (e) {
+      if (aborted || typeof callback !== 'function') return
+      if (e instanceof SafeHttpUrlError) {
+        callback(new Error(`音源脚本禁止访问该地址：${e.message}`), null, null)
+        return
+      }
+      callback(e instanceof Error ? e : new Error(String(e)), null, null)
     }
-    if (aborted) innerAbort()
   })()
 
   return abort

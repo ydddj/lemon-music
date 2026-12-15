@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { searchOnlineAlbumsForSync, diffAlbumSync } from '../utils/albumSync.js'
 import { isAllowedMediaPath } from '../utils/filePaths.js'
 import { hasActiveSource } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from '../utils/activeSources.js'
+import { createSourceDisabledError, getStoredActiveSourceIds, isUserSourceDisabled } from '../utils/activeSources.js'
 
 export const albumSyncRouter = Router()
 
@@ -30,6 +30,10 @@ function sanitizeLocalTracks(tracks, userId) {
 albumSyncRouter.post('/preview', async (req, res) => {
   try {
     const userId = req.user?.id
+    if (isUserSourceDisabled(userId)) {
+      const err = createSourceDisabledError()
+      return res.status(403).json({ error: err.message, code: err.code })
+    }
     if (!hasActiveSource(getStoredActiveSourceIds(userId))) {
       return res.status(400).json({
         error: '请先在设置中激活至少一个音源',

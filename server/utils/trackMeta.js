@@ -1,5 +1,5 @@
 import { requestSource, hasActiveSource, searchPluginMedia, getActiveSources } from '../sourceManager.js'
-import { getStoredActiveSourceIds } from './activeSources.js'
+import { getStoredActiveSourceIds, isUserSourceDisabled } from './activeSources.js'
 import {
   getLyric,
   searchMusic,
@@ -111,6 +111,7 @@ export async function fetchTrackLyric({
   userId = null,
   allowedSourceIds = null,
 } = {}) {
+  if (isUserSourceDisabled(userId)) return null
   const merged = { ...musicInfo, ...meta, ...task, source: source || musicInfo.source || meta.source }
   const src = isOnlineSource(merged.source || source) ? (merged.source || source) : ''
   const id = pickLyricSongId(src, songId || merged.songId || merged.songmid || merged.hash || merged.copyrightId, merged)
@@ -120,7 +121,7 @@ export async function fetchTrackLyric({
   const finish = async (lrc) => {
     if (!lrc) return null
     if (!preferWords || lrc.ylyric) return lrc
-    return attachWordLyric(lrc, merged, task)
+    return attachWordLyric(lrc, merged, task, { userId })
   }
 
   // 1) 插件 SDK（若已绑定）
@@ -220,8 +221,9 @@ export async function fetchTrackLyric({
  * 缺少逐字轴时补全（优先酷狗 KRC，参考 LDDC；再试网易 YRC）
  * https://github.com/chenmozhijin/LDDC
  */
-async function attachWordLyric(lrc, merged = {}, task = {}) {
+async function attachWordLyric(lrc, merged = {}, task = {}, { userId = null } = {}) {
   if (!lrc || lrc.ylyric) return lrc
+  if (isUserSourceDisabled(userId)) return lrc
 
   // 1) 酷狗 KRC：覆盖面广、解密简单，多数曲目有逐字
   try {
@@ -308,6 +310,7 @@ export async function fetchTrackCover({
   userId = null,
   allowedSourceIds = null,
 } = {}) {
+  if (isUserSourceDisabled(userId)) return asBuffer ? null : ''
   const merged = { ...musicInfo, ...meta, ...task, source: source || musicInfo.source || meta.source }
   if (merged.coverFallback) {
     merged.picUrl = ''

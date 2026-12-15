@@ -12,6 +12,7 @@ import {
 import {
   activatePluginDir,
   deactivatePluginModule,
+  isPluginActive,
   listActivePluginIds,
   readPluginManifest,
 } from './loader.js'
@@ -23,6 +24,24 @@ import {
   unregisterPlugin,
 } from './capabilityRegistry.js'
 import { getPluginUiSnapshot } from './uiRegistry.js'
+import {
+  canUserAccessPlugin,
+  getEffectivePluginAccess,
+  normalizeAccessOverrideInput,
+  PLUGIN_ACCESS_ADMIN,
+  PLUGIN_ACCESS_ALL,
+  sanitizeAccessOverrides,
+} from './accessControl.js'
+import { getUserSourcePolicy } from '../utils/activeSources.js'
+
+const ONLINE_SOURCE_CAPABILITIES = new Set([
+  'onlineSearch',
+  'discover',
+  'playUrlResolve',
+  'onlineDownload',
+  'sourceManage',
+  'onlineSubsonic',
+])
 
 /** 首次启动默认启用：官方预置播客 / 电台（MV / 在线音源等为第三方，不内置） */
 const DEFAULT_ENABLED = ['lemon.podcast', 'lemon.radio']
@@ -57,6 +76,7 @@ function ensureState() {
       version: STATE_VERSION,
       enabled: [...DEFAULT_ENABLED],
       imported: [],
+      accessOverrides: {},
     }
     writeState(state)
     return state
@@ -68,6 +88,12 @@ function ensureState() {
   const remap = (id) => (id === 'lemon.online-sources' ? BUNDLED_ONLINE_SOURCES_ID : id)
   let nextEnabled = [...new Set(state.enabled.map(remap).filter(Boolean))]
   const nextImported = [...new Set(state.imported.map(remap).filter(Boolean))]
+  const nextAccessOverrides = sanitizeAccessOverrides(state.accessOverrides, remap)
+  const hadRawOverrides = state.accessOverrides && typeof state.accessOverrides === 'object' && !Array.isArray(state.accessOverrides)
+  if (!hadRawOverrides || JSON.stringify(nextAccessOverrides) !== JSON.stringify(state.accessOverrides)) {
+    state.accessOverrides = nextAccessOverrides
+    dirty = true
+  }
   // 在线音源不再随应用预置：未导入则从启用列表剔除
   const importedSet = new Set(nextImported)
   const filteredEnabled = nextEnabled.filter((id) => (
@@ -137,11 +163,16 @@ function resolvePluginDir(pluginId, state = ensureState()) {
   return null
 }
 
-function catalogEntry(manifest, { kind, enabled, dir }) {
+function catalogEntry(manifest, { kind, enabled, dir, accessOverride = null }) {
   const caps = manifest.contributes?.capabilities || []
   const isSources = caps.some((c) => String(c).startsWith('online'))
   const isCommunity = String(manifest.id || '').startsWith('community.')
   const thirdParty = isSources || isCommunity || kind === 'installed'
+  const defaultAccess = manifest.access || PLUGIN_ACCESS_ALL
+  const normalizedOverride = accessOverride === PLUGIN_ACCESS_ADMIN || accessOverride === PLUGIN_ACCESS_ALL
+    ? accessOverride
+    : null
+  const effectiveAccess = normalizedOverride || defaultAccess
   return {
     id: manifest.id,
     name: manifest.name,
@@ -152,6 +183,9 @@ function catalogEntry(manifest, { kind, enabled, dir }) {
     kind, // preset | installed
     enabled: Boolean(enabled),
     bundled: kind === 'preset',
+    defaultAccess,
+    accessOverride: normalizedOverride,
+    effectiveAccess,
     // 音源包 / community.*：功能保留，但不以柠檬官方名义宣发
     lemonBranded: kind === 'preset' && !thirdParty && String(manifest.id).startsWith('lemon.'),
     sourcesPack: isSources,
@@ -163,15 +197,21 @@ function catalogEntry(manifest, { kind, enabled, dir }) {
   }
 }
 
-export function listPluginCatalog() {
+export function listPluginCatalog({ includeAdminOnly = true } = {}) {
   const state = ensureState()
   const enabled = new Set(state.enabled)
+  const overrides = state.accessOverrides || {}
   const byId = new Map()
 
   for (const dir of listPresetDirs()) {
     try {
       const m = readPluginManifest(dir)
-      byId.set(m.id, catalogEntry(m, { kind: 'preset', enabled: enabled.has(m.id), dir }))
+      byId.set(m.id, catalogEntry(m, {
+        kind: 'preset',
+        enabled: enabled.has(m.id),
+        dir,
+        accessOverride: overrides[m.id] || null,
+      }))
     } catch (e) {
       console.warn('[plugins] preset skip', dir, e?.message || e)
     }
@@ -179,22 +219,59 @@ export function listPluginCatalog() {
   for (const dir of listInstalledDirs()) {
     try {
       const m = readPluginManifest(dir)
-      byId.set(m.id, catalogEntry(m, { kind: 'installed', enabled: enabled.has(m.id), dir }))
+      byId.set(m.id, catalogEntry(m, {
+        kind: 'installed',
+        enabled: enabled.has(m.id),
+        dir,
+        accessOverride: overrides[m.id] || null,
+      }))
     } catch (e) {
       console.warn('[plugins] installed skip', dir, e?.message || e)
     }
   }
 
+  let plugins = [...byId.values()]
+  let capabilities = listCapabilities()
+  if (!includeAdminOnly) {
+    plugins = plugins.filter((p) => p.effectiveAccess !== PLUGIN_ACCESS_ADMIN)
+    const reg = snapshotRegistry()
+    capabilities = [...new Set(
+      reg.details
+        .filter((row) => getEffectivePluginAccess(row.pluginId) !== PLUGIN_ACCESS_ADMIN)
+        .map((row) => row.id),
+    )].sort()
+  }
+
   return {
     pluginApiVersion: PLUGIN_API_VERSION,
-    capabilities: listCapabilities(),
-    plugins: [...byId.values()].sort((a, b) => {
+    capabilities,
+    plugins: plugins.sort((a, b) => {
       const rank = (p) => (p.bundled && !p.sourcesPack ? 0 : p.sourcesPack ? 1 : 2)
       const d = rank(a) - rank(b)
       if (d) return d
       return String(a.name).localeCompare(String(b.name), 'zh')
     }),
   }
+}
+
+export function setPluginAccessOverride(pluginId, access) {
+  const state = ensureState()
+  const id = assertPluginId(pluginId)
+  const hit = resolvePluginDir(id, state)
+  if (!hit && !isPluginActive(id)) {
+    throw Object.assign(new Error('未找到该插件（预置或已安装）'), { code: 'PLUGIN_NOT_FOUND' })
+  }
+  const normalized = normalizeAccessOverrideInput(access)
+  if (!state.accessOverrides || typeof state.accessOverrides !== 'object') {
+    state.accessOverrides = {}
+  }
+  if (normalized === 'default') {
+    delete state.accessOverrides[id]
+  } else {
+    state.accessOverrides[id] = normalized
+  }
+  writeState(state)
+  return listPluginCatalog()
 }
 
 export async function enablePlugin(pluginId) {
@@ -443,6 +520,9 @@ export async function uninstallPlugin(pluginId) {
   rmDirSafe(dir)
   state.enabled = state.enabled.filter((x) => x !== id)
   state.imported = state.imported.filter((x) => x !== id)
+  if (state.accessOverrides && Object.prototype.hasOwnProperty.call(state.accessOverrides, id)) {
+    delete state.accessOverrides[id]
+  }
   writeState(state)
   return listPluginCatalog()
 }
@@ -484,27 +564,84 @@ export async function bootPlugins({ force = false } = {}) {
   }
 }
 
-export function getPluginBootstrap() {
+export function getPluginBootstrap(userOrOpts = null, deps = {}) {
+  const user = (userOrOpts && typeof userOrOpts === 'object' && 'user' in userOrOpts)
+    ? userOrOpts.user
+    : userOrOpts
+  const getPolicyFn = typeof deps?.getUserSourcePolicyFn === 'function'
+    ? deps.getUserSourcePolicyFn
+    : getUserSourcePolicy
+  let sourcePolicy = 'default'
+  if (user?.id) {
+    try {
+      const resolved = getPolicyFn(user.id)
+      sourcePolicy = resolved === 'default' || resolved === 'disabled' ? resolved : 'disabled'
+    } catch {
+      // fail-closed：读取账号策略发生异常时一律按 disabled 收紧在线能力，严禁回退 default
+      sourcePolicy = 'disabled'
+    }
+  }
+  const sourceDisabled = sourcePolicy === 'disabled'
+  const isAdmin = !user || user.role === 'admin'
+  const canAccess = (pluginId) => isAdmin || getEffectivePluginAccess(pluginId) !== PLUGIN_ACCESS_ADMIN
+
+  const catalog = listPluginCatalog({ includeAdminOnly: isAdmin })
+  const rawRegistry = snapshotRegistry()
+  const accessFilteredDetails = rawRegistry.details.filter((row) => canAccess(row.pluginId))
+  const hiddenCaps = new Set()
+  if (sourceDisabled) {
+    for (const c of ONLINE_SOURCE_CAPABILITIES) hiddenCaps.add(c)
+  } else if (!isAdmin) {
+    hiddenCaps.add('sourceManage')
+  }
+  const visibleDetails = accessFilteredDetails.filter((d) => !hiddenCaps.has(d?.id))
+  const visibleCapabilities = [...new Set(visibleDetails.map((row) => row.id))].sort()
+  const visibleCapSet = new Set(visibleCapabilities)
+  const hasVisibleCap = (capId) => visibleCapSet.has(capId) && !hiddenCaps.has(capId)
+  const rawUi = getPluginUiSnapshot()
+  const ui = {
+    nav: rawUi.nav.filter((row) => canAccess(row.pluginId)),
+    routes: rawUi.routes.filter((row) => canAccess(row.pluginId)),
+  }
+  const hasOnlineSearch = hasVisibleCap('onlineSearch')
+  const hasDiscover = hasVisibleCap('discover')
+  const hasPlayUrl = hasVisibleCap('playUrlResolve')
+  const hasOnlineDownload = hasVisibleCap('onlineDownload')
+  const hasSourceManage = hasVisibleCap('sourceManage')
+  const hasOnlineSubsonic = hasVisibleCap('onlineSubsonic')
+
   return {
-    ...listPluginCatalog(),
-    registry: snapshotRegistry(),
-    ui: getPluginUiSnapshot(),
+    ...catalog,
+    capabilities: visibleCapabilities,
+    registry: {
+      pluginApiVersion: rawRegistry.pluginApiVersion,
+      capabilities: visibleCapabilities,
+      details: visibleDetails,
+    },
+    ui,
     flags: {
-      hasPodcast: hasCapability('podcast'),
-      hasRadio: hasCapability('radio'),
-      hasMv: hasCapability('mv'),
-      hasOnlineSearch: hasCapability('onlineSearch'),
-      hasDiscover: hasCapability('discover'),
-      hasPlayUrl: hasCapability('playUrlResolve'),
-      hasOnlineDownload: hasCapability('onlineDownload'),
-      // 音源管理 UI 随音源包；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
-      hasSourceManage: hasCapability('sourceManage'),
+      hasPodcast: hasVisibleCap('podcast'),
+      hasRadio: hasVisibleCap('radio'),
+      hasMv: hasVisibleCap('mv'),
+      hasOnlineSearch,
+      hasDiscover,
+      hasPlayUrl,
+      hasOnlineDownload,
+      // 音源管理 UI 仅管理员可见；歌词/封面/标签补全属核心（用已激活脚本，不依赖本 flag）
+      hasSourceManage,
       hasLyricCoverMeta: true,
-      hasOnlineSubsonic: hasCapability('onlineSubsonic'),
-      hasAnyOnline: ['onlineSearch', 'discover', 'playUrlResolve', 'onlineDownload', 'sourceManage', 'onlineSubsonic']
-        .some((c) => hasCapability(c)),
+      hasOnlineSubsonic,
+      hasAnyOnline: hasOnlineSearch || hasDiscover || hasPlayUrl || hasOnlineDownload || hasSourceManage || hasOnlineSubsonic,
+      sourcePolicy,
+      onlineDisabled: sourceDisabled,
     },
   }
 }
 
-export { hasCapability, listCapabilities, PLUGIN_API_VERSION }
+export {
+  hasCapability,
+  listCapabilities,
+  PLUGIN_API_VERSION,
+  getEffectivePluginAccess,
+  canUserAccessPlugin,
+}

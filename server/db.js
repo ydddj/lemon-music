@@ -143,6 +143,8 @@ export function initDB(configPath) {
     'player.visualizer': 'false',
     'player.visualizerStyle': 'classic',
     'player.playQuality': 'original',
+    'player.playQualityWifi': 'original',
+    'player.playQualityMobile': '128k',
     'ui.theme': 'dark',
     'ui.librarySongColumns': '2',
     'file.paths': '[]',

@@ -8,7 +8,7 @@
   //   zipUrl                            — 必填，插件 zip 直链
   //   homepage                          — 可选
   "version": 1,
-  "updatedAt": "2026-12-10",
+  "updatedAt": "2026-12-13",
   "plugins": [
     {
       // 官方预置：播客（应用内也可一键启用）
@@ -31,7 +31,7 @@
       "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/lemon.radio.zip"
     },
     {
-      //第三方：mv插件包
+      //第三方：mv插件包（zip 仅本机保留，勿提交公开仓）
       "id": "community.mv",
       "name": "MV",
       "version": "1.3.8",
@@ -41,7 +41,7 @@
       "zipUrl": ""
     },
     {
-      //第三方：音源插件包
+      //第三方：音源插件包（zip/源码仅本机保留，勿提交公开仓）
       "id": "community.online-sources",
       "name": "在线音源",
       "version": "0.1.3",
@@ -56,6 +56,17 @@
       ],
       "badge": "第三方功能包",
       "zipUrl": ""
+    },
+    {
+      // 第三方：LMPlayer TV / 车机外网扫码点歌中转插件
+      "id": "community.lmplayer-jukebox",
+      "name": "外网扫码点歌中转",
+      "version": "1.0.2",
+      "description": "配合 LMPlayer TV / 车机版实现公网微信扫码点歌与播控中转：纯内存房间、双路长轮询、状态快照直出与封面微缓存，不接触账号密码与音频直链。",
+      "capabilities": ["jukeboxRelay"],
+      "badge": "第三方功能包",
+      "zipUrl": "https://github.com/jia070310/lemon-music/raw/main/plugin-packs/community.lmplayer-jukebox.zip",
+      "homepage": "https://github.com/zyhub/LMPlayer-tvcar"
     }
   ]
 }

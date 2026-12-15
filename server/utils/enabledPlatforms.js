@@ -1,6 +1,6 @@
 import { AVAILABLE_SOURCES } from '../plugin/onlineMediaRegistry.js'
 import { getMergedSettings, setUserSettings } from './userSettings.js'
-import { getStoredActiveSourceIds } from './activeSources.js'
+import { getStoredActiveSourceIds, isUserSourceDisabled } from './activeSources.js'
 import { getActiveSources } from '../sourceManager.js'
 import {
   CORE_PLATFORM_ORDER,
@@ -89,6 +89,7 @@ export function platformsDeclaredBySource(sourceId) {
 export function isSourcePlatformEnabled(userId, sourceId, platform) {
   const key = String(platform || '').trim()
   if (!key || key === 'local' || key === 'podcast') return true
+  if (userId && isUserSourceDisabled(userId)) return false
   if (!isValidPlatformKey(key)) return true
   const sid = String(sourceId || '').trim()
   if (!sid || !userId) return true
@@ -112,6 +113,7 @@ export function isSourcePlatformEnabled(userId, sourceId, platform) {
 export function getEnabledPlatforms(userId = null) {
   const all = allPlatformKeys()
   if (!userId) return [...all]
+  if (isUserSourceDisabled(userId)) return []
   const activeIds = getStoredActiveSourceIds(userId)
   if (!activeIds.length) return [...all]
 

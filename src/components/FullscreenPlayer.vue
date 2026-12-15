@@ -143,50 +143,75 @@
                 >改歌词</button>
               </div>
             </div>
-            <div
-              class="fs-lyric-col"
-              ref="lyricPanelRef"
-              @wheel.passive="onLyricUserInteract"
-              @touchmove.passive="onLyricUserInteract"
-              @pointerdown="onLyricPanelPointerDown"
-            >
-              <div v-if="!displayLyricLines.length" class="fs-lyric-empty">暂无歌词</div>
+            <div class="fs-lyric-stage">
               <div
-                v-else
-                class="fs-lyric-list"
-                ref="lyricListRef"
+                class="fs-lyric-col"
+                ref="lyricPanelRef"
+                @wheel.passive="onLyricUserInteract"
+                @touchmove.passive="onLyricUserInteract"
+                @scroll.passive="onLyricUserInteract"
+                @pointerdown="onLyricPanelPointerDown"
               >
-                <p
-                  v-for="(line, i) in displayLyricLines"
-                  :key="`${line.time}-${i}`"
-                  class="fs-lyric-line"
-                  :class="{
-                    active: i === displayActiveLyricIdx,
-                    near: Math.abs(i - displayActiveLyricIdx) === 1,
-                    'is-word-mode': showWordLyrics && line.words?.length,
-                  }"
-                  :ref="(el) => setLyricLineRef(el, i)"
+                <div v-if="!displayLyricLines.length" class="fs-lyric-empty">暂无歌词</div>
+                <div
+                  v-else
+                  class="fs-lyric-list"
+                  :class="{ 'is-browsing': lyricUserBrowsing }"
+                  ref="lyricListRef"
                 >
-                  <template v-if="showWordLyrics && line.words?.length">
-                    <span
-                      v-for="(w, wi) in line.words"
-                      :key="wi"
-                      class="fs-lyric-word"
-                      :class="{
-                        sung: i === displayActiveLyricIdx && wi < liveWordIdx,
-                        current: i === displayActiveLyricIdx && wi === liveWordIdx,
-                      }"
-                      :style="i === displayActiveLyricIdx && wi === liveWordIdx ? { '--fill': liveWordFill } : undefined"
-                    >
-                      <template v-if="i === displayActiveLyricIdx && wi === liveWordIdx">
-                        <span class="fs-lyric-word-base">{{ w.text || ' ' }}</span>
-                        <span class="fs-lyric-word-fill" aria-hidden="true">{{ w.text || ' ' }}</span>
-                      </template>
-                      <template v-else>{{ w.text || ' ' }}</template>
-                    </span>
-                  </template>
-                  <template v-else>{{ line.text || ' ' }}</template>
-                </p>
+                  <div
+                    v-for="(line, i) in displayLyricLines"
+                    :key="`${line.time}-${i}`"
+                    class="fs-lyric-line"
+                    :class="{
+                      active: !lyricUserBrowsing && i === displayActiveLyricIdx,
+                      near: !lyricUserBrowsing && Math.abs(i - displayActiveLyricIdx) === 1,
+                      timeline: lyricUserBrowsing && i === browseLyricIdx,
+                      'is-word-mode': showWordLyrics && line.words?.length,
+                    }"
+                    :ref="(el) => setLyricLineRef(el, i)"
+                  >
+                    <template v-if="showWordLyrics && line.words?.length">
+                      <span
+                        v-for="(w, wi) in line.words"
+                        :key="wi"
+                        class="fs-lyric-word"
+                        :class="{
+                          sung: !lyricUserBrowsing && i === displayActiveLyricIdx && wi < liveWordIdx,
+                          current: !lyricUserBrowsing && i === displayActiveLyricIdx && wi === liveWordIdx,
+                        }"
+                        :style="!lyricUserBrowsing && i === displayActiveLyricIdx && wi === liveWordIdx ? { '--fill': liveWordFill } : undefined"
+                      >
+                        <template v-if="!lyricUserBrowsing && i === displayActiveLyricIdx && wi === liveWordIdx">
+                          <span class="fs-lyric-word-base">{{ w.text || ' ' }}</span>
+                          <span class="fs-lyric-word-fill" aria-hidden="true">{{ w.text || ' ' }}</span>
+                        </template>
+                        <template v-else>{{ w.text || ' ' }}</template>
+                      </span>
+                    </template>
+                    <template v-else>{{ line.text || ' ' }}</template>
+                  </div>
+                </div>
+              </div>
+              <div
+                v-show="showLyricTimeline"
+                class="fs-lyric-timeline"
+                aria-label="歌词定位"
+              >
+                <button
+                  type="button"
+                  class="fs-lyric-timeline-play"
+                  title="从这里播放"
+                  aria-label="从选中歌词开始播放"
+                  @click.stop="onLyricTimelinePlay"
+                  @pointerdown.stop
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                    <path fill="currentColor" d="M8 5.5v13l11-6.5L8 5.5z" />
+                  </svg>
+                </button>
+                <i class="fs-lyric-timeline-rail" aria-hidden="true" />
+                <span class="fs-lyric-timeline-time">{{ fmtTime(browseLyricTime) }}</span>
               </div>
             </div>
           </div>
@@ -201,6 +226,10 @@
                 '--played': String(fsProgressRatio),
                 '--buffered': String(fsBufferedBarRatio),
               }"
+              @pointerdown="onSeekPointerDown"
+              @pointermove="onSeekPointerMove"
+              @pointerup="onSeekPointerUp"
+              @pointercancel="onSeekPointerUp"
             >
               <div class="fs-seek-rail" aria-hidden="true">
                 <i class="fs-seek-buffered" />
@@ -210,12 +239,13 @@
                 type="range"
                 class="fs-slider"
                 min="0"
+                step="any"
                 :max="displayDuration || 1"
                 :value="progressDisplayTime"
+                tabindex="-1"
+                aria-hidden="true"
                 @input="onSeekInput"
                 @change="onSeekCommit"
-                @pointerup="onSeekCommit"
-                @touchend.passive="onSeekCommit"
               />
             </div>
             <span class="fs-time">{{ fmtTime(displayDuration) }}</span>
@@ -902,6 +932,14 @@ const fsProgressRatio = computed(() => {
 
 const fsBufferedBarRatio = computed(() => Math.max(fsProgressRatio.value, Number(bufferedRatio.value) || 0))
 
+function seekTimeFromClientX(el, clientX) {
+  const rect = el.getBoundingClientRect()
+  if (!(rect.width > 0)) return 0
+  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  const dur = Number(displayDuration.value) || 0
+  return ratio * Math.max(0, dur)
+}
+
 function onSeekInput(e) {
   const t = Number(e.target.value)
   scrubbing.value = true
@@ -915,6 +953,49 @@ function onSeekCommit(e) {
   if (!scrubbing.value && !Number.isFinite(t)) return
   scrubbing.value = false
   scrubTime.value = t
+  seekCommitLock = true
+  Promise.resolve(commitSeek(t)).finally(() => {
+    seekCommitLock = false
+  })
+}
+
+function onSeekPointerDown(e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  const el = e.currentTarget
+  e.preventDefault()
+  scrubbing.value = true
+  const t = seekTimeFromClientX(el, e.clientX)
+  scrubTime.value = t
+  previewSeek(t)
+  try {
+    el.setPointerCapture(e.pointerId)
+  } catch {
+    /* ignore */
+  }
+}
+
+function onSeekPointerMove(e) {
+  if (!scrubbing.value) return
+  if (e.pointerType === 'mouse' && e.buttons === 0) return
+  const t = seekTimeFromClientX(e.currentTarget, e.clientX)
+  scrubTime.value = t
+  previewSeek(t)
+}
+
+function onSeekPointerUp(e) {
+  if (!scrubbing.value) return
+  const el = e.currentTarget
+  const t = seekTimeFromClientX(el, e.clientX)
+  scrubbing.value = false
+  scrubTime.value = t
+  if (el.hasPointerCapture?.(e.pointerId)) {
+    try {
+      el.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+  }
+  if (seekCommitLock) return
   seekCommitLock = true
   Promise.resolve(commitSeek(t)).finally(() => {
     seekCommitLock = false
@@ -998,11 +1079,15 @@ function onAddedToPlaylist({ playlist, duplicate }) {
   else showPlayerNotice(`已加入歌单：${playlist?.name || ''}`, 2500)
 }
 
-/** 手动浏览歌词后，多久自动回到当前播放行 */
-const LYRIC_AUTO_RESUME_MS = 2200
+/** 手动浏览歌词后，多久自动回到当前播放行（对齐 LrcView / 网易云拖动时间线） */
+const LYRIC_AUTO_RESUME_MS = 3000
 const lyricUserBrowsing = ref(false)
+const browseLyricIdx = ref(-1)
 let lyricBrowseTimer = null
 let lyricScrollRaf = 0
+let browseResolveRaf = 0
+let lyricProgrammaticScroll = false
+let lyricProgrammaticScrollTimer = null
 
 function clearLyricBrowseTimer() {
   if (lyricBrowseTimer != null) {
@@ -1014,15 +1099,100 @@ function clearLyricBrowseTimer() {
 function resetLyricBrowseState() {
   clearLyricBrowseTimer()
   lyricUserBrowsing.value = false
+  browseLyricIdx.value = -1
 }
 
-/** 用户拖动/滚轮查看歌词：暂停跟随，空闲后自动回位 */
+function markLyricProgrammaticScroll() {
+  lyricProgrammaticScroll = true
+  if (lyricProgrammaticScrollTimer != null) clearTimeout(lyricProgrammaticScrollTimer)
+  lyricProgrammaticScrollTimer = setTimeout(() => {
+    lyricProgrammaticScrollTimer = null
+    lyricProgrammaticScroll = false
+  }, 480)
+}
+
+const lyricsHaveTiming = computed(() => (
+  displayLyricLines.value.some((line) => Number(line?.time) > 0)
+))
+
+const browseLyricTime = computed(() => {
+  const line = displayLyricLines.value[browseLyricIdx.value]
+  const t = Number(line?.time)
+  return Number.isFinite(t) && t >= 0 ? t : 0
+})
+
+const showLyricTimeline = computed(() => (
+  lyricUserBrowsing.value
+  && lyricsHaveTiming.value
+  && browseLyricIdx.value >= 0
+))
+
+/** 取视口垂直中心最近的一句歌词（网易云 / LrcView 时间线选中行） */
+function resolveBrowseLyricFromCenter() {
+  const panel = lyricPanelRef.value
+  const lines = displayLyricLines.value
+  if (!panel || !lines.length) {
+    browseLyricIdx.value = -1
+    return
+  }
+  const panelRect = panel.getBoundingClientRect()
+  const centerY = panelRect.top + panelRect.height / 2
+  let best = -1
+  let bestDist = Infinity
+  for (let i = 0; i < lines.length; i++) {
+    const el = lyricLineEls.value[i]
+    if (!el) continue
+    const rect = el.getBoundingClientRect()
+    const mid = rect.top + rect.height / 2
+    const dist = Math.abs(mid - centerY)
+    if (dist < bestDist) {
+      bestDist = dist
+      best = i
+    }
+  }
+  browseLyricIdx.value = best
+}
+
+function scheduleBrowseLyricResolve() {
+  if (browseResolveRaf) return
+  browseResolveRaf = requestAnimationFrame(() => {
+    browseResolveRaf = 0
+    resolveBrowseLyricFromCenter()
+  })
+}
+
+async function onLyricTimelinePlay() {
+  const line = displayLyricLines.value[browseLyricIdx.value]
+  const t = Number(line?.time)
+  if (!Number.isFinite(t) || t < 0) return
+  unlockAudioFromGesture()
+  resetLyricBrowseState()
+  try {
+    await commitSeek(t)
+  } catch {
+    /* ignore */
+  }
+  if (isPaused.value) {
+    try {
+      await resumeOrTogglePause()
+    } catch {
+      /* ignore */
+    }
+  }
+  await nextTick()
+  scrollActiveLyric(true)
+}
+
+/** 用户拖动/滚轮查看歌词：显示中央时间线，空闲后自动回位 */
 function onLyricUserInteract() {
+  if (lyricProgrammaticScroll) return
   lyricUserBrowsing.value = true
+  scheduleBrowseLyricResolve()
   clearLyricBrowseTimer()
   lyricBrowseTimer = setTimeout(() => {
     lyricBrowseTimer = null
     lyricUserBrowsing.value = false
+    browseLyricIdx.value = -1
     scrollActiveLyric(true)
   }, LYRIC_AUTO_RESUME_MS)
 }
@@ -1054,6 +1224,7 @@ function scrollActiveLyric(force = false) {
     // 移动端 / 大跨度：即时定位，避免 smooth 叠动画卡死
     const far = Math.abs(delta) > panelRect.height * 0.9
     const useSmooth = !isMobileViewport.value && !far
+    markLyricProgrammaticScroll()
     panel.scrollTo({
       top: Math.max(0, nextTop),
       behavior: useSmooth ? 'smooth' : 'auto',
@@ -1252,6 +1423,15 @@ onUnmounted(() => {
   clearTimeout(lyricColorSaveTimer)
   if (lyricScrollRaf) cancelAnimationFrame(lyricScrollRaf)
   lyricScrollRaf = 0
+  if (lyricProgrammaticScrollTimer != null) {
+    clearTimeout(lyricProgrammaticScrollTimer)
+    lyricProgrammaticScrollTimer = null
+  }
+  lyricProgrammaticScroll = false
+  if (browseResolveRaf) {
+    cancelAnimationFrame(browseResolveRaf)
+    browseResolveRaf = 0
+  }
   clearChromeIdleTimer()
   resetLyricBrowseState()
   closeLyricColorMenu()
@@ -1462,6 +1642,14 @@ watch(currentPlaying, () => {
   align-items: stretch;
   gap: 10px;
 }
+.fs-lyric-stage {
+  position: relative;
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .fs-lyric-col {
   position: relative;
   height: min(62vh, 560px);
@@ -1624,15 +1812,21 @@ watch(currentPlaying, () => {
 }
 .fs-lyric-line {
   margin: 0;
-  padding: 12px 10px;
+  padding: 12px 52px;
   font-size: 22px;
   line-height: 1.55;
   color: color-mix(in srgb, var(--lyric-text, #fff) 35%, transparent);
-  transition: color 0.5s cubic-bezier(0.22, 1, 0.36, 1), font-size 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: color 0.35s cubic-bezier(0.22, 1, 0.36, 1), font-size 0.35s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
   max-width: 100%;
   box-sizing: border-box;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.fs-lyric-list.is-browsing .fs-lyric-line {
+  color: color-mix(in srgb, var(--lyric-text, #fff) 32%, transparent);
+  font-size: 18px;
+  font-weight: 400;
+  text-shadow: none;
 }
 .fs-lyric-line.near {
   color: color-mix(in srgb, var(--lyric-text, #fff) 58%, transparent);
@@ -1643,8 +1837,75 @@ watch(currentPlaying, () => {
   font-weight: 600;
   text-shadow: 0 0 18px color-mix(in srgb, var(--lyric-highlight, #fff) 28%, transparent);
 }
+.fs-lyric-line.timeline {
+  color: #fff;
+  font-size: 24px;
+  font-weight: 600;
+  text-shadow: none;
+}
 .fs-lyric-line.is-word-mode {
   letter-spacing: 0.02em;
+}
+/* 网易云 / LrcView 风格：拖动时中央时间线（压在中心句上方） */
+.fs-lyric-timeline {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: calc(50% - 1.15em);
+  transform: translateY(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+.fs-lyric-timeline-play {
+  pointer-events: auto;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid rgba(255, 255, 255, 0.78);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: none;
+}
+.fs-lyric-timeline-play svg {
+  display: block;
+  margin-left: 2px;
+}
+.fs-lyric-timeline-play:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.fs-lyric-timeline-play:active {
+  transform: scale(0.94);
+}
+.fs-lyric-timeline-rail {
+  flex: 1 1 auto;
+  height: 1px;
+  min-width: 12px;
+  background: rgba(255, 255, 255, 0.55);
+  border-radius: 1px;
+  display: block;
+}
+.fs-lyric-timeline-time {
+  flex: 0 0 auto;
+  min-width: 42px;
+  text-align: right;
+  font-size: 12px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.78);
+  pointer-events: none;
+  user-select: none;
 }
 .fs-lyric-word {
   display: inline-block;
@@ -1714,9 +1975,13 @@ watch(currentPlaying, () => {
   position: relative;
   flex: 1;
   min-width: 0;
-  height: 14px;
+  height: 28px;
   display: flex;
   align-items: center;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: pointer;
 }
 .fs-seek-rail {
   position: absolute;
@@ -1753,7 +2018,7 @@ watch(currentPlaying, () => {
   -webkit-appearance: none;
   appearance: none;
   accent-color: var(--lemon);
-  height: 14px;
+  height: 28px;
   margin: 0;
   padding: 0;
   border: none;
@@ -1762,6 +2027,8 @@ watch(currentPlaying, () => {
   outline: none;
   cursor: pointer;
   box-shadow: none;
+  pointer-events: none;
+  touch-action: none;
 }
 .fs-slider:focus,
 .fs-slider:focus-visible {
@@ -2213,6 +2480,10 @@ watch(currentPlaying, () => {
     min-height: 0;
     gap: 6px;
   }
+  .fs-lyric-stage {
+    flex: 1 1 0;
+    min-height: 0;
+  }
   .fs-lyric-toolbar {
     top: auto;
   }
@@ -2232,8 +2503,27 @@ watch(currentPlaying, () => {
   .fs-lyric-list {
     padding: 10vh 4px 12vh;
   }
-  .fs-lyric-line { font-size: 15px; padding: 6px 4px; }
+  .fs-lyric-line { font-size: 15px; padding: 8px 44px; }
   .fs-lyric-line.active { font-size: 16px; }
+  .fs-lyric-list.is-browsing .fs-lyric-line { font-size: 15px; }
+  .fs-lyric-line.timeline { font-size: 17px; }
+  .fs-lyric-timeline {
+    left: 10px;
+    right: 10px;
+    gap: 10px;
+  }
+  .fs-lyric-timeline-play {
+    width: 34px;
+    height: 34px;
+  }
+  .fs-lyric-timeline-play svg {
+    width: 18px;
+    height: 18px;
+  }
+  .fs-lyric-timeline-time {
+    font-size: 13px;
+    min-width: 46px;
+  }
   .fs-controls {
     flex: 0 0 auto;
     z-index: 10;
@@ -2241,9 +2531,11 @@ watch(currentPlaying, () => {
     background: linear-gradient(to top, rgba(0, 0, 0, 0.78) 50%, transparent);
   }
   .fs-progress { margin-bottom: 4px; }
+  .fs-seek {
+    height: 36px;
+  }
   .fs-slider {
-    height: 28px;
-    touch-action: none;
+    height: 36px;
   }
   .fs-close {
     width: 44px;

@@ -7,7 +7,8 @@
 | `catalog.json` | 插件商店在线列表（GitHub `main` 托管；应用启动后拉取） |
 | `*.zip` | 与目录条目对应的安装包（`zipUrl` 指向仓库 raw / github raw） |
 | `lemon.podcast/` / `lemon.radio/` | 官方预置源码（应用内亦可一键启用） |
-| `community.online-sources/` | 音源完整实现（含 `lib/musicSdk.js` 等）；**不内置进应用**；公开瘦核心仓勿提交其 `lib/` |
+| `community.online-sources/` | 音源完整实现；**不内置**；本机可留目录/zip，**勿提交公开仓**（`.gitignore`） |
+| `community.mv/` / `community.mv-*.zip` | MV 插件；本机可留，**勿提交公开仓**（`.gitignore`） |
 
 ## 在线目录字段
 

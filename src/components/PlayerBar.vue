@@ -166,6 +166,10 @@
               '--played': String(progressRatio),
               '--buffered': String(bufferedBarRatio),
             }"
+            @pointerdown="onSeekPointerDown"
+            @pointermove="onSeekPointerMove"
+            @pointerup="onSeekPointerUp"
+            @pointercancel="onSeekPointerUp"
           >
             <div class="progress-seek-rail" aria-hidden="true">
               <i class="progress-seek-buffered" />
@@ -178,11 +182,11 @@
               :max="Math.max(1, Number(displayDuration) || 1)"
               :value="Number(progressDisplayTime) || 0"
               class="progress-slider"
+              tabindex="-1"
+              aria-hidden="true"
               :aria-valuetext="`${fmtTime(progressDisplayTime)} / ${fmtTime(displayDuration)}`"
               @input="onSeekInput"
               @change="onSeekCommit"
-              @pointerup="onSeekCommit"
-              @touchend.passive="onSeekCommit"
             />
           </div>
           <span class="time-display">{{ fmtTime(progressDisplayTime) }} / {{ fmtTime(displayDuration) }}</span>
@@ -1062,6 +1066,14 @@ function onMoreOpenTagEdit() {
   onOpenTagEdit()
 }
 
+function seekTimeFromClientX(el, clientX) {
+  const rect = el.getBoundingClientRect()
+  if (!(rect.width > 0)) return 0
+  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  const dur = Number(displayDuration.value) || 0
+  return ratio * Math.max(0, dur)
+}
+
 function onSeekInput(e) {
   const t = Number(e.target.value)
   scrubbing.value = true
@@ -1074,6 +1086,49 @@ function onSeekCommit(e) {
   const t = Number(e?.target?.value ?? scrubTime.value)
   scrubbing.value = false
   scrubTime.value = t
+  seekCommitLock = true
+  Promise.resolve(commitSeek(t)).finally(() => {
+    seekCommitLock = false
+  })
+}
+
+function onSeekPointerDown(e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  const el = e.currentTarget
+  e.preventDefault()
+  scrubbing.value = true
+  const t = seekTimeFromClientX(el, e.clientX)
+  scrubTime.value = t
+  previewSeek(t)
+  try {
+    el.setPointerCapture(e.pointerId)
+  } catch {
+    /* ignore */
+  }
+}
+
+function onSeekPointerMove(e) {
+  if (!scrubbing.value) return
+  if (e.pointerType === 'mouse' && e.buttons === 0) return
+  const t = seekTimeFromClientX(e.currentTarget, e.clientX)
+  scrubTime.value = t
+  previewSeek(t)
+}
+
+function onSeekPointerUp(e) {
+  if (!scrubbing.value) return
+  const el = e.currentTarget
+  const t = seekTimeFromClientX(el, e.clientX)
+  scrubbing.value = false
+  scrubTime.value = t
+  if (el.hasPointerCapture?.(e.pointerId)) {
+    try {
+      el.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+  }
+  if (seekCommitLock) return
   seekCommitLock = true
   Promise.resolve(commitSeek(t)).finally(() => {
     seekCommitLock = false
@@ -1759,9 +1814,13 @@ async function onQueuePlayClick(index) {
   position: relative;
   flex: 1;
   min-width: 0;
-  height: 14px;
+  height: 28px;
   display: flex;
   align-items: center;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: pointer;
 }
 .progress-seek-rail {
   position: absolute;
@@ -1799,7 +1858,7 @@ async function onQueuePlayClick(index) {
   -webkit-appearance: none;
   appearance: none;
   accent-color: var(--lemon);
-  height: 14px;
+  height: 28px;
   background: transparent;
   border-radius: 2px;
   outline: none;
@@ -1808,6 +1867,8 @@ async function onQueuePlayClick(index) {
   padding: 0;
   margin: 0;
   box-shadow: none;
+  pointer-events: none;
+  touch-action: none;
 }
 .progress-slider:focus,
 .progress-slider:focus-visible {

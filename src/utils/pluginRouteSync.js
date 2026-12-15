@@ -152,7 +152,11 @@ export function syncPluginRoutesToRouter(targetRouter, routes, state, buildRecor
     planned.push({ row: { ...row, path: routePath }, safeName })
   }
 
-  if (signature === state.lastSignature && planned.every(({ safeName }) => targetRouter.hasRoute(safeName))) {
+  if (
+    signature === state.lastSignature
+    && dynamicNames.size === planned.length
+    && planned.every(({ safeName }) => dynamicNames.has(safeName) && targetRouter.hasRoute(safeName))
+  ) {
     return planned.map(({ row, safeName }) => ({ ...row, registeredName: safeName }))
   }
 

@@ -8,7 +8,7 @@ import {
   isGithubOriginUrl,
   rawToJsdelivrUrls,
 } from '../utils/githubAccelerate.js'
-import { assertPublicHttpUrl, isLikelyPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
+import { assertPublicHttpUrl, createPinnedAgent, isLikelyPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from '../utils/safeHttpUrl.js'
 import { importPluginZip, listPluginCatalog } from './pluginStore.js'
 import { getAppCacheSubdir } from '../utils/appPaths.js'
 
@@ -887,6 +887,8 @@ async function downloadUrlToFileWithLimit(url, dest, {
   let current = String(url || '').trim()
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const validated = await assertUrlFn(current)
+    const pinnedAgent = createPinnedAgent(validated)
+    const pinnedLookup = pinnedAgent?.options?.lookup
     const outcome = await new Promise((resolve, reject) => {
       const stream = needle.get(validated.href, {
         follow_max: 0,
@@ -894,6 +896,8 @@ async function downloadUrlToFileWithLimit(url, dest, {
         open_timeout: openTimeout,
         response_timeout: responseTimeout,
         headers,
+        ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+        ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
       })
       let settled = false
       let ws = null
@@ -1110,7 +1114,7 @@ export async function installPluginFromOnline(opts = {}) {
 /** 合并本机状态，便于商店展示「已安装 / 可更新」 */
 export async function getOnlineCatalogWithLocal(opts = {}) {
   const online = await fetchOnlinePluginCatalog(opts)
-  const local = listPluginCatalog()
+  const local = listPluginCatalog({ includeAdminOnly: opts.includeAdminOnly !== false })
   const byId = new Map((local.plugins || []).map((p) => [p.id, p]))
   return {
     ...online,

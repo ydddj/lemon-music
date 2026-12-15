@@ -482,7 +482,8 @@ test('LH-07 #6 [HOST-LH07-002]: health/report 校验 sourceId 存在性与普通
   assert.equal(getCachedPlayUrl(keyInactive), '/api/play/proxy?url=inactive-tx')
   assert.equal(getSourceHealth(inactiveId), null)
 
-  // 3) 普通用户对其已激活音源连续 2 次提交空 platform（'' 与 'all'），绝不触发全平台短冷却与跨平台清缓存
+  // 3) 普通用户对其已激活音源连续提交（含空 platform 与明确平台 tx）均返回 200 安全空操作，
+  //    绝不写入全站健康度、不触发全站冷却、不清全站播放缓存（P1-4 隔离）
   const empty1 = await apiPost('/api/source/health/report', {
     sourceId: activeId,
     isPreview: true,
@@ -495,30 +496,62 @@ test('LH-07 #6 [HOST-LH07-002]: health/report 校验 sourceId 存在性与普通
     platform: 'all',
     actualSec: 2.1,
   }, normalToken)
-  assert.equal(empty1.status, 200)
-  assert.equal(empty2.status, 200)
-  assert.equal(empty2.json.health.shortCooldownRemainingSec, 0)
-  assert.deepEqual(empty2.json.health.shortCooldownPlatforms, [])
-  assert.equal(getSourceShortCooldown(activeId, 'tx').active, false)
-  assert.equal(getSourceShortCooldown(activeId, 'wy').active, false)
-  assert.equal(getSourceShortCooldown(activeId, '').active, false)
-  // 跨平台缓存完全保留未被清空
-  assert.equal(getCachedPlayUrl(keyTx), '/api/play/proxy?url=active-tx')
-  assert.equal(getCachedPlayUrl(keyWy), '/api/play/proxy?url=active-wy')
-
-  // 4) 同普通用户对明确平台 tx 连续 2 次上报 <5s，只冷却 tx 并仅清 tx 缓存，不伤 wy
-  const tx1 = await apiPost('/api/source/health/report', {
+  const userTx1 = await apiPost('/api/source/health/report', {
     sourceId: activeId,
     isPreview: true,
     platform: 'tx',
     actualSec: 2.0,
   }, normalToken)
-  const tx2 = await apiPost('/api/source/health/report', {
+  const userTx2 = await apiPost('/api/source/health/report', {
     sourceId: activeId,
     isPreview: true,
     platform: 'tx',
     actualSec: 2.2,
   }, normalToken)
+  assert.equal(empty1.status, 200)
+  assert.equal(empty2.status, 200)
+  assert.equal(userTx1.status, 200)
+  assert.equal(userTx2.status, 200)
+  assert.equal(userTx2.json.scope, 'noop')
+  assert.equal(getSourceHealth(activeId), null)
+  assert.equal(getSourceShortCooldown(activeId, 'tx').active, false)
+  assert.equal(getSourceShortCooldown(activeId, 'wy').active, false)
+  assert.equal(getSourceShortCooldown(activeId, '').active, false)
+  assert.equal(getCachedPlayUrl(keyTx), '/api/play/proxy?url=active-tx')
+  assert.equal(getCachedPlayUrl(keyWy), '/api/play/proxy?url=active-wy')
+
+  // 4) 管理员连续 2 次提交空 platform 仍不触发全平台短冷却；提交明确平台 tx 连续 2 次 <5s 时只冷却 tx 并仅清 tx 缓存，不伤 wy
+  const adminEmpty1 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: '',
+    actualSec: 1.8,
+  })
+  const adminEmpty2 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'all',
+    actualSec: 2.1,
+  })
+  assert.equal(adminEmpty1.status, 200)
+  assert.equal(adminEmpty2.status, 200)
+  assert.equal(adminEmpty2.json.health.shortCooldownRemainingSec, 0)
+  assert.deepEqual(adminEmpty2.json.health.shortCooldownPlatforms, [])
+  assert.equal(getCachedPlayUrl(keyTx), '/api/play/proxy?url=active-tx')
+  assert.equal(getCachedPlayUrl(keyWy), '/api/play/proxy?url=active-wy')
+
+  const tx1 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'tx',
+    actualSec: 2.0,
+  })
+  const tx2 = await apiPost('/api/source/health/report', {
+    sourceId: activeId,
+    isPreview: true,
+    platform: 'tx',
+    actualSec: 2.2,
+  })
   assert.equal(tx1.status, 200)
   assert.equal(tx2.status, 200)
   assert.equal(getSourceShortCooldown(activeId, 'tx').active, true)

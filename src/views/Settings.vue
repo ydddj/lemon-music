@@ -26,9 +26,19 @@
               <h4 class="account-zone-title">本账号</h4>
               <p class="account-zone-desc">资料、改密和备份都只作用于当前登录用户。</p>
             </div>
-            <span class="account-role-pill" :class="currentAuthUser?.role === 'admin' ? 'admin' : 'user'">
-              {{ currentAuthUser?.role === 'admin' ? '管理员' : '普通用户' }}
-            </span>
+            <div class="account-head-pills">
+              <span class="account-role-pill" :class="currentAuthUser?.role === 'admin' ? 'admin' : 'user'">
+                {{ currentAuthUser?.role === 'admin' ? '管理员' : '普通用户' }}
+              </span>
+              <span
+                v-if="!isAdminUser"
+                class="source-policy-pill"
+                :class="`policy-${currentSourcePolicy}`"
+                :title="currentSourcePolicy === 'disabled' ? '管理员已禁用当前账号的在线音源权限，仅可使用本地音乐库' : '当前账号允许使用管理员维护的全员默认在线音源'"
+              >
+                {{ currentSourcePolicy === 'disabled' ? '已禁用在线源（仅本地）' : '允许在线源（全员默认）' }}
+              </span>
+            </div>
           </header>
           <div class="account-zone-grid">
             <div class="account-block">
@@ -287,7 +297,7 @@
           <header class="account-zone-head">
             <div>
               <h4 class="account-zone-title">用户管理</h4>
-              <p class="account-zone-desc">创建普通账号或管理员；可指定路径权限、下载权限，以及每个账号的在线音源策略（跟随全局默认 / 独立指定 / 禁用）。</p>
+              <p class="account-zone-desc">创建普通账号或管理员；可指定路径权限、下载权限，以及每个账号的在线音源策略（允许在线源 / 禁用在线源）。</p>
             </div>
           </header>
           <div class="account-block">
@@ -322,32 +332,12 @@
                 <AppSelect
                   v-model="newUser.sourcePolicy"
                   :options="newUser.role === 'admin' ? adminSourcePolicyOptions : sourcePolicyOptions"
-                  min-width="150px"
+                  min-width="190px"
                 />
               </label>
               <button class="btn-primary btn-sm" type="submit" :disabled="creatingUser">
                 {{ creatingUser ? '创建中…' : '创建用户' }}
               </button>
-              <div v-if="newUser.sourcePolicy === 'custom'" class="user-source-picker">
-                <div class="user-source-picker-head">
-                  <span>为新用户指定激活音源（已选 {{ newUser.customSourceIds.length }}）</span>
-                  <div class="user-source-picker-actions">
-                    <button class="btn-sm btn-ghost" type="button" @click="newUser.customSourceIds = sourceList.map((s) => s.id)">全选</button>
-                    <button class="btn-sm btn-ghost" type="button" @click="newUser.customSourceIds = []">清空</button>
-                  </div>
-                </div>
-                <div v-if="sourceList.length" class="user-source-checkbox-grid">
-                  <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
-                    <input
-                      type="checkbox"
-                      :checked="newUser.customSourceIds.includes(s.id)"
-                      @change="toggleIdInList(newUser.customSourceIds, s.id)"
-                    />
-                    <span :title="s.name">{{ s.name || s.id }}</span>
-                  </label>
-                </div>
-                <div v-else class="text-muted">暂未导入任何音源脚本，可先在「音源管理」中导入。</div>
-              </div>
             </form>
           </div>
           <div class="account-block">
@@ -385,29 +375,9 @@
                       <AppSelect
                         v-model="editUserForm.sourcePolicy"
                         :options="editUserForm.role === 'admin' ? adminSourcePolicyOptions : sourcePolicyOptions"
-                        min-width="150px"
+                        min-width="190px"
                       />
                     </label>
-                    <div v-if="editUserForm.sourcePolicy === 'custom'" class="user-source-picker">
-                      <div class="user-source-picker-head">
-                        <span>独立指定激活音源（已选 {{ editUserForm.customSourceIds.length }}）</span>
-                        <div class="user-source-picker-actions">
-                          <button class="btn-sm btn-ghost" type="button" @click="editUserForm.customSourceIds = sourceList.map((s) => s.id)">全选</button>
-                          <button class="btn-sm btn-ghost" type="button" @click="editUserForm.customSourceIds = []">清空</button>
-                        </div>
-                      </div>
-                      <div v-if="sourceList.length" class="user-source-checkbox-grid">
-                        <label v-for="s in sourceList" :key="s.id" class="user-source-checkbox-item">
-                          <input
-                            type="checkbox"
-                            :checked="editUserForm.customSourceIds.includes(s.id)"
-                            @change="toggleIdInList(editUserForm.customSourceIds, s.id)"
-                          />
-                          <span :title="s.name">{{ s.name || s.id }}</span>
-                        </label>
-                      </div>
-                      <div v-else class="text-muted">暂未导入任何音源脚本。</div>
-                    </div>
                   </div>
                   <div class="user-row-actions">
                     <button class="btn-sm btn-primary" type="button" :disabled="userUpdating" @click="saveManagedUserEdit">保存</button>
@@ -941,41 +911,20 @@
         </div>
       </div>
 
-      <!-- 音源管理 -->
-      <div v-if="activeTab === 'source'" class="panel-body">
+      <!-- 音源管理（仅管理员） -->
+      <div v-if="activeTab === 'source' && isAdminUser" class="panel-body">
         <div class="source-settings-stack">
-          <p v-if="isAdminUser" class="source-tip">可同时激活多个音源；列表已激活优先。同平台取链按监测耗时择优；试听过多或连续失败会自动关闭该平台解析。</p>
-          <p v-else class="source-tip">音源由管理员导入。默认跟随全员默认激活源，手动启停后切为个人自定义；同平台取链按监测耗时择优。</p>
+          <p class="source-tip">此处维护全员默认在线音源：列表激活/停用立即对所有「允许在线源」的账号生效。播放取链按监测速度排序（快→慢），失败再试下一档；试听过多或连续失败会自动关闭该平台解析。</p>
 
-          <section class="source-settings-block" :class="`policy-${currentSourcePolicy}`">
-            <div class="source-settings-row source-policy-row">
+          <section class="source-settings-block">
+            <div class="source-settings-row source-default-row">
               <div class="source-settings-copy">
                 <div class="source-settings-kicker">
-                  <span class="source-policy-pill" :class="`policy-${currentSourcePolicy}`">
-                    {{ currentSourcePolicyLabel }}
-                  </span>
-                  <span class="source-settings-kicker-label">本账号音源模式</span>
-                </div>
-                <p class="source-settings-desc">{{ currentSourcePolicyDesc }}</p>
-              </div>
-              <div v-if="currentSourcePolicy === 'custom'" class="source-settings-actions">
-                <button
-                  class="btn-sm btn-ghost"
-                  type="button"
-                  :disabled="resettingSourcePolicy || !!sourceBatchBusy || !!sourceBusyId"
-                  @click="resetMySourcesToDefault"
-                >{{ resettingSourcePolicy ? '恢复中…' : '恢复跟随全局默认' }}</button>
-              </div>
-            </div>
-
-            <div v-if="isAdminUser" class="source-settings-row source-default-row">
-              <div class="source-settings-copy">
-                <div class="source-settings-kicker">
-                  <h4 class="source-settings-title">全员默认激活源</h4>
-                  <span class="source-default-count-pill">已设 {{ globalDefaultSourceIds.length }} 个</span>
+                  <h4 class="source-settings-title">全员默认在线音源</h4>
+                  <span class="source-default-count-pill">已启用 {{ globalDefaultSourceIds.length }} 个</span>
                 </div>
                 <p class="source-settings-desc">
-                  新建账号与「跟随全局默认」的用户会同步这组源。
+                  所有未禁用在线源的账号统一使用这组启用音源；可在「账号管理 → 用户列表」单独禁用某账号的在线音源权限。
                   <template v-if="globalDefaultSourcePreview">当前：{{ globalDefaultSourcePreview }}</template>
                 </p>
               </div>
@@ -985,17 +934,11 @@
                   type="button"
                   :disabled="savingDefaultSources || !sourceList.length"
                   @click="toggleDefaultSourcesEditor"
-                >{{ defaultSourcesEditorOpen ? '收起编辑' : '编辑默认源' }}</button>
-                <button
-                  class="btn-ghost btn-sm"
-                  type="button"
-                  :disabled="savingDefaultSources || !sourceList.length"
-                  @click="syncCurrentActiveAsGlobalDefault"
-                >{{ savingDefaultSources ? '保存中…' : '用当前激活源覆盖' }}</button>
+                >{{ defaultSourcesEditorOpen ? '收起批量勾选' : '批量勾选默认源' }}</button>
               </div>
               <div v-if="defaultSourcesEditorOpen" class="source-default-editor">
                 <div class="user-source-picker-head">
-                  <span>勾选默认源（已选 {{ defaultSourcesDraft.length }}）</span>
+                  <span>勾选全员默认源（已选 {{ defaultSourcesDraft.length }}）</span>
                   <div class="user-source-picker-actions">
                     <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = sourceList.map((s) => s.id)">全选</button>
                     <button class="btn-sm btn-ghost" type="button" @click="defaultSourcesDraft = []">清空</button>
@@ -1040,7 +983,7 @@
             <section class="source-option-card source-settings-panel">
               <div class="source-option-card-text">
                 <h4 class="source-option-card-title">全部音源监测</h4>
-                <p class="source-option-card-desc">定时探测已激活源的搜索与取链，结果参与同平台择优</p>
+                <p class="source-option-card-desc">定时探测已激活源的搜索与取链，结果决定播放默认取链顺序（快→慢）</p>
               </div>
               <div class="source-option-card-action source-probe-config-actions">
                 <label class="source-probe-inline-toggle" title="关闭后不再定时全量检测（仍可手动全部检测）">
@@ -1305,18 +1248,19 @@
         </div>
         <div v-else class="empty-hint">暂未导入音源</div>
 
+        <div v-if="isAdminUser" class="source-option-card source-import-bar">
+          <div class="source-option-card-text">
+            <h4 class="source-option-card-title">导入功能</h4>
+            <p class="source-option-card-desc">第三方脚本与柠檬同进程运行（非安全沙箱），请只导入可信来源。</p>
+          </div>
+          <label class="source-trust-check source-import-trust">
+            <input v-model="sourceImportTrusted" type="checkbox" />
+            <span>确认来源可信，导入后与本机同权</span>
+          </label>
+        </div>
         <div v-if="isAdminUser" class="import-tabs">
           <button :class="['pill-tab', { active: importMode === 'file' }]" @click="importMode = 'file'">本地导入</button>
           <button :class="['pill-tab', { active: importMode === 'url' }]" @click="importMode = 'url'">在线导入</button>
-        </div>
-        <div v-if="isAdminUser" class="source-trust-box">
-          <p class="source-trust-warn">
-            第三方音源脚本与柠檬音乐运行在同一进程内（Node <code>vm</code> 不是安全沙箱）。恶意脚本可能访问本机资源或发起网络请求。请只导入你信任的来源。
-          </p>
-          <label class="source-trust-check">
-            <input v-model="sourceImportTrusted" type="checkbox" />
-            <span>我确认脚本来自可信来源，并知悉导入后与本机同权运行</span>
-          </label>
         </div>
         <div class="import-area" v-if="isAdminUser && importMode === 'file'">
           <input type="file" ref="fileInput" accept=".js,text/javascript" multiple @change="importFile" style="display:none" />
@@ -1619,233 +1563,290 @@
         </div>
       </div>
 
-      <!-- 试听 / 下载 -->
-      <div v-if="activeTab === 'download'" class="panel-body">
-        <div class="settings-group-title">试听</div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">试听音质</div>
-            <div class="setting-item-desc">在线试听优先使用的音质。「原音质」按曲目可用最高档取链（源站给什么听什么）。查找顺序：当前音源先试各平台同档 → 再换其它激活音源各平台 → 仍没有再降档。本地文件不受影响</div>
-          </div>
-          <div class="setting-item-action">
-            <AppSelect
-              v-model="settings[PLAY_QUALITY_KEY]"
-              :options="playQualityOptions"
-              min-width="160px"
-              @change="savePlayQuality"
-            />
-          </div>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">跨平台补源</div>
-            <div class="setting-item-desc">开启后：每个激活音源会先在当前平台取链，再搜其它平台同名曲尝试同档；该音源各平台都失败后再换下一个激活音源。关闭则只在当前曲目平台上轮换音源。试听与下载共用</div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" :checked="settings['download.isUseOtherSource'] !== 'false'" @change="toggleCrossPlatformSupplement" />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本地转码（弱网 / 车机）</div>
-            <div class="setting-item-desc">
-              默认直出原格式（FLAC/WAV 等）。开启后：公网访问本地高码率会优先转约 128k AAC，更稳（适合车机/弱网）。
-              关闭时仍听原格式；若公网经网关加载过慢或中断，会自动临时转码重试，不改本开关。
-              局域网一般直出原文件。在线试听不受影响。APE / DSD 始终转码。需要 ffmpeg。iPhone/iPad 默认开启。
+      <!-- 试听 / 下载：与账号页同款「一区一框」 -->
+      <div v-if="activeTab === 'download'" class="panel-body account-panel-body">
+        <section class="account-zone">
+          <header class="account-zone-head">
+            <div>
+              <h4 class="account-zone-title">试听</h4>
+              <p class="account-zone-desc">
+                按当前网络自动选用音质（原格式 / FLAC / MP3 320K / MP3 128K）。当前：{{ playNetworkProfileLabel }}
+              </p>
             </div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" :checked="settings['player.smoothStream'] !== 'false'" @change="toggleSmoothStreamSetting" />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本机试听缓存</div>
-            <div class="setting-item-desc">
-              仅缓存在当前浏览器（与服务端发现页/封面等预缓存完全独立，互不影响）。
-              成功试听后写入本机；下次同曲、同音质（含是否转码）直接本地播，省流量。
-              音质或转码开关不一致会重新拉取。{{ audioCacheStatsText }}
-            </div>
-          </div>
-          <label class="toggle">
-            <input
-              type="checkbox"
-              :checked="settings[AUDIO_CACHE_ENABLED_KEY] !== 'false'"
-              @change="toggleAudioCacheSetting"
-            />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">本机试听缓存上限</div>
-            <div class="setting-item-desc">只限制本机浏览器占用；不改变 NAS 上服务端磁盘缓存大小。超出按最久未用淘汰</div>
-          </div>
-          <div class="setting-item-action">
-            <AppSelect
-              v-model="settings[AUDIO_CACHE_MAX_MB_KEY]"
-              :options="audioCacheMaxMbOptions"
-              min-width="140px"
-              :disabled="settings[AUDIO_CACHE_ENABLED_KEY] === 'false'"
-              @change="saveAudioCacheMaxMB"
-            />
-          </div>
-        </div>
-        <div class="setting-item">
-          <div class="setting-item-info">
-            <div class="setting-item-label">清空本机试听缓存</div>
-            <div class="setting-item-desc">只删本机浏览器里的试听音频，不会清服务端发现页/封面预缓存</div>
-          </div>
-          <div class="setting-item-action">
-            <button type="button" class="btn-ghost btn-sm" :disabled="audioCacheClearing" @click="clearAudioCacheAction">
-              {{ audioCacheClearing ? '清理中…' : '清空' }}
-            </button>
-          </div>
-        </div>
-        <template v-if="isAdminUser">
-          <div class="settings-group-title">下载</div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">保存路径</div>
-              <div class="setting-item-desc">
-                下载文件的默认保存目录。可在「文件路径」中单独配置，与音乐库目录无关。
+          </header>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">试听音质</div>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">WiFi 网络</div>
+                <div class="setting-item-desc">WiFi / 有线时的在线试听格式</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[PLAY_QUALITY_WIFI_KEY]"
+                  :options="playQualityOptions"
+                  min-width="140px"
+                  @change="savePlayQualityWifi"
+                />
               </div>
             </div>
-            <div class="setting-item-action path-readonly">
-              <code class="download-path-code">{{ downloadPath || '未设置' }}</code>
-              <button type="button" class="btn-sm btn-ghost" @click="activeTab = 'paths'">去修改</button>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">移动流量</div>
+                <div class="setting-item-desc">蜂窝网络时的在线试听格式</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[PLAY_QUALITY_MOBILE_KEY]"
+                  :options="playQualityOptions"
+                  min-width="140px"
+                  @change="savePlayQualityMobile"
+                />
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">文件名格式</div>
-              <div class="setting-item-desc">下载文件的命名规则</div>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">播放与取链</div>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">跨平台补源</div>
+                <div class="setting-item-desc">按测速排序取链；当前平台失败时再搜其它平台同名曲；试听与下载共用</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input type="checkbox" :checked="settings['download.isUseOtherSource'] !== 'false'" @change="toggleCrossPlatformSupplement" />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.fileName']"
-                :options="fileNameOptions"
-                min-width="200px"
-                @change="saveSetting('download.fileName')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">最大并发</div>
-              <div class="setting-item-desc">同时下载的任务数量</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.maxDownloadNum']"
-                :options="maxDownloadOptions"
-                min-width="100px"
-                @change="saveSetting('download.maxDownloadNum')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">同名文件处理</div>
-              <div class="setting-item-desc">按文件名（忽略扩展名）检测本地已有文件；询问时会显示本地音质。「下载并并存」不删已有文件，同扩展名冲突时加音质后缀另存（如 [320K]）</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.existFileMode']"
-                :options="existFileModeOptions"
-                min-width="160px"
-                @change="saveExistFileMode"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">本地转码</div>
+                <div class="setting-item-desc">公网本地高码率直出易卡顿时转约 128k AAC；局域网多直出原文件。APE / DSD 始终转码</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input type="checkbox" :checked="settings['player.smoothStream'] !== 'false'" @change="toggleSmoothStreamSetting" />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">下载分组</div>
-              <div class="setting-item-desc">在下载目录下创建子文件夹；按歌手时多位歌手归档到「群星 (Various Artists)」；歌手/专辑为两级目录；按首字母（A–Z / #）会在歌手前增加一层拼音首字母目录（如 Z/周杰伦）。专辑名为空或「未知专辑」时不单独建专辑文件夹（落到歌手目录或下载根）。请把「下载目录」设在分组根（如 download），不要选进已生成的专辑/歌手子文件夹，否则容易一层层套娃</div>
+          <div class="account-block settings-block-rows">
+            <div class="account-block-title">本机试听缓存</div>
+            <p class="account-block-desc">仅缓存在当前浏览器；同曲同音质可直接本地播。{{ audioCacheStatsText }}</p>
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">启用缓存</div>
+                <div class="setting-item-desc">成功试听后写入本机</div>
+              </div>
+              <div class="setting-item-action">
+                <label class="toggle">
+                  <input
+                    type="checkbox"
+                    :checked="settings[AUDIO_CACHE_ENABLED_KEY] !== 'false'"
+                    @change="toggleAudioCacheSetting"
+                  />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings[DOWNLOAD_GROUP_BY_KEY]"
-                :options="downloadGroupOptions"
-                min-width="220px"
-                @change="saveDownloadGroupBy"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">缓存上限</div>
+                <div class="setting-item-desc">仅限制本机浏览器占用，超出按最久未用淘汰</div>
+              </div>
+              <div class="setting-item-action">
+                <AppSelect
+                  v-model="settings[AUDIO_CACHE_MAX_MB_KEY]"
+                  :options="audioCacheMaxMbOptions"
+                  min-width="140px"
+                  :disabled="settings[AUDIO_CACHE_ENABLED_KEY] === 'false'"
+                  @change="saveAudioCacheMaxMB"
+                />
+              </div>
             </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">大批量下载：每批数量</div>
-              <div class="setting-item-desc">歌单、批量勾选、音质升级、专辑检测默认一次入队多少首；可在确认窗临时修改。一次过多可能触发音源风控</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.playlistBatchSize']"
-                :options="playlistBatchSizeOptions"
-                min-width="120px"
-                @change="saveSetting('download.playlistBatchSize')"
-              />
-            </div>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">大批量下载：间隔</div>
-              <div class="setting-item-desc">下一批自动入队的等待时间。等待期间可查看剩余、立即继续或取消后续批次</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.playlistIntervalHours']"
-                :options="playlistIntervalOptions"
-                min-width="120px"
-                @change="saveSetting('download.playlistIntervalHours')"
-              />
-            </div>
-          </div>
-          <div class="settings-group-title">写入文件</div>
-          <div class="setting-item" v-for="item in embedItems" :key="item.key">
-            <div class="setting-item-info">
-              <div class="setting-item-label">{{ item.label }}</div>
-              <div class="setting-item-desc">{{ item.desc }}</div>
-            </div>
-            <label class="toggle"><input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" /><span class="slider"></span></label>
-          </div>
-          <div class="settings-group-title">歌词文件</div>
-          <div class="setting-item" v-for="item in lrcToggleItems" :key="item.key">
-            <div class="setting-item-info">
-              <div class="setting-item-label">{{ item.label }}</div>
-              <div class="setting-item-desc">{{ item.desc }}</div>
-            </div>
-            <label class="toggle"><input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" /><span class="slider"></span></label>
-          </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">歌词样式</div>
-              <div class="setting-item-desc">内嵌与下载 .lrc 共用；逐词会拉取增强时间轴（无则回退逐行）</div>
-            </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.lyricStyle']"
-                :options="lyricStyleOptions"
-                min-width="120px"
-                @change="saveSetting('download.lyricStyle')"
-              />
+            <div class="setting-item">
+              <div class="setting-item-info">
+                <div class="setting-item-label">清空缓存</div>
+                <div class="setting-item-desc">只删本机浏览器里的试听音频</div>
+              </div>
+              <div class="setting-item-action">
+                <button type="button" class="btn-ghost btn-sm" :disabled="audioCacheClearing" @click="clearAudioCacheAction">
+                  {{ audioCacheClearing ? '清理中…' : '清空' }}
+                </button>
+              </div>
             </div>
           </div>
-          <div class="setting-item">
-            <div class="setting-item-info">
-              <div class="setting-item-label">歌词编码</div>
-              <div class="setting-item-desc">独立歌词文件的字符编码</div>
+        </section>
+
+        <template v-if="isAdminUser">
+          <section class="account-zone">
+            <header class="account-zone-head">
+              <div>
+                <h4 class="account-zone-title">下载</h4>
+                <p class="account-zone-desc">下载目录、命名与批量策略；路径可在「文件路径」中修改。</p>
+              </div>
+            </header>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">目录与命名</div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">保存路径</div>
+                  <div class="setting-item-desc">默认下载目录，与音乐库目录无关</div>
+                </div>
+                <div class="setting-item-action path-readonly">
+                  <code class="download-path-code">{{ downloadPath || '未设置' }}</code>
+                  <button type="button" class="btn-sm btn-ghost" @click="activeTab = 'paths'">去修改</button>
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">文件名格式</div>
+                  <div class="setting-item-desc">下载文件的命名规则</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.fileName']"
+                    :options="fileNameOptions"
+                    min-width="200px"
+                    @change="saveSetting('download.fileName')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">下载分组</div>
+                  <div class="setting-item-desc">在下载目录下按歌手 / 专辑等建子文件夹；目录请设在分组根，避免套娃</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings[DOWNLOAD_GROUP_BY_KEY]"
+                    :options="downloadGroupOptions"
+                    min-width="220px"
+                    @change="saveDownloadGroupBy"
+                  />
+                </div>
+              </div>
             </div>
-            <div class="setting-item-action">
-              <AppSelect
-                v-model="settings['download.lrcFormat']"
-                :options="lrcFormatOptions"
-                min-width="120px"
-                @change="saveSetting('download.lrcFormat')"
-              />
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">任务策略</div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">最大并发</div>
+                  <div class="setting-item-desc">同时下载的任务数量</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.maxDownloadNum']"
+                    :options="maxDownloadOptions"
+                    min-width="100px"
+                    @change="saveSetting('download.maxDownloadNum')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">同名文件处理</div>
+                  <div class="setting-item-desc">按文件名检测本地已有文件；「下载并并存」冲突时加音质后缀</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.existFileMode']"
+                    :options="existFileModeOptions"
+                    min-width="160px"
+                    @change="saveExistFileMode"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">大批量：每批数量</div>
+                  <div class="setting-item-desc">歌单 / 批量入队默认每批多少首</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.playlistBatchSize']"
+                    :options="playlistBatchSizeOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.playlistBatchSize')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">大批量：间隔</div>
+                  <div class="setting-item-desc">下一批自动入队的等待时间</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.playlistIntervalHours']"
+                    :options="playlistIntervalOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.playlistIntervalHours')"
+                  />
+                </div>
+              </div>
             </div>
-          </div>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">写入文件</div>
+              <div class="setting-item" v-for="item in embedItems" :key="item.key">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">{{ item.label }}</div>
+                  <div class="setting-item-desc">{{ item.desc }}</div>
+                </div>
+                <div class="setting-item-action">
+                  <label class="toggle">
+                    <input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="account-block settings-block-rows">
+              <div class="account-block-title">歌词文件</div>
+              <div class="setting-item" v-for="item in lrcToggleItems" :key="item.key">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">{{ item.label }}</div>
+                  <div class="setting-item-desc">{{ item.desc }}</div>
+                </div>
+                <div class="setting-item-action">
+                  <label class="toggle">
+                    <input type="checkbox" :checked="settings[item.key] === 'true'" @change="toggleSetting(item.key)" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">歌词样式</div>
+                  <div class="setting-item-desc">内嵌与下载 .lrc 共用；逐词会拉取增强时间轴</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.lyricStyle']"
+                    :options="lyricStyleOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.lyricStyle')"
+                  />
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-label">歌词编码</div>
+                  <div class="setting-item-desc">独立歌词文件的字符编码</div>
+                </div>
+                <div class="setting-item-action">
+                  <AppSelect
+                    v-model="settings['download.lrcFormat']"
+                    :options="lrcFormatOptions"
+                    min-width="120px"
+                    @change="saveSetting('download.lrcFormat')"
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
         </template>
       </div>
     </main>
@@ -2112,12 +2113,15 @@ import {
   setAutoMatchOnPlay,
   PLAYER_AUTO_MATCH_ON_PLAY_KEY,
   PLAYER_PLAY_QUALITY_KEY,
+  PLAYER_PLAY_QUALITY_WIFI_KEY,
+  PLAYER_PLAY_QUALITY_MOBILE_KEY,
   PLAYER_SMOOTH_STREAM_KEY,
   PLAYER_AUDIO_CACHE_ENABLED_KEY,
   PLAYER_AUDIO_CACHE_MAX_MB_KEY,
   AUDIO_CACHE_MAX_MB_OPTIONS,
   PLAY_QUALITY_OPTIONS,
-  normalizePlayQuality,
+  normalizeListenQuality,
+  playNetworkProfile,
   getAudioCacheStats,
   clearAudioCache,
   formatCacheBytes,
@@ -2259,6 +2263,11 @@ const playlistIntervalOptions = [
 ]
 const playQualityOptions = PLAY_QUALITY_OPTIONS
 const PLAY_QUALITY_KEY = PLAYER_PLAY_QUALITY_KEY
+const PLAY_QUALITY_WIFI_KEY = PLAYER_PLAY_QUALITY_WIFI_KEY
+const PLAY_QUALITY_MOBILE_KEY = PLAYER_PLAY_QUALITY_MOBILE_KEY
+const playNetworkProfileLabel = computed(() => (
+  playNetworkProfile.value === 'mobile' ? '移动流量' : 'WiFi / 有线'
+))
 const AUDIO_CACHE_ENABLED_KEY = PLAYER_AUDIO_CACHE_ENABLED_KEY
 const AUDIO_CACHE_MAX_MB_KEY = PLAYER_AUDIO_CACHE_MAX_MB_KEY
 const audioCacheMaxMbOptions = AUDIO_CACHE_MAX_MB_OPTIONS
@@ -2315,20 +2324,17 @@ const editUserForm = reactive({
   downloadPathPolicy: 'choose',
   allowDownload: 'true',
   sourcePolicy: 'default',
-  customSourceIds: [],
 })
 const allowDownloadOptions = [
   { value: 'true', label: '允许' },
   { value: 'false', label: '禁止' },
 ]
 const sourcePolicyOptions = [
-  { value: 'default', label: '跟随全局默认' },
-  { value: 'custom', label: '独立指定' },
-  { value: 'disabled', label: '禁用在线源' },
+  { value: 'default', label: '允许在线源（全员默认）' },
+  { value: 'disabled', label: '禁用在线源（仅本地）' },
 ]
 const adminSourcePolicyOptions = [
-  { value: 'default', label: '跟随全局默认' },
-  { value: 'custom', label: '独立指定' },
+  { value: 'default', label: '允许在线源（全员默认）' },
 ]
 const resetPasswordUser = ref(null)
 const resetPasswordForm = reactive({ password: '', confirm: '' })
@@ -2407,18 +2413,16 @@ const newUser = reactive({
   downloadPathPolicy: 'choose',
   allowDownload: 'true',
   sourcePolicy: 'default',
-  customSourceIds: [],
 })
 
 const settings = reactive({})
 const sourceList = ref([])
 const activeSourceIds = ref([])
-const currentSourcePolicy = ref('default') // default | custom | disabled
+const currentSourcePolicy = ref('default') // default | disabled
 const globalDefaultSourceIds = ref([])
 const defaultSourcesEditorOpen = ref(false)
 const defaultSourcesDraft = ref([])
 const savingDefaultSources = ref(false)
-const resettingSourcePolicy = ref(false)
 const fileInput = ref(null)
 const toast = ref(null)
 const importMode = ref('file')
@@ -2806,14 +2810,17 @@ async function activateDisplayRow(row) {
   sourceBatchBusy.value = 'activate'
   try {
     const res = await api.source.activateBatch(ids)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
     const okMap = new Map((res.results || []).map((r) => [r.id, r]))
     sourceList.value = sourceList.value.map((s) => {
       const hit = okMap.get(s.id)
       return {
         ...s,
         active: activeSourceIds.value.includes(s.id),
+        isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
         sources: hit?.sources || s.sources,
         name: hit?.name || s.name,
       }
@@ -2848,9 +2855,16 @@ async function deactivateDisplayRow(row) {
   sourceBatchBusy.value = 'deactivate'
   try {
     const res = await api.source.deactivateBatch(ids)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     else syncActiveIdsFromServer(activeSourceIds.value.filter((id) => !ids.includes(id)))
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
+    sourceList.value = sourceList.value.map((s) => ({
+      ...s,
+      active: activeSourceIds.value.includes(s.id),
+      isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
+    }))
     showToast(row.type === 'group' ? `已停用「${row.name}」` : '音源已停用', 'success')
   } catch (e) {
     showToast(e.message || '停用失败', 'error')
@@ -2937,6 +2951,14 @@ async function applyDisplayRowUpdate(row) {
     await applySourceUpdate(targets[0])
     return
   }
+  if (!sourceImportTrusted.value) {
+    const ok = await appConfirm({
+      title: '信任确认：更新音源脚本',
+      message: `即将从远程地址拉取并覆盖「${row.name || '合集音源'}」的 ${targets.length} 个可执行脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认更新来源可信。`,
+      confirmText: '确认信任并更新',
+    })
+    if (!ok) return
+  }
   sourceUpdatingId.value = row.id
   let okCount = 0
   try {
@@ -2944,7 +2966,7 @@ async function applyDisplayRowUpdate(row) {
       const id = m.id
       const hint = sourceUpdateMap.value[id]
       try {
-        const res = await api.source.updateSource(id, hint?.updateUrl || '')
+        const res = await api.source.updateSource(id, hint?.updateUrl || '', { confirmTrusted: true })
         if (res.error) throw new Error(res.error)
         markSourceUpdated(id)
         okCount += 1
@@ -3022,8 +3044,10 @@ function applySourceList(payload) {
     activeSourceIds.value = Array.isArray(payload.activeIds)
       ? [...new Set(payload.activeIds.map(String).filter(Boolean))]
       : sourceList.value.filter((s) => s.active).map((s) => s.id)
-    if (['default', 'custom', 'disabled'].includes(payload.sourcePolicy)) {
+    if (payload.sourcePolicy === 'disabled' || payload.sourcePolicy === 'default') {
       currentSourcePolicy.value = payload.sourcePolicy
+    } else if (payload.sourcePolicy != null) {
+      currentSourcePolicy.value = 'default'
     }
     if (Array.isArray(payload.globalDefaultIds)) {
       globalDefaultSourceIds.value = [...new Set(payload.globalDefaultIds.map(String).filter(Boolean))]
@@ -3046,22 +3070,6 @@ function toggleIdInList(list, id) {
   if (idx >= 0) list.splice(idx, 1)
   else list.push(id)
 }
-
-const currentSourcePolicyLabel = computed(() => {
-  if (currentSourcePolicy.value === 'disabled') return '已禁用在线源'
-  if (currentSourcePolicy.value === 'custom') return '个人自定义'
-  return '跟随全局默认'
-})
-
-const currentSourcePolicyDesc = computed(() => {
-  if (currentSourcePolicy.value === 'disabled') {
-    return '管理员已禁用当前账号的在线音源权限，在线播放、搜索与下载不可用，仅可使用本地音乐库。'
-  }
-  if (currentSourcePolicy.value === 'custom') {
-    return `当前使用个人独立激活列表（${activeSourceIds.value.length} 个），不再随全员默认变动。`
-  }
-  return `当前动态跟随全员默认激活源（${globalDefaultSourceIds.value.length} 个）；手动激活或停用任意音源将切换为个人自定义。`
-})
 
 const globalDefaultSourcePreview = computed(() => {
   if (!globalDefaultSourceIds.value.length) return '未设置（默认无激活音源）'
@@ -3090,7 +3098,7 @@ async function saveGlobalDefaultSourcesDraft() {
   try {
     const res = await api.source.setDefaultActive({ ids: [...defaultSourcesDraft.value] })
     globalDefaultSourceIds.value = Array.isArray(res?.ids) ? res.ids : [...defaultSourcesDraft.value]
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     sourceList.value = sourceList.value.map((s) => ({
       ...s,
@@ -3109,48 +3117,6 @@ async function saveGlobalDefaultSourcesDraft() {
     showToast(e.message || '保存全员默认失败', 'error')
   } finally {
     savingDefaultSources.value = false
-  }
-}
-
-async function syncCurrentActiveAsGlobalDefault() {
-  if (!isAdminUser.value || savingDefaultSources.value) return
-  savingDefaultSources.value = true
-  try {
-    const res = await api.source.setDefaultActive({ copyFromCurrent: true })
-    globalDefaultSourceIds.value = Array.isArray(res?.ids) ? res.ids : [...activeSourceIds.value]
-    defaultSourcesDraft.value = [...globalDefaultSourceIds.value]
-    sourceList.value = sourceList.value.map((s) => ({
-      ...s,
-      isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
-    }))
-    if (res?.loadErrors?.length) {
-      showToast(`已同步为全员默认（${globalDefaultSourceIds.value.length} 个），${res.loadErrors.length} 个加载异常`, 'warning')
-    } else {
-      showToast(`已将当前激活源设为全员默认（共 ${globalDefaultSourceIds.value.length} 个）`, 'success')
-    }
-    await loadManagedUsers()
-  } catch (e) {
-    showToast(e.message || '同步全员默认失败', 'error')
-  } finally {
-    savingDefaultSources.value = false
-  }
-}
-
-async function resetMySourcesToDefault() {
-  if (resettingSourcePolicy.value || currentSourcePolicy.value === 'disabled') return
-  resettingSourcePolicy.value = true
-  try {
-    const res = await api.source.resetToDefault()
-    currentSourcePolicy.value = res?.sourcePolicy || 'default'
-    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = res.globalDefaultIds
-    if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
-    showToast(`已恢复跟随全局默认（${activeSourceIds.value.length} 个音源）`, 'success')
-    if (isAdminUser.value) await loadManagedUsers()
-    refreshPlatformTabsLater()
-  } catch (e) {
-    showToast(e.message || '恢复默认失败', 'error')
-  } finally {
-    resettingSourcePolicy.value = false
   }
 }
 
@@ -3704,8 +3670,8 @@ const tabs = computed(() => {
   const all = [
     { id: 'account', label: '账号管理' },
     { id: 'paths', label: '文件路径' },
-    // 音源管理界面归属「在线音源」插件；停用后隐藏（歌词/封面补全仍可用已激活脚本）
-    ...(pluginFlags.value.hasSourceManage ? [{ id: 'source', label: '音源管理' }] : []),
+    // 音源管理界面仅管理员可见（全员默认激活源统一由管理员维护）
+    ...(isAdminUser.value && pluginFlags.value.hasSourceManage ? [{ id: 'source', label: '音源管理' }] : []),
     { id: 'tag', label: '标签管理' },
     { id: 'appearance', label: '风格样式' },
     { id: 'download', label: '试听下载' },
@@ -4148,8 +4114,22 @@ async function onImportBackupFile(ev) {
   try {
     const text = await file.text()
     const parsed = JSON.parse(text)
+    const rawData = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed
+    const executableSources = Array.isArray(rawData?.sources)
+      ? rawData.sources.filter((s) => String(s?.script || '').trim().length > 0)
+      : []
+    let confirmTrusted = false
+    if (isAdminUser.value && executableSources.length > 0) {
+      const ok = await appConfirm({
+        title: '信任确认：备份包含可执行音源脚本',
+        message: `该备份包含 ${executableSources.length} 个自定义音源脚本。自定义音源以管理员受信任代码在宿主进程内运行（Node vm 并非防逃逸安全沙箱），请确认此备份来源可信后再继续恢复。`,
+        confirmText: '确认信任并导入',
+      })
+      if (!ok) return
+      confirmTrusted = true
+    }
     const mode = backupMerge.value ? 'merge' : 'replace'
-    const res = await api.backup.import(parsed, mode)
+    const res = await api.backup.import(parsed, mode, { confirmTrusted })
     const imported = res?.imported || {}
     const parts = [
       `歌单 ${imported.playlists || 0}`,
@@ -4217,21 +4197,20 @@ function onNewUserRoleChange(role) {
 }
 
 function userSourcePolicyLabel(user) {
-  const p = user?.sourcePolicy || 'default'
+  const p = user?.sourcePolicy === 'disabled' ? 'disabled' : 'default'
   const count = Number.isFinite(Number(user?.activeSourceCount))
     ? Number(user.activeSourceCount)
     : (p === 'disabled' ? 0 : globalDefaultSourceIds.value.length)
-  if (p === 'disabled') return '已禁用'
-  if (p === 'custom') return `独立指定（${count} 个）`
-  return `跟随全局默认（${count} 个）`
+  if (p === 'disabled') return '禁用在线源（仅本地）'
+  return `允许在线源（${count} 个默认源）`
 }
 
 async function createManagedUser() {
   creatingUser.value = true
   try {
-    const policy = newUser.role === 'admin' && newUser.sourcePolicy === 'disabled'
+    const policy = newUser.role === 'admin' || newUser.sourcePolicy !== 'disabled'
       ? 'default'
-      : (newUser.sourcePolicy || 'default')
+      : 'disabled'
     await api.auth.createUser({
       username: newUser.username,
       password: newUser.password,
@@ -4240,7 +4219,6 @@ async function createManagedUser() {
       downloadPathPolicy: newUser.downloadPathPolicy || 'choose',
       allowDownload: newUser.role === 'admin' ? true : newUser.allowDownload !== 'false',
       sourcePolicy: policy,
-      ...(policy === 'custom' ? { sourceIds: [...newUser.customSourceIds] } : {}),
     })
     newUser.username = ''
     newUser.displayName = ''
@@ -4249,7 +4227,6 @@ async function createManagedUser() {
     newUser.downloadPathPolicy = 'choose'
     newUser.allowDownload = 'true'
     newUser.sourcePolicy = 'default'
-    newUser.customSourceIds = []
     await loadManagedUsers()
     showToast('用户已创建', 'success')
   } catch (e) {
@@ -4305,13 +4282,8 @@ function startManagedUserEdit(user) {
   editUserForm.allowDownload = user.role === 'admin' || !(user.allowDownload === false || user.downloadAllowed === false)
     ? 'true'
     : 'false'
-  const rawPolicy = ['default', 'custom', 'disabled'].includes(user.sourcePolicy)
-    ? user.sourcePolicy
-    : 'default'
-  editUserForm.sourcePolicy = editUserForm.role === 'admin' && rawPolicy === 'disabled' ? 'default' : rawPolicy
-  editUserForm.customSourceIds = Array.isArray(user.customSourceIds) && user.customSourceIds.length
-    ? [...user.customSourceIds]
-    : (Array.isArray(user.effectiveSourceIds) ? [...user.effectiveSourceIds] : [])
+  const rawPolicy = user.sourcePolicy === 'disabled' ? 'disabled' : 'default'
+  editUserForm.sourcePolicy = editUserForm.role === 'admin' ? 'default' : rawPolicy
 }
 
 function cancelManagedUserEdit() {
@@ -4356,16 +4328,15 @@ async function saveManagedUserEdit() {
   }
   userUpdating.value = true
   try {
-    const nextPolicy = editUserForm.role === 'admin' && editUserForm.sourcePolicy === 'disabled'
+    const nextPolicy = editUserForm.role === 'admin' || editUserForm.sourcePolicy !== 'disabled'
       ? 'default'
-      : (editUserForm.sourcePolicy || 'default')
+      : 'disabled'
     const res = await api.auth.updateUser(editingUserId.value, {
       displayName: editUserForm.displayName.trim(),
       role: editUserForm.role,
       downloadPathPolicy: editUserForm.downloadPathPolicy,
       allowDownload: editUserForm.role === 'admin' ? true : editUserForm.allowDownload !== 'false',
       sourcePolicy: nextPolicy,
-      ...(nextPolicy === 'custom' ? { sourceIds: [...editUserForm.customSourceIds] } : {}),
     })
     const idx = managedUsers.value.findIndex(u => u.id === editingUserId.value)
     if (idx >= 0 && res.user) managedUsers.value[idx] = res.user
@@ -4537,7 +4508,28 @@ onMounted(async () => {
     if (!allowedMb.includes(String(settings[AUDIO_CACHE_MAX_MB_KEY] || ''))) {
       settings[AUDIO_CACHE_MAX_MB_KEY] = '512'
     }
-    settings[PLAY_QUALITY_KEY] = normalizePlayQuality(settings[PLAY_QUALITY_KEY])
+    {
+      const legacy = normalizeListenQuality(settings[PLAY_QUALITY_KEY])
+      const hasWifi = settings[PLAY_QUALITY_WIFI_KEY] != null && String(settings[PLAY_QUALITY_WIFI_KEY]).trim() !== ''
+      const hasMobile = settings[PLAY_QUALITY_MOBILE_KEY] != null && String(settings[PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
+      settings[PLAY_QUALITY_WIFI_KEY] = hasWifi
+        ? normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
+        : legacy
+      settings[PLAY_QUALITY_MOBILE_KEY] = hasMobile
+        ? normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
+        : (hasWifi ? '128k' : legacy)
+      // 兼容旧单键：同步为当前网络档，供 Subsonic 等仍读 player.playQuality 的路径
+      settings[PLAY_QUALITY_KEY] = playNetworkProfile.value === 'mobile'
+        ? settings[PLAY_QUALITY_MOBILE_KEY]
+        : settings[PLAY_QUALITY_WIFI_KEY]
+      if (!hasWifi || !hasMobile) {
+        api.settings.update({
+          [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
+          [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
+          [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+        }).catch(() => {})
+      }
+    }
     refreshAudioCacheStats()
     if (settings['download.isUseOtherSource'] == null) settings['download.isUseOtherSource'] = 'true'
     if (!settings[THEME_KEY]) settings[THEME_KEY] = currentTheme.value
@@ -4580,10 +4572,13 @@ onMounted(async () => {
       text: settings[LYRIC_TEXT_KEY],
       highlight: settings[LYRIC_HIGHLIGHT_KEY],
     })
+    currentSourcePolicy.value = settings['source.policy'] === 'disabled' ? 'disabled' : 'default'
   } catch {}
-  try {
-    applySourceList(await api.source.listWithMeta())
-  } catch {}
+  if (isAdminUser.value) {
+    try {
+      applySourceList(await api.source.listWithMeta())
+    } catch {}
+  }
   // 音源列表就绪后再同步，便于把旧版全局平台开关摊到各音源
   const hadGlobalPlatforms = Array.isArray(parseSourcePlatformMap(settings[ENABLED_PLATFORMS_KEY]).__global__)
   const platformsBefore = settings[ENABLED_PLATFORMS_KEY]
@@ -5223,7 +5218,13 @@ async function saveSetting(key) {
     await api.settings.update({ [key]: settings[key] })
     if (key === 'player.coverStyle') loadCoverStyle()
     if (key === PLAYER_SMOOTH_STREAM_KEY) loadPlayerSettings()
-    if (key === PLAY_QUALITY_KEY) loadPlayerSettings()
+    if (
+      key === PLAY_QUALITY_KEY
+      || key === PLAY_QUALITY_WIFI_KEY
+      || key === PLAY_QUALITY_MOBILE_KEY
+    ) {
+      loadPlayerSettings()
+    }
     if (key === AUDIO_CACHE_ENABLED_KEY || key === AUDIO_CACHE_MAX_MB_KEY) loadPlayerSettings()
     if (key === 'download.isUseOtherSource') loadPlayerSettings()
     if (key === THEME_KEY) {
@@ -5238,9 +5239,36 @@ async function saveSetting(key) {
   } catch (e) { showToast(e.message, 'error') }
 }
 
-async function savePlayQuality() {
-  settings[PLAY_QUALITY_KEY] = normalizePlayQuality(settings[PLAY_QUALITY_KEY])
-  await saveSetting(PLAY_QUALITY_KEY)
+async function savePlayQualityWifi() {
+  settings[PLAY_QUALITY_WIFI_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
+  if (playNetworkProfile.value !== 'mobile') {
+    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_WIFI_KEY]
+  }
+  try {
+    await api.settings.update({
+      [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
+      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+    })
+    loadPlayerSettings()
+  } catch (e) {
+    showToast(e.message, 'error')
+  }
+}
+
+async function savePlayQualityMobile() {
+  settings[PLAY_QUALITY_MOBILE_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
+  if (playNetworkProfile.value === 'mobile') {
+    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_MOBILE_KEY]
+  }
+  try {
+    await api.settings.update({
+      [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
+      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
+    })
+    loadPlayerSettings()
+  } catch (e) {
+    showToast(e.message, 'error')
+  }
 }
 
 async function toggleCrossPlatformSupplement(e) {
@@ -5488,13 +5516,22 @@ function markSourceUpdated(id) {
   sourceUpdateSummary.value = left ? `仍有 ${left} 个可更新` : ''
 }
 
-async function applySourceUpdate(source, { silent = false } = {}) {
+async function applySourceUpdate(source, { silent = false, skipConfirm = false } = {}) {
   const id = source?.id || source
   if (!id || sourceUpdatingId.value) return { ok: false }
+  if (!skipConfirm && !sourceImportTrusted.value) {
+    const label = source?.name || id
+    const ok = await appConfirm({
+      title: '信任确认：更新音源脚本',
+      message: `即将从远程地址拉取并覆盖「${label}」的可执行脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认更新来源可信。`,
+      confirmText: '确认信任并更新',
+    })
+    if (!ok) return { ok: false, cancelled: true }
+  }
   sourceUpdatingId.value = id
   try {
     const hint = sourceUpdateMap.value[id]
-    const res = await api.source.updateSource(id, hint?.updateUrl || '')
+    const res = await api.source.updateSource(id, hint?.updateUrl || '', { confirmTrusted: true })
     if (res.error) throw new Error(res.error)
     if (!silent) {
       showToast(
@@ -5518,12 +5555,20 @@ async function applySourceUpdate(source, { silent = false } = {}) {
 async function applyAllSourceUpdates() {
   const targets = sourceList.value.filter((s) => sourceCanApplyUpdate(s.id))
   if (!targets.length || sourceUpdatingAll.value) return
+  if (!sourceImportTrusted.value) {
+    const ok = await appConfirm({
+      title: '信任确认：批量更新音源脚本',
+      message: `即将从远程地址拉取并覆盖 ${targets.length} 个可执行音源脚本。自定义音源以管理员受信任代码在宿主进程内运行，请确认全部更新来源可信。`,
+      confirmText: '确认信任并全部更新',
+    })
+    if (!ok) return
+  }
   sourceUpdatingAll.value = true
   let okCount = 0
   const failed = []
   try {
     for (const s of targets) {
-      const result = await applySourceUpdate(s, { silent: true })
+      const result = await applySourceUpdate(s, { silent: true, skipConfirm: true })
       if (result.ok) okCount += 1
       else failed.push(`${s.name}：${result.error || '失败'}`)
     }
@@ -5971,16 +6016,18 @@ async function activateSource(id) {
   sourceBusyId.value = id
   try {
     const res = await api.source.activate(id)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) {
       syncActiveIdsFromServer(res.activeIds)
     } else if (!activeSourceIds.value.includes(id)) {
       syncActiveIdsFromServer([...activeSourceIds.value, id])
     }
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
     sourceList.value = sourceList.value.map((s) => (
       s.id === id
-        ? { ...s, active: true, sources: res.sources || s.sources }
-        : s
+        ? { ...s, active: true, isGlobalDefault: true, sources: res.sources || s.sources }
+        : { ...s, isGlobalDefault: globalDefaultSourceIds.value.includes(s.id) }
     ))
     sourcePlatformMap.value = mergeDeclaredPlatformsIntoMap(sourcePlatformMap.value)
     schedulePersistEnabledPlatforms()
@@ -6037,14 +6084,18 @@ async function deactivateSource(id) {
   sourceBusyId.value = id
   try {
     const res = await api.source.deactivate(id)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) {
       syncActiveIdsFromServer(res.activeIds)
     } else {
       syncActiveIdsFromServer(activeSourceIds.value.filter((x) => x !== id))
     }
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
     sourceList.value = sourceList.value.map((s) => (
-      s.id === id ? { ...s, active: false } : s
+      s.id === id
+        ? { ...s, active: false, isGlobalDefault: false }
+        : { ...s, isGlobalDefault: globalDefaultSourceIds.value.includes(s.id) }
     ))
     showToast('音源已停用', 'success')
   } catch (e) {
@@ -6180,14 +6231,17 @@ async function batchActivateSources() {
   sourceBatchBusy.value = 'activate'
   try {
     const res = await api.source.activateBatch(ids)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
     const okMap = new Map((res.results || []).map((row) => [row.id, row]))
     sourceList.value = sourceList.value.map((s) => {
       const hit = okMap.get(s.id)
       return {
         ...s,
         active: activeSourceIds.value.includes(s.id),
+        isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
         sources: hit?.sources || s.sources,
         name: hit?.name || s.name,
       }
@@ -6216,9 +6270,16 @@ async function batchDeactivateSources() {
   sourceBatchBusy.value = 'deactivate'
   try {
     const res = await api.source.deactivateBatch(ids)
-    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy
+    if (res?.sourcePolicy) currentSourcePolicy.value = res.sourcePolicy === 'disabled' ? 'disabled' : 'default'
     if (Array.isArray(res?.activeIds)) syncActiveIdsFromServer(res.activeIds)
     else syncActiveIdsFromServer(activeSourceIds.value.filter((id) => !ids.includes(id)))
+    if (Array.isArray(res?.globalDefaultIds)) globalDefaultSourceIds.value = [...res.globalDefaultIds]
+    else globalDefaultSourceIds.value = [...activeSourceIds.value]
+    sourceList.value = sourceList.value.map((s) => ({
+      ...s,
+      active: activeSourceIds.value.includes(s.id),
+      isGlobalDefault: globalDefaultSourceIds.value.includes(s.id),
+    }))
     showToast(`已停用 ${ids.length} 个音源`, 'success')
   } catch (e) {
     showToast(e.message || '批量停用失败', 'error')
@@ -6607,9 +6668,15 @@ function showToast(text, type = 'info') {
 .setting-item-label { font-size: 14px; font-weight: 500; margin-bottom: 2px; }
 .setting-item-label-hint { font-weight: 400; color: var(--text-muted); font-size: 12px; }
 .setting-item-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
-.setting-item-action { flex-shrink: 0; }
+.setting-item-action {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .setting-item-action .app-select {
-  min-width: 180px;
+  min-width: 140px;
   max-width: min(280px, 38vw);
 }
 
@@ -6819,12 +6886,18 @@ function showToast(text, type = 'info') {
 }
 .block-label { font-size: 12px; color: var(--text-muted); margin-bottom: 8px; }
 .settings-group-title {
-  margin: 20px 0 8px;
+  margin: 20px 0 6px;
   padding-top: 12px;
   border-top: 1px solid var(--border-light);
   font-size: 13px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text);
+}
+.settings-group-desc {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 .panel-body > .settings-group-title:first-child {
   margin-top: 0;
@@ -7612,24 +7685,18 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   color: var(--text-secondary);
   line-height: 1.4;
 }
-.source-trust-box {
-  margin: 10px 0 12px;
-  padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--danger, #e35d6a) 35%, var(--border));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--danger, #e35d6a) 8%, var(--bg-elevated, var(--bg)));
+.source-import-bar {
+  margin: 12px 0 10px;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
 }
-.source-trust-warn {
-  margin: 0 0 10px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-.source-trust-warn code {
-  font-size: 12px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+.source-import-trust {
+  flex-shrink: 0;
+  margin-left: auto;
+  max-width: min(320px, 46%);
+  justify-content: flex-end;
+  text-align: left;
 }
 .source-trust-check {
   display: flex;
@@ -8046,6 +8113,14 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
     flex-shrink: 0;
   }
   .import-area { flex-direction: column; align-items: stretch; }
+  .source-import-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .source-import-trust {
+    margin-left: 0;
+    max-width: none;
+  }
   .url-input { min-width: 0; width: 100%; }
   .toast {
     left: 12px;
@@ -8243,6 +8318,27 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   border-radius: 10px;
   background: var(--bg-card, var(--bg));
   border: 1px solid var(--border-light);
+}
+/* 试听/下载：框内设置行 */
+.settings-block-rows {
+  gap: 0;
+}
+.settings-block-rows > .account-block-title {
+  margin-bottom: 4px;
+}
+.settings-block-rows > .account-block-desc {
+  margin-bottom: 8px;
+}
+.settings-block-rows > .setting-item {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+.settings-block-rows > .setting-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.settings-block-rows > .setting-item:first-of-type {
+  padding-top: 8px;
 }
 .account-block-title {
   font-size: 13px;
@@ -8699,6 +8795,12 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
 .user-cell-path-policy,
 .user-cell-download,
 .user-cell-source-policy { font-size: 13px; color: var(--text-secondary); }
+.account-head-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .source-policy-pill {
   display: inline-flex;
   align-items: center;
@@ -8711,22 +8813,14 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   border: 1px solid transparent;
 }
 .source-policy-pill.policy-default {
-  color: #86efac;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border-color: color-mix(in srgb, #22c55e 38%, transparent);
-}
-.source-policy-pill.policy-custom {
-  color: var(--accent-light, #93c5fd);
-  background: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent);
-  border-color: color-mix(in srgb, var(--accent, #3b82f6) 38%, transparent);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
 }
 .source-policy-pill.policy-disabled {
-  color: #fca5a5;
-  background: color-mix(in srgb, #ef4444 16%, transparent);
-  border-color: color-mix(in srgb, #ef4444 40%, transparent);
-}
-.source-settings-block.policy-custom {
-  border-color: color-mix(in srgb, var(--accent, #3b82f6) 28%, var(--border-light));
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 16%, transparent);
+  border-color: color-mix(in srgb, var(--error) 42%, transparent);
 }
 .source-default-count-pill {
   display: inline-flex;
@@ -8746,9 +8840,9 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 600;
-  color: #86efac;
-  background: color-mix(in srgb, #22c55e 16%, transparent);
-  border: 1px solid color-mix(in srgb, #22c55e 36%, transparent);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 38%, transparent);
   flex-shrink: 0;
 }
 .source-default-editor {

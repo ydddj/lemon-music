@@ -141,15 +141,20 @@ export function createLxUtils() {
   }
 }
 
-/** 音源脚本常用的受限 require，避免完全裸奔 Node */
+/** 音源脚本常用的受限 require，避免完全裸奔 Node（null 原型防原型链绕过） */
 export function createSandboxRequire(extraModules = {}) {
-  const modules = {
+  const modules = Object.assign(Object.create(null), {
     crypto,
     zlib,
     buffer: { Buffer },
     querystring,
     url,
-    ...extraModules,
+  })
+  if (extraModules && typeof extraModules === 'object') {
+    for (const [k, v] of Object.entries(extraModules)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      modules[k] = v
+    }
   }
 
   return function require(name) {

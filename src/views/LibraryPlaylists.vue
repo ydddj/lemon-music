@@ -1549,7 +1549,7 @@ async function startRandomPlay() {
       return
     }
     setRoamTracks(picked)
-    await startPlayTracks(picked)
+    await startPlayTracks(picked, '', { dynamic: true })
     showToast(`已开始漫游播放 ${picked.length} 首，可在漫游歌单查看`, 'success')
     selectedId.value = ROAM_PLAYLIST_ID
     if (String(route.query.id || '') !== ROAM_PLAYLIST_ID) {
@@ -1850,7 +1850,7 @@ async function playAll() {
   // 漫游歌单走动态播放：自动续填 + 已播清理
   if (selectedCard.value?.id === ROAM_PLAYLIST_ID) {
     try {
-      await startPlayTracks(list)
+      await startPlayTracks(list, '', { dynamic: true })
     } catch (e) {
       showToast(e.message || '播放失败', 'error')
     }

@@ -4,7 +4,11 @@
  * - 受控事件白名单 + manifest.permissions 门控
  * - 异步隔离派发（Promise.resolve().then + 单监听器 try/catch），绝不阻塞宿主主链路
  * - 与 unregisterPlugin(pluginId) 联动自动解绑全部监听器
+ * - 仅管理员插件（effectiveAccess === 'admin'）自动隔离非管理员用户触发的事件
  */
+
+import { findUserById } from '../utils/auth.js'
+import { getEffectivePluginAccess, PLUGIN_ACCESS_ADMIN } from './accessControl.js'
 
 export const PLUGIN_EVENT_PERMISSIONS = Object.freeze({
   'play.resolved': 'events.play',
@@ -212,10 +216,31 @@ export function getPluginEventListenerCount(eventName = '', pluginId = '') {
   return total
 }
 
+function shouldSkipEventForPlugin(pluginId, payload, cachedActorIsAdmin) {
+  if (getEffectivePluginAccess(pluginId) !== PLUGIN_ACCESS_ADMIN) return false
+  // 无用户上下文（纯系统/后台任务事件）保持正常派发
+  if (cachedActorIsAdmin === null) return false
+  return !cachedActorIsAdmin
+}
+
+function resolvePayloadActorIsAdmin(payload) {
+  const rawUserId = payload && typeof payload === 'object'
+    ? String(payload.userId ?? '').trim()
+    : ''
+  if (!rawUserId) return null
+  try {
+    const user = findUserById(rawUserId)
+    return user?.role === 'admin'
+  } catch {
+    return false
+  }
+}
+
 /**
  * 异步隔离派发插件事件。
  * - 不抛出未捕获异常
  * - 每个监听器在独立微任务中执行，单监听器报错或返回拒绝不会影响其他监听器或主链路
+ * - 若事件带 userId 且触发用户非管理员，则跳过所有 effectiveAccess === 'admin' 的插件监听器
  * @param {string} eventName
  * @param {object} payload
  * @returns {Promise<void>}
@@ -226,7 +251,15 @@ export function emitPluginEvent(eventName, payload) {
   if (!set || !set.size) return Promise.resolve()
 
   const snapshot = [...set]
-  const tasks = snapshot.map((entry) => Promise.resolve()
+  let actorIsAdmin
+  const targets = snapshot.filter((entry) => {
+    if (getEffectivePluginAccess(entry.pluginId) !== PLUGIN_ACCESS_ADMIN) return true
+    if (actorIsAdmin === undefined) actorIsAdmin = resolvePayloadActorIsAdmin(payload)
+    return !shouldSkipEventForPlugin(entry.pluginId, payload, actorIsAdmin)
+  })
+  if (!targets.length) return Promise.resolve()
+
+  const tasks = targets.map((entry) => Promise.resolve()
     .then(() => entry.handler(clonePayloadSafely(payload)))
     .catch((err) => {
       console.warn(

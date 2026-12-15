@@ -1,6 +1,12 @@
 import { computed, ref, watch } from 'vue'
 import { router } from '../router.js'
-import { pluginBootstrap, pluginBootstrapReady, refreshPluginBootstrap } from './plugins.js'
+import {
+  pluginBootstrap,
+  pluginBootstrapReady,
+  refreshPluginBootstrap,
+  resetPluginBootstrap,
+} from './plugins.js'
+import { getToken, isSessionValid } from '../utils/auth.js'
 import {
   normalizePluginRouteName,
   syncPluginRoutesToRouter,
@@ -78,12 +84,29 @@ export function syncPluginUiRoutes() {
     }),
   )
   synced.value = true
+  // 若当前停留的插件动态路由因权限收紧/停用/切号被卸载，及时离开失效页面
+  const curRoute = router.currentRoute?.value
+  const curPluginRouteName = curRoute?.meta?.pluginRouteName
+  if (
+    curPluginRouteName
+    && !curRoute?.meta?.public
+    && !router.hasRoute(curPluginRouteName)
+    && typeof router.replace === 'function'
+  ) {
+    router.replace('/library').catch(() => {})
+  }
   return registered
 }
 
 /** 别名导出，兼容调用方命名 */
 export const syncPluginDynamicRoutes = syncPluginUiRoutes
 export { normalizePluginRouteName }
+
+/** 切号/登出时清空插件 bootstrap 并立即移除全部已登记的插件动态路由 */
+export function resetPluginUiState() {
+  resetPluginBootstrap()
+  syncPluginUiRoutes()
+}
 
 /** 刷新插件 bootstrap 并同步注册/移除动态路由（支持 { force: true } 穿透 60s 缓存） */
 export async function loadPluginUi({ force = false } = {}) {
@@ -98,7 +121,7 @@ export async function ensurePluginRoutesReady() {
   if (syncing) return syncing
   syncing = (async () => {
     try {
-      if (!pluginBootstrapReady.value) {
+      if (!pluginBootstrapReady.value && (getToken() || isSessionValid.value)) {
         await refreshPluginBootstrap().catch(() => {})
       }
       syncPluginUiRoutes()
@@ -114,10 +137,8 @@ export function ensurePluginUiSync() {
   watching = true
   watch(
     () => [pluginBootstrapReady.value, pluginUiRoutes.value],
-    async () => {
-      if (!pluginBootstrapReady.value) {
-        await refreshPluginBootstrap().catch(() => {})
-      }
+    () => {
+      // 仅根据当前 bootstrap 路由表做同步注册/卸载；切号重置为未就绪时绝不反手用旧会话重拉 bootstrap
       syncPluginUiRoutes()
     },
     { immediate: true, deep: true },
@@ -134,6 +155,10 @@ export function installPluginRouteGuard() {
   let rematchBudget = 0
   router.beforeEach(async (to) => {
     if (to.meta?.public) {
+      rematchBudget = 0
+      return true
+    }
+    if (!getToken() && !isSessionValid.value) {
       rematchBudget = 0
       return true
     }

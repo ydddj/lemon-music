@@ -15,8 +15,12 @@ import {
   getDownloadSavePath,
   getEffectivePathsMode,
   getUserAccessibleRoots,
+  getDeletableMediaRoots,
+  isProtectedDeletePath,
+  isPathUnderRootEntries,
+  mapToContainerPath,
 } from '../utils/filePaths.js'
-import { listAudioFiles } from '../utils/audioScan.js'
+import { AUDIO_EXTS, listAudioFiles } from '../utils/audioScan.js'
 import {
   getAllCachedTracks,
   syncLibraryIndexAsync,
@@ -856,7 +860,174 @@ libraryRouter.post('/scan-small-files', (req, res) => {
   }
 })
 
-/** 物理删除音乐库内文件（仅允许音乐库/下载目录下的文件） */
+/** 允许通过 /api/library/delete-files 物理删除的合法媒体与配套歌词扩展名白名单 */
+export const DELETABLE_MEDIA_EXTS = new Set([
+  ...AUDIO_EXTS,
+  '.opus',
+  '.alac',
+  '.aiff',
+  '.aif',
+  '.m4b',
+  '.lrc',
+  '.trc',
+  '.srt',
+  '.vtt',
+  '.cue',
+])
+
+export function isDeletableMediaFilename(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false
+  const base = path.basename(filePath.trim())
+  if (!base || base.startsWith('.')) return false
+  const ext = path.extname(base).toLowerCase()
+  if (!ext || base.length <= ext.length) return false
+  return DELETABLE_MEDIA_EXTS.has(ext)
+}
+
+function findExistingAncestorRealpath(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath))
+  for (let i = 0; i < 64; i++) {
+    try {
+      if (fs.existsSync(cur)) return fs.realpathSync(cur)
+    } catch {
+      return null
+    }
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  return null
+}
+
+function resolveDeleteBoundaryError(targetPath, { isAdmin, sharedRoots }, { useReal = true } = {}) {
+  if (!isAdmin && isPathUnderRootEntries(targetPath, sharedRoots, { useReal })) {
+    return '仅管理员可删除全局共享音乐库或共享下载目录内的文件'
+  }
+  return '路径不在允许的音乐库/下载目录内'
+}
+
+/**
+ * 安全物理删除单个音乐库文件（含扩展名白名单、受保护目录、共享库管理员门控、realpath 防符号链接/TOCTOU）
+ * @returns {{ ok: true, deletedPaths: string[], existed: boolean } | { ok: false, error: string }}
+ */
+export function deleteLibraryFileSafe(filePath, { userId = null, role = null } = {}) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) {
+    return { ok: false, error: '无效文件路径' }
+  }
+  const mapped = mapToContainerPath(filePath) || filePath
+  let resolved
+  try {
+    resolved = path.resolve(mapped)
+  } catch {
+    return { ok: false, error: '无效文件路径' }
+  }
+
+  if (!isDeletableMediaFilename(resolved)) {
+    return { ok: false, error: '仅允许删除音频或歌词等合法媒体文件' }
+  }
+  if (isProtectedDeletePath(resolved)) {
+    return { ok: false, error: '禁止删除受保护目录内的文件' }
+  }
+
+  const scope = getDeletableMediaRoots({ userId, role })
+  const { roots, isAdmin, sharedRoots } = scope
+
+  // 探测物理目标：优先 mapped 路径，若不存在再试原始输入路径；使用 lstat 识别符号链接
+  let candidate = resolved
+  let lstat = null
+  try {
+    lstat = fs.lstatSync(candidate)
+  } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      return { ok: false, error: e?.message || '无法读取文件状态' }
+    }
+    try {
+      const alt = path.resolve(filePath)
+      if (alt !== candidate) {
+        const altStat = fs.lstatSync(alt)
+        candidate = alt
+        lstat = altStat
+      }
+    } catch (altErr) {
+      if (altErr?.code && altErr.code !== 'ENOENT') {
+        return { ok: false, error: altErr?.message || '无法读取文件状态' }
+      }
+    }
+  }
+
+  if (lstat) {
+    if (lstat.isSymbolicLink()) {
+      return { ok: false, error: '禁止通过此接口删除符号链接' }
+    }
+    if (!lstat.isFile()) {
+      return { ok: false, error: '目标不是普通文件' }
+    }
+
+    let realPath
+    try {
+      realPath = fs.realpathSync(candidate)
+    } catch (e) {
+      return { ok: false, error: e?.message || '无法解析文件真实路径' }
+    }
+
+    if (!isDeletableMediaFilename(realPath)) {
+      return { ok: false, error: '仅允许删除音频或歌词等合法媒体文件' }
+    }
+    if (isProtectedDeletePath(realPath)) {
+      return { ok: false, error: '禁止删除受保护目录内的文件' }
+    }
+    if (!isPathUnderRootEntries(realPath, roots, { useReal: true })) {
+      return {
+        ok: false,
+        error: resolveDeleteBoundaryError(realPath, { isAdmin, sharedRoots }, { useReal: true }),
+      }
+    }
+
+    // 物理删除前再次确认真实目标仍为普通文件且非符号链接，缩小 TOCTOU 窗口
+    let finalStat
+    try {
+      finalStat = fs.lstatSync(realPath)
+    } catch (e) {
+      if (e?.code === 'ENOENT') {
+        return { ok: true, deletedPaths: [...new Set([resolved, realPath])], existed: false }
+      }
+      return { ok: false, error: e?.message || '删除前校验失败' }
+    }
+    if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+      return { ok: false, error: '禁止通过此接口删除符号链接或非普通文件' }
+    }
+
+    fs.unlinkSync(realPath)
+    return {
+      ok: true,
+      deletedPaths: [...new Set([resolved, realPath])],
+      existed: true,
+    }
+  }
+
+  // allowMissing（幽灵缓存清理）：仅允许对合法允许根目录内（且现有祖先目录未借符号链接逃逸）的合法媒体路径清缓存
+  const inAllowedPrefix = isPathUnderRootEntries(resolved, roots, { useReal: true })
+    || isPathUnderRootEntries(resolved, roots, { useReal: false })
+  if (!inAllowedPrefix) {
+    const inSharedPrefix = isPathUnderRootEntries(resolved, sharedRoots, { useReal: true })
+      || isPathUnderRootEntries(resolved, sharedRoots, { useReal: false })
+    return {
+      ok: false,
+      error: (!isAdmin && inSharedPrefix)
+        ? '仅管理员可删除全局共享音乐库或共享下载目录内的文件'
+        : '路径不在允许的音乐库/下载目录内',
+    }
+  }
+
+  const existingAncestor = findExistingAncestorRealpath(resolved)
+  if (!existingAncestor || isProtectedDeletePath(existingAncestor) || !isPathUnderRootEntries(existingAncestor, roots, { useReal: true })) {
+    return { ok: false, error: '路径不在允许的音乐库/下载目录内' }
+  }
+
+  return { ok: true, deletedPaths: [resolved], existed: false }
+}
+
+/** 物理删除音乐库内文件（严格白名单 + 共享库管理员门控 + realpath 防逃逸） */
 libraryRouter.post('/delete-files', (req, res) => {
   try {
     const raw = req.body?.filePaths ?? req.body?.paths ?? req.body?.filePath
@@ -865,28 +1036,30 @@ libraryRouter.post('/delete-files', (req, res) => {
     if (!filePaths.length) return res.status(400).json({ error: '请指定要删除的文件' })
 
     const deleted = []
+    const cacheCleanPaths = new Set()
     const failed = []
     for (const filePath of filePaths) {
       try {
-        // allowMissing：文件可能已被移走（整理/外部删除）但缓存仍残留。
-        // 这种"幽灵记录"只要路径仍归属音乐库/下载目录，就按已删除处理并清理缓存。
-        if (!isAllowedMediaPath(filePath, { allowMissing: true, userId: req.user?.id })) {
-          failed.push({ filePath, error: '路径不在允许的音乐库/下载目录内' })
+        const result = deleteLibraryFileSafe(filePath, {
+          userId: req.user?.id,
+          role: req.user?.role,
+        })
+        if (!result.ok) {
+          failed.push({ filePath, error: result.error })
           continue
         }
-        const resolved = path.resolve(filePath)
-        if (fs.existsSync(resolved)) {
-          fs.unlinkSync(resolved)
-        }
-        deleted.push(resolved)
+        const primary = result.deletedPaths[0]
+        deleted.push(primary)
+        for (const p of result.deletedPaths) cacheCleanPaths.add(p)
       } catch (e) {
         failed.push({ filePath, error: e.message || '删除失败' })
       }
     }
 
-    if (deleted.length) {
-      removeCachePaths(deleted)
-      notifyLibraryRemoved(deleted, { reason: 'manual-delete' })
+    if (cacheCleanPaths.size) {
+      const cleanList = [...cacheCleanPaths]
+      removeCachePaths(cleanList)
+      notifyLibraryRemoved(cleanList, { reason: 'manual-delete' })
     }
 
     res.json({

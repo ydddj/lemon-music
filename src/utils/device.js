@@ -117,6 +117,35 @@ export function isConstrainedNetwork() {
   return false
 }
 
+/**
+ * 是否蜂窝移动流量（用于「WiFi / 移动流量」分档试听音质）。
+ * 无 Network Information API 或无法判定时视为非蜂窝（走 WiFi 偏好）。
+ */
+export function isCellularNetwork() {
+  if (typeof navigator === 'undefined') return false
+  try {
+    if (typeof window !== 'undefined') {
+      const h = window.location.hostname
+      if (isLoopbackHost(h) || isLikelyLanHost(h)) return false
+    }
+  } catch {}
+  try {
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
+    if (!c) return false
+    const type = String(c.type || '').toLowerCase()
+    if (type === 'cellular') return true
+    if (type === 'ethernet' || type === 'wifi' || type === 'wimax') return false
+    // type 缺失时：开了省流且判定为弱网，按移动流量处理
+    if (c.saveData && isConstrainedNetwork()) return true
+  } catch {}
+  return false
+}
+
+/** Wi‑Fi / 有线 / 未知桌面网络（非蜂窝） */
+export function isWifiLikeNetwork() {
+  return !isCellularNetwork()
+}
+
 /** 本机回环（localhost / 127.x），如 Vite 开发页 http://localhost:5174 */
 export function isLoopbackHost(hostname) {
   const h = String(hostname || '').trim().toLowerCase()

@@ -146,6 +146,14 @@
                 {{ p.storeBadge }}
               </span>
               <span v-if="p.enabled" class="badge on">已启用</span>
+              <span v-if="p.effectiveAccess === 'admin'" class="badge admin-only">仅管理员</span>
+              <span
+                v-if="isAdmin && p.accessOverride"
+                class="badge override"
+                :title="`清单默认：${accessLabel(p.defaultAccess)}；管理员已覆盖为：${accessLabel(p.accessOverride)}`"
+              >
+                自定义权限
+              </span>
             </div>
             <p class="plugin-desc">{{ p.description || '无简介' }}</p>
             <p class="plugin-meta">
@@ -158,6 +166,19 @@
           </div>
           <div class="plugin-actions">
             <template v-if="isAdmin">
+              <div class="access-control" :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`">
+                <span class="access-label">访问权限</span>
+                <AppSelect
+                  :model-value="p.accessOverride || 'default'"
+                  :options="accessOptionsFor(p)"
+                  size="sm"
+                  block
+                  min-width="140px"
+                  :disabled="busyId === p.id"
+                  :title="`访问权限（清单默认：${accessLabel(p.defaultAccess)}）`"
+                  @change="(v) => changeAccess(p, v)"
+                />
+              </div>
               <button
                 v-if="!p.enabled"
                 type="button"
@@ -291,6 +312,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
+import AppSelect from '../components/AppSelect.vue'
 import { REPO_URL } from '../constants/app.js'
 import { isAdmin } from '../utils/auth.js'
 import { formatUserError } from '../utils/userError.js'
@@ -406,6 +428,18 @@ function badgeKind(p) {
   if (String(p.badge || '').includes('第三方') || String(p.id || '').startsWith('community.')) return 'sources'
   if (String(p.badge || '').includes('官方')) return 'preset'
   return 'import'
+}
+
+function accessLabel(mode) {
+  return mode === 'admin' ? '仅管理员' : '全员可用'
+}
+
+function accessOptionsFor(p) {
+  return [
+    { value: 'default', label: `默认（${accessLabel(p?.defaultAccess)}）` },
+    { value: 'admin', label: '仅管理员' },
+    { value: 'all', label: '全员可用' },
+  ]
 }
 
 async function reloadLocal() {
@@ -579,6 +613,26 @@ async function disable(p) {
     busyId.value = ''
   }
   reloadOnline(false).catch(() => {})
+}
+
+async function changeAccess(p, nextAccess) {
+  const value = String(nextAccess || '').trim()
+  if (!value || busyId.value === p.id) return
+  busyId.value = p.id
+  error.value = ''
+  notice.value = ''
+  try {
+    await applyCatalog(await api.plugins.setAccess(p.id, value))
+    const label = value === 'default'
+      ? `恢复默认（${accessLabel(p.defaultAccess)}）`
+      : accessLabel(value)
+    notice.value = `已更新「${p.name}」访问权限：${label}`
+  } catch (e) {
+    error.value = formatUserError(e, '更新访问权限失败')
+    await reloadLocal().catch(() => {})
+  } finally {
+    busyId.value = ''
+  }
 }
 
 async function enableLocal(p) {
@@ -924,6 +978,14 @@ onMounted(async () => {
 .badge.warn {
   background: color-mix(in srgb, #c80 28%, transparent);
 }
+.badge.admin-only {
+  background: color-mix(in srgb, #c84b31 24%, transparent);
+  color: var(--text, inherit);
+}
+.badge.override {
+  background: color-mix(in srgb, var(--accent, #6a4) 18%, transparent);
+  color: var(--text, inherit);
+}
 .plugin-desc {
   margin: 0 0 8px;
   font-size: 0.9rem;
@@ -940,7 +1002,19 @@ onMounted(async () => {
   flex-direction: column;
   gap: 8px;
   align-items: stretch;
-  min-width: 118px;
+  min-width: 148px;
+}
+.access-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.access-label {
+  font-size: 0.72rem;
+  color: var(--text-muted, #888);
+}
+.access-control :deep(.app-select) {
+  width: 100%;
 }
 .linkish {
   text-align: center;

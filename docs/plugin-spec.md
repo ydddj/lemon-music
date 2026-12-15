@@ -136,6 +136,7 @@
 | `description` | 否 | 简介 |
 | `engines.lemonPlugin` | 是 | 必须为 `1`（与当前核心一致） |
 | `main` | 是 | 相对包根的入口模块（ESM） |
+| `access` | 否 | 插件默认访问范围：`"admin"`（仅管理员）或 `"all"`（全员可用，缺省默认 `"all"`）；非法值将被宿主拒绝加载 |
 | `permissions` | 是 | 权限字符串数组，见 §5；未声明的权限不可用 |
 | `contributes.capabilities` | 是 | 拟注册的能力 ID 列表；实际 `register` 时不得超出此列表 |
 
@@ -146,7 +147,8 @@
 | 权限 | 允许的行为 |
 | --- | --- |
 | `net` | 经核心提供的 HTTP 客户端出站请求（禁止插件私自 `require('http')` 绕过） |
-| `routes` | 向 Express 注册 `/api/plugins/<pluginId>/…` 子路由 |
+| `routes` | 向 Express 注册 `/api/plugins/ext/<pluginId>/…` 需会话鉴权子路由 |
+| `routes.public` | 向 Express 注册 `/api/plugins/pub/<pluginId>/…` 免 Web 会话鉴权公开子路由（并允许调用 `api.services.authenticateRequest(req)` 按需验签 Web 会话或 Subsonic 凭据） |
 | `ui.routes` | 声明前端路由/菜单贡献（由核心按能力门控合并） |
 | `library.read` | 只读访问当前用户可见的曲库索引元数据（路径列表、标签字段） |
 | `library.write` | 写曲库相关数据（一期官方大包不需要；自定义插件慎用） |
@@ -259,11 +261,26 @@ export async function deactivate() {
    - `checkTrackExistsInLibrary(userId, { name, singer, album })`（需 `library.read` 权限）：复用宿主同曲索引与目录查重逻辑，结果严格收敛在目标用户可访问目录内。
    - `enqueueDownload(userId, track, opts)`（需 `download.enqueue` 权限）：强制校验 `onlineDownload` 能力、`isDownloadAllowedForUser`、平台启用状态、激活音源及 `download.pathPolicy` / 用户目录边界，禁止指定 `replacePath` 或强制覆写本地文件。
 
-### 6.5 前端门控与路由命名安全
+### 6.5 访问权限控制与角色隔离（`access`）
+
+宿主对插件提供统一的 fail-closed 访问控制：
+
+1. **生效策略优先级**：管理员显式覆盖（持久化于 `plugins-state.json` 的 `accessOverrides[pluginId]`）> 清单默认 `lemon-plugin.json` 的 `access` 字段 > `"all"`（完全向后兼容存量插件）。
+2. **管理员策略接口**：
+   - `GET /api/plugins`：管理员返回全部插件及其 `defaultAccess`、`accessOverride`、`effectiveAccess`；普通用户仅返回自身可见的插件与能力。
+   - `PUT /api/plugins/access`（仅管理员）：body `{ id, access: "admin" | "all" | "default" }`（`"default"` 清除覆盖并恢复清单默认），更新立即生效无需重启；插件卸载时自动清理其 `accessOverrides` 残留。
+3. **四层 fail-closed 隔离**：
+   - **`GET /api/plugins/bootstrap` 角色过滤**：普通用户响应中彻底剔除 `effectiveAccess === "admin"` 插件的 `plugins`、`capabilities`、`registry`、`ui.nav`、`ui.routes` 与对应 `flags`，侧栏不可见且不注册动态路由。
+   - **`/api/plugins/ext/:pluginId/*` 硬拦截**：非管理员访问 `"admin"` 插件扩展路由直接返回 `403`（`code: "PLUGIN_ADMIN_ONLY"`）。
+   - **`/api/plugins/assets/:pluginId/*` 硬拦截**：通过会话 Cookie / Bearer Token 鉴权；未登录或非管理员访问 `"admin"` 插件前端静态资源直接返回 `403`（`code: "PLUGIN_ADMIN_ONLY"`）。
+   - **事件总线非管理员隔离**：当事件载荷包含 `userId` 且触发用户非管理员时，宿主自动跳过派发给所有 `effectiveAccess === "admin"` 的插件监听器；无用户上下文的纯系统后台事件保持正常派发。
+
+### 6.6 前端门控与路由命名安全
 
 - 建议接口：`GET /api/plugins/capabilities`（或并入 bootstrap），返回当前已注册能力 ID 列表。
 - 路由与菜单**只问** `has('discover')` 等，禁止硬编码「必有音源」。
 - 插件动态路由名在前端统一规范为 `plugin:${pluginId}:<name>` 前缀，禁止覆盖或移除宿主保留路由名与核心路径。
+- 登出、切换账号、角色变更或管理员修改插件权限后，前端通过 `resetPluginUiState()` / `loadPluginUi({ force: true })` 与 `syncPluginRoutesToRouter` 卸载无权插件的旧动态路由，避免残留页面或侧栏入口。
 
 ---
 

@@ -842,6 +842,182 @@ export function isAllowedMediaPath(filePath, { allowMissing = false, userId = nu
   return false
 }
 
+const PROTECTED_DELETE_DIR_NAMES = new Set([
+  'lemon-backups',
+  '音源导出',
+  '.git',
+  'node_modules',
+])
+
+function pathHasProtectedSegment(p) {
+  const segs = String(p || '').split(/[\\/]+/).filter(Boolean)
+  return segs.some((seg) => PROTECTED_DELETE_DIR_NAMES.has(seg.toLowerCase()))
+}
+
+/** 判断路径是否命中禁止物理删除的受保护目录（备份目录、配置目录等） */
+export function isProtectedDeletePath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return true
+  const resolved = path.resolve(mapToContainerPath(filePath) || filePath)
+  const real = tryRealpath(resolved) || resolved
+  if (pathHasProtectedSegment(resolved) || pathHasProtectedSegment(real)) return true
+
+  const cfgRaw = getConfigRoot()
+  if (cfgRaw) {
+    const cfgResolved = path.resolve(cfgRaw)
+    const cfgReal = tryRealpath(cfgResolved) || cfgResolved
+    if (pathIsUnderRoot(resolved, cfgResolved) || pathIsUnderRoot(real, cfgReal)) {
+      return true
+    }
+  }
+  return false
+}
+
+function normalizeRootEntries(rawList) {
+  const out = []
+  const seen = new Set()
+  for (const item of rawList || []) {
+    if (!item || typeof item !== 'string') continue
+    let resolved
+    try {
+      resolved = path.resolve(mapToContainerPath(item) || item)
+    } catch {
+      continue
+    }
+    const real = tryRealpath(resolved) || resolved
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ resolved, real })
+  }
+  return out
+}
+
+function isSamePath(a, b) {
+  const pa = path.resolve(a)
+  const pb = path.resolve(b)
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb
+}
+
+function entryMatchesOrContainsRoot(candidate, rootEntry) {
+  return isSamePath(candidate.resolved, rootEntry.resolved)
+    || isSamePath(candidate.real, rootEntry.real)
+    || pathIsUnderRoot(rootEntry.resolved, candidate.resolved)
+    || pathIsUnderRoot(rootEntry.real, candidate.real)
+}
+
+function entryIsUnderRoot(candidate, rootEntry) {
+  return pathIsUnderRoot(candidate.resolved, rootEntry.resolved)
+    || pathIsUnderRoot(candidate.real, rootEntry.real)
+}
+
+/**
+ * 解析当前用户允许执行物理删除的媒体根目录集合：
+ * - admin：可操作共享音乐库、共享下载目录、授权目录及自身生效目录
+ * - 普通用户：严禁删除共享音乐库或共享下载目录；仅允许删除其个人专属目录（music.pathsPersonal / download.savePathPersonal）
+ */
+export function getDeletableMediaRoots({ userId = null, role = null } = {}) {
+  const sharedMusicRaw = [
+    ...getSharedMusicPaths(),
+    process.env.MUSIC_HOST_PATH,
+    process.env.MUSIC_PATH,
+    ...(isNativeHostMode() ? [] : [DEFAULT_MUSIC_DIR]),
+  ].filter(Boolean)
+  const sharedDownloadRaw = [
+    getSharedDownloadSavePath(),
+    process.env.DOWNLOAD_PATH,
+    process.env.DOWNLOADS_HOST_PATH,
+    ...(isNativeHostMode() ? [] : [DEFAULT_DOWNLOAD_DIR]),
+  ].filter(Boolean)
+
+  const sharedMusicEntries = normalizeRootEntries(sharedMusicRaw)
+  const sharedDownloadEntries = normalizeRootEntries(sharedDownloadRaw)
+  const allSharedEntries = normalizeRootEntries([...sharedMusicRaw, ...sharedDownloadRaw])
+
+  const isAdmin = role === 'admin'
+  if (isAdmin) {
+    const adminRaw = [
+      ...(userId ? getUserAccessibleRoots(userId) : []),
+      ...sharedMusicRaw,
+      ...sharedDownloadRaw,
+      ...getAuthorizedPathsFromEnv(),
+    ].filter(Boolean)
+    return {
+      isAdmin: true,
+      roots: normalizeRootEntries(adminRaw),
+      sharedRoots: allSharedEntries,
+    }
+  }
+
+  if (!userId) {
+    return { isAdmin: false, roots: [], sharedRoots: allSharedEntries }
+  }
+
+  const policy = getPathsAccessPolicy(userId)
+  if (policy === 'shared') {
+    return { isAdmin: false, roots: [], sharedRoots: allSharedEntries }
+  }
+
+  const userSettings = getUserSettings(userId)
+  const storedPersonalDl = String(userSettings[DOWNLOAD_PERSONAL_PATH_KEY] || '').trim()
+  const mode = getEffectivePathsMode(userId)
+  let personalDlRaw = storedPersonalDl
+  if (!personalDlRaw && mode === 'personal') {
+    try {
+      personalDlRaw = String(resolveDownloadSavePath(userId)?.personalPath || '').trim()
+    } catch {}
+  }
+
+  const validPersonalDlEntries = []
+  if (personalDlRaw) {
+    const candidates = normalizeRootEntries([personalDlRaw])
+    for (const cand of candidates) {
+      if (isProtectedDeletePath(cand.resolved)) continue
+      // 不能等于或包含任何共享根目录
+      if (allSharedEntries.some((sr) => entryMatchesOrContainsRoot(cand, sr))) continue
+      // 若落在共享音乐库目录内，仅当它严格作为共享下载目录的专属子目录时允许（如共享下载与共享音乐库同根时的 /downloads/<user>）
+      const underSharedMusic = sharedMusicEntries.some((sr) => entryIsUnderRoot(cand, sr))
+      const underSharedDownload = sharedDownloadEntries.some((sr) => entryIsUnderRoot(cand, sr))
+      if (underSharedMusic && !underSharedDownload) continue
+      validPersonalDlEntries.push(cand)
+    }
+  }
+
+  const personalMusicRaw = getPersonalMusicPaths(userId)
+  const validPersonalMusicEntries = []
+  for (const cand of normalizeRootEntries(personalMusicRaw)) {
+    if (isProtectedDeletePath(cand.resolved)) continue
+    // 排除与全局共享目录相同、或包含全局共享目录、或位于全局共享音乐库子树下的目录（防默认拷贝或手工指向共享库子目录绕过）
+    if (allSharedEntries.some((sr) => entryMatchesOrContainsRoot(cand, sr))) continue
+    if (sharedMusicEntries.some((sr) => entryIsUnderRoot(cand, sr))) continue
+    // 若落在共享下载目录子树内，必须归属当前用户自身的个人下载目录子树，禁止跨用户指向他人子目录
+    const underSharedDownload = sharedDownloadEntries.some((sr) => entryIsUnderRoot(cand, sr))
+    if (underSharedDownload && !validPersonalDlEntries.some((dl) => entryIsUnderRoot(cand, dl))) {
+      continue
+    }
+    validPersonalMusicEntries.push(cand)
+  }
+
+  return {
+    isAdmin: false,
+    roots: normalizeRootEntries([
+      ...validPersonalDlEntries.map((e) => e.resolved),
+      ...validPersonalMusicEntries.map((e) => e.resolved),
+    ]),
+    sharedRoots: allSharedEntries,
+  }
+}
+
+/** 校验绝对路径是否落在给定根列表（含 realpath 匹配）中 */
+export function isPathUnderRootEntries(targetPath, rootEntries, { useReal = true } = {}) {
+  if (!targetPath || !Array.isArray(rootEntries) || !rootEntries.length) return false
+  const resolved = path.resolve(targetPath)
+  for (const entry of rootEntries) {
+    if (useReal && entry?.real && pathIsUnderRoot(resolved, entry.real)) return true
+    if (!useReal && entry?.resolved && pathIsUnderRoot(resolved, entry.resolved)) return true
+  }
+  return false
+}
+
 export function setDownloadSavePath(dirPath, { fromPicker = false } = {}) {
   const p = validateDirectoryPath(dirPath, { fromPicker })
   setSetting(DOWNLOAD_PATH_KEY, p)

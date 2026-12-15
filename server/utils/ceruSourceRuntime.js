@@ -6,6 +6,7 @@ import crypto from 'crypto'
 import zlib from 'zlib'
 import needle from 'needle'
 import { trackSourceAbort } from './sourceRequestScope.js'
+import { assertPublicHttpUrl, createPinnedAgent, SafeHttpUrlError } from './safeHttpUrl.js'
 
 function toBuffer(data, encoding) {
   if (Buffer.isBuffer(data)) return data
@@ -91,35 +92,102 @@ function createCeruRequest() {
   return (url, options = {}, callback) => {
     const method = String(options.method || 'get').toLowerCase()
     const timeoutMs = Math.min(Number(options.timeout) > 0 ? Number(options.timeout) : 15000, 60000)
-    const opts = {
+    const maxRedirects = 5
+    const baseOpts = {
       headers: options.headers || {},
-      follow_max: 5,
+      follow_max: 0,
       open_timeout: Math.min(timeoutMs, 15000),
       response_timeout: timeoutMs,
       read_timeout: timeoutMs,
       json: options.json !== false,
     }
-    if (options.body != null) opts.body = options.body
+    let initialBody = null
+    if (options.body != null) initialBody = options.body
     else if (options.form != null) {
-      opts.form = options.form
-      opts.json = false
+      initialBody = options.form
+      baseOpts.json = false
     }
 
-    const run = () => new Promise((resolve, reject) => {
-      const req = needle.request(method, url, opts.body ?? opts.form ?? null, opts, (err, resp) => {
-        if (err) return reject(err)
-        resolve({
-          body: resp.body,
-          statusCode: resp.statusCode,
-          headers: resp.headers || {},
-        })
-      })
-      trackSourceAbort(() => {
-        try {
-          if (!req?.request?.aborted) req?.request?.abort()
-        } catch {}
-      })
+    let aborted = false
+    let activeReq = null
+    trackSourceAbort(() => {
+      aborted = true
+      try {
+        if (!activeReq?.request?.aborted) activeReq?.request?.abort()
+      } catch {}
     })
+
+    const run = async () => {
+      let currentUrl = String(url || '').trim()
+      let currentMethod = method
+      let currentBody = initialBody
+      let currentHeaders = { ...(baseOpts.headers || {}) }
+
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        if (aborted) throw Object.assign(new Error('请求已中止'), { code: 'ABORTED' })
+        let validated
+        try {
+          validated = await assertPublicHttpUrl(currentUrl)
+        } catch (e) {
+          const msg = e instanceof SafeHttpUrlError ? e.message : '不安全的请求地址'
+          throw new Error(`音源脚本禁止访问该地址：${msg}`)
+        }
+        if (aborted) throw Object.assign(new Error('请求已中止'), { code: 'ABORTED' })
+
+        const pinnedAgent = createPinnedAgent(validated)
+        const pinnedLookup = pinnedAgent?.options?.lookup
+        const hopOpts = {
+          ...baseOpts,
+          headers: currentHeaders,
+          follow_max: 0,
+          ...(pinnedAgent ? { agent: pinnedAgent } : {}),
+          ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
+        }
+
+        const resp = await new Promise((resolve, reject) => {
+          const req = needle.request(currentMethod, validated.href, currentBody, hopOpts, (err, res) => {
+            if (activeReq === req) activeReq = null
+            if (err) return reject(err)
+            resolve({
+              body: res.body,
+              statusCode: res.statusCode,
+              headers: res.headers || {},
+            })
+          })
+          activeReq = req
+          if (aborted) {
+            try {
+              if (!req?.request?.aborted) req?.request?.abort()
+            } catch {}
+          }
+        })
+
+        const code = Number(resp.statusCode) || 0
+        if (code >= 300 && code < 400 && resp.headers?.location) {
+          if (hop >= maxRedirects) throw new Error('音源脚本请求重定向次数过多')
+          const nextUrl = new URL(String(resp.headers.location), validated.href).href
+          try {
+            if (new URL(nextUrl).origin !== validated.origin) {
+              const nextHeaders = {}
+              for (const [k, v] of Object.entries(currentHeaders)) {
+                const low = k.toLowerCase()
+                if (low === 'authorization' || low === 'cookie' || low === 'proxy-authorization') continue
+                nextHeaders[k] = v
+              }
+              currentHeaders = nextHeaders
+            }
+          } catch {}
+          if ((code === 301 || code === 302 || code === 303) && currentMethod !== 'get' && currentMethod !== 'head') {
+            currentMethod = 'get'
+            currentBody = null
+          }
+          currentUrl = nextUrl
+          continue
+        }
+        return resp
+      }
+      throw new Error('音源脚本请求重定向次数过多')
+    }
 
     if (typeof callback === 'function') {
       run().then((r) => callback(null, r, r.body)).catch((e) => callback(e))
