@@ -1,12 +1,12 @@
-# Feiniu FPK build - native app (store Node.js v22)
+﻿# Feiniu FPK build - native app (store Node.js v22)
 # Default: small package (dist + server + package.json), ~1MB.
 # Optional -BundleNodeModules for offline/large packs.
 
+# Windows 本机通常无法打签名包；未显式允许则拒绝，避免误当上架包
 param(
   [switch]$BundleNodeModules,
   [switch]$SkipFrontendBuild,
   [switch]$SkipClean,
-  # Windows 本机通常无法打签名包；未显式允许则拒绝，避免误当上架包
   [switch]$AllowUnsigned
 )
 
@@ -273,7 +273,12 @@ try {
     Set-Location $FpkDir
     Write-Host ">>> fnpack build ($platform)" -ForegroundColor Cyan
     # fnpack 1.3.3+：已 import 开发者证书时自动签名。Windows 本机通常只能出未签名包。
-    & $fnpackPath build
+    if ($AllowUnsigned -or -not $canSign) {
+      Write-Host "    using --nosign (local debug / unsigned)" -ForegroundColor Yellow
+      & $fnpackPath build --nosign
+    } else {
+      & $fnpackPath build
+    }
 
     $fpk = Join-Path $FpkDir "lemon-music.fpk"
     if (-not (Test-Path $fpk)) { throw "lemon-music.fpk was not created for platform $platform" }

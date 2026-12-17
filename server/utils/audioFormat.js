@@ -569,3 +569,96 @@ export function inspectFakeFlacFile(filePath) {
     issue: 'unknown',
   }
 }
+
+/**
+ * 异步读取文件头判断容器类型（基于 fs.promises.open，不阻塞 Node 事件循环）
+ * @returns {Promise<{ kind: 'flac'|'mp3'|'ogg'|'wav'|'m4a'|'ape'|'unknown', size: number, readable: boolean }>}
+ */
+export async function detectAudioContainerAsync(filePath) {
+  if (!filePath) return { kind: 'unknown', size: 0, readable: false }
+  const buf = Buffer.alloc(256)
+  let fh = null
+  let size = 0
+  let n = 0
+  let afterId3 = null
+  try {
+    fh = await fs.promises.open(filePath, 'r')
+    const st = await fh.stat()
+    size = st.size || 0
+    const res = await fh.read(buf, 0, buf.length, 0)
+    n = res.bytesRead || 0
+    if (n >= 10 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
+      const next = resolveId3v2EndOffset(buf.subarray(0, n))
+      if (next >= n && next <= 32 * 1024 * 1024) {
+        const tail = Buffer.alloc(64)
+        const tailRes = await fh.read(tail, 0, tail.length, next)
+        if ((tailRes.bytesRead || 0) >= 4) afterId3 = tail.subarray(0, tailRes.bytesRead)
+      }
+    }
+  } catch {
+    return { kind: 'unknown', size: 0, readable: false }
+  } finally {
+    if (fh) {
+      try { await fh.close() } catch {}
+    }
+  }
+  if (n < 4) return { kind: 'unknown', size, readable: true }
+  if (afterId3) {
+    const inner = detectAudioContainerFromBuffer(afterId3)
+    return { kind: inner !== 'unknown' ? inner : 'mp3', size, readable: true }
+  }
+  return { kind: detectAudioContainerFromBuffer(buf.subarray(0, n)), size, readable: true }
+}
+
+/**
+ * 异步检查扩展名为 .flac 的文件是否为伪无损（文件头不符或过小），避免同步 openSync/readSync 堵死事件循环。
+ */
+export async function inspectFakeFlacFileAsync(filePath) {
+  const { kind, size, readable } = await detectAudioContainerAsync(filePath)
+  if (!readable) {
+    return {
+      fake: true,
+      kind: 'unknown',
+      size: 0,
+      reason: '无法读取文件',
+      suggestedExt: '',
+      issue: 'unreadable',
+    }
+  }
+
+  const suggestedExt = extForAudioContainer(kind)
+
+  if (kind === 'flac') {
+    if (size > 0 && size < 256 * 1024) {
+      return {
+        fake: true,
+        kind,
+        size,
+        reason: `文件过小 ${Math.round(size / 1024)}KB，不像完整 FLAC`,
+        suggestedExt: '.flac',
+        issue: 'tiny',
+      }
+    }
+    return { fake: false, kind, size, reason: '', suggestedExt: '.flac', issue: '' }
+  }
+
+  if (kind === 'mp3' || kind === 'm4a' || kind === 'ogg' || kind === 'wav' || kind === 'ape') {
+    return {
+      fake: true,
+      kind,
+      size,
+      reason: `文件头为 ${kind.toUpperCase()}，不是 FLAC`,
+      suggestedExt,
+      issue: 'mismatch',
+    }
+  }
+
+  return {
+    fake: true,
+    kind: 'unknown',
+    size,
+    reason: '无法识别为有效 FLAC',
+    suggestedExt: '',
+    issue: 'unknown',
+  }
+}

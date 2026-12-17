@@ -11,11 +11,26 @@ import {
   setCachedCover,
 } from '../utils/coverCache.js'
 import { requireAdmin } from '../middleware/auth.js'
-import { getMusicPaths, getMusicPathsForUser, addMusicPath, removeMusicPath, isUnderConfiguredMusicDir, isAllowedMediaPath } from '../utils/filePaths.js'
-import { listAudioFiles, listDirEntries, probeDir } from '../utils/audioScan.js'
+import {
+  getMusicPaths,
+  getMusicPathsForUser,
+  getAllMusicScanRoots,
+  mapToContainerPath,
+  addMusicPath,
+  removeMusicPath,
+  isUnderConfiguredMusicDir,
+  isAllowedMediaPath,
+} from '../utils/filePaths.js'
+import { listAudioFiles, listAudioFilesAsync, listDirEntries, listDirEntriesAsync, probeDir, probeDirAsync } from '../utils/audioScan.js'
 import { mapWithConcurrency } from '../utils/asyncPool.js'
 import { notifyLibraryChanged } from '../utils/libraryNotify.js'
-import { enrichFilesFromCache, readBatchFromCacheOrScan, getAllCachedTracks, refreshCacheAfterTagWrite } from '../utils/libraryCache.js'
+import {
+  enrichFilesFromCache,
+  readBatchFromCacheOrScan,
+  getAllCachedTracks,
+  refreshCacheAfterTagWrite,
+  queryTagFilesFromIndex,
+} from '../utils/libraryCache.js'
 import { getMergedSettings } from '../utils/userSettings.js'
 import { preferDownloadWordLyric } from '../utils/lyric.js'
 import {
@@ -71,15 +86,14 @@ function keepRewriteFields(meta, fields) {
   return out
 }
 
-function buildFileStub(fp) {
+function buildFileStubFromStat(fp, mtime = 0, size = 0) {
   const fileName = path.basename(fp)
   const parsed = parseFilename(fileName)
-  let mtime = 0
-  try { mtime = fs.statSync(fp).mtimeMs || 0 } catch {}
   return {
     filePath: fp,
     fileName,
     mtime,
+    size,
     parsedTitle: parsed.title,
     parsedArtist: parsed.artist,
     title: parsed.title,
@@ -96,14 +110,97 @@ function buildFileStub(fp) {
   }
 }
 
-function assertMusicDirAccess(dirPath, userId = null) {
-  if (!dirPath || !fs.existsSync(dirPath)) {
+async function buildFileStubsAsync(filePaths) {
+  const list = Array.isArray(filePaths) ? filePaths : []
+  const out = new Array(list.length)
+  const BATCH = 32
+  for (let i = 0; i < list.length; i += BATCH) {
+    const slice = list.slice(i, i + BATCH)
+    const results = await Promise.all(slice.map(async (fp) => {
+      let mtime = 0
+      let size = 0
+      try {
+        const st = await fs.promises.stat(fp)
+        mtime = st.mtimeMs || 0
+        size = st.size || 0
+      } catch {}
+      return buildFileStubFromStat(fp, mtime, size)
+    }))
+    for (let j = 0; j < results.length; j += 1) {
+      out[i + j] = results[j]
+    }
+    if (i + BATCH < list.length) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+  return out
+}
+
+function isRealDirUnderRoots(realDir, realRoots) {
+  if (!realDir || !Array.isArray(realRoots) || !realRoots.length) return false
+  const target = process.platform === 'win32' ? realDir.toLowerCase() : realDir
+  for (const root of realRoots) {
+    if (!root) continue
+    const r = process.platform === 'win32' ? root.toLowerCase() : root
+    if (target === r) return true
+    const prefix = r.endsWith(path.sep) ? r : `${r}${path.sep}`
+    if (target.startsWith(prefix)) return true
+  }
+  return false
+}
+
+async function resolveAllowedMusicRealRootsAsync(userId = null) {
+  const source = userId ? getMusicPathsForUser(userId) : getAllMusicScanRoots()
+  const out = []
+  const seen = new Set()
+  for (const rawRoot of source || []) {
+    if (!rawRoot || typeof rawRoot !== 'string' || !rawRoot.trim()) continue
+    let resolved = ''
+    try {
+      const mapped = mapToContainerPath(rawRoot.trim()) || rawRoot.trim()
+      resolved = path.resolve(mapped)
+    } catch {
+      continue
+    }
+    let real = ''
+    try {
+      real = await fs.promises.realpath(resolved)
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(real)
+  }
+  return out
+}
+
+async function assertMusicDirAccessAsync(dirPath, userId = null) {
+  const raw = String(dirPath || '').trim()
+  if (!raw) {
     return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
   }
-  if (!isUnderConfiguredMusicDir(dirPath, userId)) {
+  const mappedDir = mapToContainerPath(raw) || raw
+  try {
+    await fs.promises.access(mappedDir)
+  } catch {
+    return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
+  }
+  if (!isUnderConfiguredMusicDir(mappedDir, userId)) {
     return { ok: false, status: 400, error: '该目录未在音乐库路径中配置，请先在设置中添加' }
   }
-  const probe = probeDir(dirPath)
+  let realDir = ''
+  try {
+    realDir = await fs.promises.realpath(mappedDir)
+  } catch {
+    return { ok: false, status: 400, error: `目录不存在：${dirPath || ''}` }
+  }
+  const allowedRealRoots = await resolveAllowedMusicRealRootsAsync(userId)
+  if (!isRealDirUnderRoots(realDir, allowedRealRoots)) {
+    return { ok: false, status: 403, error: '该目录真实路径超出已配置的音乐库范围，已拒绝访问' }
+  }
+  const probe = await probeDirAsync(mappedDir)
   if (!probe.readable) {
     return {
       ok: false,
@@ -112,7 +209,7 @@ function assertMusicDirAccess(dirPath, userId = null) {
       probe,
     }
   }
-  return { ok: true, probe }
+  return { ok: true, probe, realDir, allowedRealRoots }
 }
 
 /** 并发解封面上限，避免首屏专辑墙同时砸开大量音乐文件 */
@@ -328,22 +425,28 @@ tagRouter.post('/write-batch', async (req, res) => {
   }
 })
 
-/** 列出单层目录（子文件夹 + 当前层音频），用于标签编辑目录树 */
+/** 列出单层目录（子文件夹 + 当前层音频），用于标签编辑目录树（异步 I/O + 批量查库） */
 tagRouter.post('/list-dir', async (req, res) => {
   try {
-    const { dirPath } = req.body
-    const access = assertMusicDirAccess(dirPath, req.user?.id)
+    const { dirPath, dirsOnly = false } = req.body || {}
+    const access = await assertMusicDirAccessAsync(dirPath, req.user?.id)
     if (!access.ok) {
       return res.status(access.status).json({ error: access.error, probe: access.probe })
     }
 
-    const { dirs, audioFiles, error } = listDirEntries(dirPath)
+    const { dirs, audioFiles, error } = await listDirEntriesAsync(dirPath, {
+      dirsOnly: Boolean(dirsOnly),
+      allowedRealRoots: access.allowedRealRoots,
+    })
     if (error) {
       return res.status(400).json({ error: `读取目录失败：${error}` })
     }
 
-    const fileStubs = audioFiles.map(buildFileStub)
-    const enriched = enrichFilesFromCache(fileStubs)
+    let enriched = []
+    if (!dirsOnly && audioFiles.length) {
+      const fileStubs = await buildFileStubsAsync(audioFiles)
+      enriched = enrichFilesFromCache(fileStubs)
+    }
 
     res.json({
       ok: true,
@@ -358,33 +461,77 @@ tagRouter.post('/list-dir', async (req, res) => {
   }
 })
 
-/** 快速扫描：只列出文件，不读标签（大目录秒开） */
+/** 快速扫描：优先从 library_index 走主键范围索引分页读取；未入库或显式刷盘走异步分片扫盘 */
 tagRouter.post('/scan', async (req, res) => {
   try {
-    const { dirPath, recursive = true } = req.body
-    const access = assertMusicDirAccess(dirPath, req.user?.id)
+    const {
+      dirPath,
+      recursive = true,
+      page = null,
+      limit = null,
+      forceDisk = false,
+    } = req.body || {}
+    const access = await assertMusicDirAccessAsync(dirPath, req.user?.id)
     if (!access.ok) {
       return res.status(access.status).json({ error: access.error, probe: access.probe })
     }
     const probe = access.probe
+    const paginated = page != null || limit != null
+    const safePage = paginated ? Math.max(1, Number.parseInt(page, 10) || 1) : 1
+    const safeLimit = paginated
+      ? Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 200))
+      : 2000
+
+    // 已纳入音乐库根目录且未强制刷盘：优先从 library_index 直接走范围索引分页读（0 次磁盘 stat）
+    if (!forceDisk) {
+      const indexed = queryTagFilesFromIndex(dirPath, {
+        recursive: Boolean(recursive),
+        page: paginated ? safePage : null,
+        limit: paginated ? safeLimit : null,
+        defaultCap: safeLimit,
+      })
+      if (indexed.total > 0) {
+        recordTagVolume(indexed.items.length)
+        return res.json({
+          ok: true,
+          data: indexed.items,
+          total: indexed.total,
+          page: indexed.page,
+          limit: indexed.limit,
+          hasMore: indexed.hasMore,
+          truncated: indexed.truncated,
+          fromIndex: true,
+          tip: '',
+          probe,
+          scanErrors: [],
+        })
+      }
+    }
 
     let filePaths = []
+    let scanErrors = []
     if (recursive) {
-      filePaths = listAudioFiles(dirPath)
+      filePaths = await listAudioFilesAsync(dirPath, { allowedRealRoots: access.allowedRealRoots })
+      scanErrors = listAudioFilesAsync.lastErrors?.slice(0, 5) || []
     } else {
-      const listed = listDirEntries(dirPath)
+      const listed = await listDirEntriesAsync(dirPath, { allowedRealRoots: access.allowedRealRoots })
       if (listed.error) {
         return res.status(400).json({ error: `读取目录失败：${listed.error}` })
       }
       filePaths = listed.audioFiles
     }
 
-    const results = filePaths.map(buildFileStub)
+    const total = filePaths.length
+    const offset = paginated ? (safePage - 1) * safeLimit : 0
+    const pagePaths = filePaths.slice(offset, offset + safeLimit)
+    const hasMore = offset + pagePaths.length < total
+    const truncated = !paginated && hasMore
 
-    const enriched = enrichFilesFromCache(results)
+    const stubs = await buildFileStubsAsync(pagePaths)
+    const enriched = enrichFilesFromCache(stubs)
 
     let tip = ''
-    if (!results.length) {
+    if (!total) {
       if (probe.entryCount === 0) {
         if (dirPath === '/downloads') {
           tip = `下载目录是空的。若这是下载保存位置属正常；请改点左侧音乐库目录扫描。若音乐库也为空，请到「运行设置」重新保存路径。`
@@ -400,10 +547,15 @@ tagRouter.post('/scan', async (req, res) => {
     res.json({
       ok: true,
       data: enriched,
-      total: enriched.length,
+      total,
+      page: safePage,
+      limit: safeLimit,
+      hasMore,
+      truncated,
+      fromIndex: false,
       tip,
       probe,
-      scanErrors: listAudioFiles.lastErrors?.slice(0, 5) || [],
+      scanErrors,
     })
   } catch (e) {
     res.status(500).json({ error: e.message })

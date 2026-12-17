@@ -25,7 +25,7 @@
         @click="retryPreviewFails"
       >重试试听失败 ({{ previewFailCount }})</button>
       <button class="btn-ghost btn-sm" @click="clearCompleted">清除已完成</button>
-      <button class="btn-ghost btn-sm" @click="dismissAll" :disabled="!tasks.length">清理全部列表</button>
+      <button class="btn-ghost btn-sm" @click="dismissAll" :disabled="!totalAllTasks">清理全部列表</button>
       <button class="btn-primary btn-sm" @click="playAllPlayable" :disabled="!playableTasks.length">试听全部</button>
     </div>
 
@@ -55,36 +55,36 @@
       </div>
     </div>
 
-    <div class="stats card" v-if="tasks.length">
-      <span>总计 {{ tasks.length }} 项</span>
+    <div class="stats card" v-if="totalAllTasks">
+      <span>总计 {{ statusCounts.all }} 项</span>
       <span class="sep">|</span>
-      <span class="c-success">已完成 {{ countByStatus('completed') }}</span>
+      <span class="c-success">已完成 {{ statusCounts.completed }}</span>
       <span class="sep">|</span>
-      <span class="c-accent">下载中 {{ countByStatus('downloading') }}</span>
+      <span class="c-accent">下载中 {{ statusCounts.downloading }}</span>
       <span class="sep">|</span>
-      <span class="c-warning">等待中 {{ countByStatus('waiting') }}</span>
-      <span class="sep" v-if="countByStatus('paused')">|</span>
-      <span class="c-warning" v-if="countByStatus('paused')">已暂停 {{ countByStatus('paused') }}</span>
-      <span class="sep" v-if="countByStatus('error') || countByStatus('await_confirm') || countByStatus('await_source') || countByStatus('await_exist')">|</span>
-      <span class="c-error" v-if="countByStatus('error')">失败 {{ countByStatus('error') }}</span>
-      <span class="sep" v-if="previewFailCount">|</span>
-      <span class="c-warning" v-if="previewFailCount">试听片段 {{ previewFailCount }}</span>
-      <span class="sep" v-if="countByStatus('error') && (countByStatus('await_confirm') || countByStatus('await_source') || countByStatus('await_exist'))">|</span>
-      <span class="c-warning" v-if="countByStatus('await_confirm')">待确认降质 {{ countByStatus('await_confirm') }}</span>
-      <span class="sep" v-if="countByStatus('await_confirm') && (countByStatus('await_source') || countByStatus('await_exist'))">|</span>
-      <span class="c-warning" v-if="countByStatus('await_source')">待切换音源 {{ countByStatus('await_source') }}</span>
-      <span class="sep" v-if="countByStatus('await_source') && countByStatus('await_exist')">|</span>
-      <span class="c-warning" v-if="countByStatus('await_exist')">同名待处理 {{ countByStatus('await_exist') }}</span>
+      <span class="c-warning">等待中 {{ statusCounts.waiting }}</span>
+      <span class="sep" v-if="statusCounts.paused">|</span>
+      <span class="c-warning" v-if="statusCounts.paused">已暂停 {{ statusCounts.paused }}</span>
+      <span class="sep" v-if="statusCounts.error || statusCounts.await">|</span>
+      <span class="c-error" v-if="statusCounts.error">失败 {{ statusCounts.error }}</span>
+      <span class="sep" v-if="statusCounts.preview">|</span>
+      <span class="c-warning" v-if="statusCounts.preview">试听片段 {{ statusCounts.preview }}</span>
+      <span class="sep" v-if="statusCounts.error && statusCounts.await">|</span>
+      <span class="c-warning" v-if="statusCounts.await_confirm">待确认降质 {{ statusCounts.await_confirm }}</span>
+      <span class="sep" v-if="statusCounts.await_confirm && (statusCounts.await_source || statusCounts.await_exist)">|</span>
+      <span class="c-warning" v-if="statusCounts.await_source">待切换音源 {{ statusCounts.await_source }}</span>
+      <span class="sep" v-if="statusCounts.await_source && statusCounts.await_exist">|</span>
+      <span class="c-warning" v-if="statusCounts.await_exist">同名待处理 {{ statusCounts.await_exist }}</span>
     </div>
 
-    <div v-if="tasks.length" class="filter-bar">
+    <div v-if="totalAllTasks" class="filter-bar">
       <button
         v-for="opt in statusFilterOptions"
         :key="opt.value"
         type="button"
         class="btn-ghost btn-sm filter-chip"
         :class="{ active: statusFilter === opt.value }"
-        @click="statusFilter = opt.value"
+        @click="selectStatusFilter(opt.value)"
       >{{ opt.label }}</button>
     </div>
 
@@ -222,8 +222,24 @@
       </div>
     </div>
 
-    <div v-else-if="tasks.length" class="empty">当前筛选无任务</div>
+    <div v-else-if="totalAllTasks" class="empty">当前筛选无任务</div>
     <div v-else class="empty">暂无下载任务</div>
+
+    <div v-if="totalPages > 1" class="pagination-bar">
+      <button
+        type="button"
+        class="btn-ghost btn-sm"
+        :disabled="currentPage <= 1 || loadingList"
+        @click="goPage(currentPage - 1)"
+      >上一页</button>
+      <span class="pagination-info">第 {{ currentPage }} / {{ totalPages }} 页（共 {{ filteredTotal }} 项）</span>
+      <button
+        type="button"
+        class="btn-ghost btn-sm"
+        :disabled="currentPage >= totalPages || loadingList"
+        @click="goPage(currentPage + 1)"
+      >下一页</button>
+    </div>
 
     <div v-if="toast" class="toast" :class="toast.type">{{ toast.text }}</div>
 
@@ -256,7 +272,12 @@ import FavoriteIcon from '../components/FavoriteIcon.vue'
 import PickPlaylistModal from '../components/PickPlaylistModal.vue'
 import PlaylistPacedJobPanel from '../components/PlaylistPacedJobPanel.vue'
 
+const PAGE_SIZE = 50
 const tasks = ref([])
+const currentPage = ref(1)
+const filteredTotal = ref(0)
+const loadingList = ref(false)
+const serverCounts = ref(null)
 const toast = ref(null)
 const batchMode = ref(false)
 const selectedIds = ref(new Set())
@@ -323,11 +344,18 @@ function onAddedToPlaylist({ playlist, duplicate }) {
   else showToast(`已加入歌单：${playlist?.name || ''}`, 'success')
 }
 
+let skipNextActivated = false
+
 onMounted(() => {
+  skipNextActivated = true
   loadList()
   refreshPlaylistJobs()
 })
 onActivated(() => {
+  if (skipNextActivated) {
+    skipNextActivated = false
+    return
+  }
   loadList()
   refreshPlaylistJobs()
 })
@@ -364,10 +392,14 @@ function flushDownloadProgress() {
 unsubs.push(onWS('download:added', (d) => {
   const incoming = (d?.tasks || []).map(normalizeDownloadTask)
   if (!incoming.length) return
-  const existing = new Set(tasks.value.map(t => t.id))
-  const fresh = incoming.filter(t => !existing.has(t.id))
-  if (!fresh.length) return
-  tasks.value = [...fresh, ...tasks.value]
+  if (currentPage.value === 1 && (statusFilter.value === 'all' || statusFilter.value === 'waiting')) {
+    const existing = new Set(tasks.value.map(t => t.id))
+    const fresh = incoming.filter(t => !existing.has(t.id))
+    if (fresh.length) {
+      tasks.value = [...fresh, ...tasks.value].slice(0, PAGE_SIZE)
+    }
+  }
+  scheduleReloadForMissingTask()
 }))
 unsubs.push(onWS('download:progress', (d) => {
   if (!d?.id) return
@@ -386,6 +418,7 @@ unsubs.push(onWS('download:status', (d) => {
     if (d?.id) scheduleReloadForMissingTask()
     return
   }
+  const prevStatus = t.status
   t.status = d.status
   if (d.progress !== undefined) t.progress = d.progress
   if (d.downloaded !== undefined) t.downloaded_size = d.downloaded
@@ -405,6 +438,9 @@ unsubs.push(onWS('download:status', (d) => {
     const resolved = resolveTaskFilePath(t)
     if (resolved) t.file_path = resolved
   }
+  if (prevStatus !== d.status) {
+    scheduleReloadForMissingTask()
+  }
 }))
 unsubs.push(onWS('download:removed', (d) => {
   tasks.value = tasks.value.filter(x => x.id !== d.id)
@@ -413,14 +449,22 @@ unsubs.push(onWS('download:removed', (d) => {
     next.delete(d.id)
     selectedIds.value = next
   }
+  scheduleReloadForMissingTask()
 }))
 unsubs.push(onWS('download:cleared', (d) => {
   if (d?.all) {
     tasks.value = []
+    filteredTotal.value = 0
+    currentPage.value = 1
+    serverCounts.value = {
+      all: 0, completed: 0, downloading: 0, waiting: 0, paused: 0,
+      error: 0, preview: 0, await_confirm: 0, await_source: 0, await_exist: 0, await: 0,
+    }
     selectedIds.value = new Set()
     return
   }
   tasks.value = tasks.value.filter(x => x.status !== 'completed')
+  scheduleReloadForMissingTask()
 }))
 unsubs.push(onWS('playlist-download:progress', (job) => {
   onPacedJobUpdated(job)
@@ -448,18 +492,46 @@ onUnmounted(() => {
   unsubs.forEach(fn => fn())
 })
 
+const statusCounts = computed(() => {
+  if (serverCounts.value) return serverCounts.value
+  const counts = {
+    all: 0,
+    completed: 0,
+    downloading: 0,
+    waiting: 0,
+    paused: 0,
+    error: 0,
+    preview: 0,
+    await_confirm: 0,
+    await_source: 0,
+    await_exist: 0,
+    await: 0,
+  }
+  for (const t of tasks.value) {
+    counts.all += 1
+    if (t.status && Object.prototype.hasOwnProperty.call(counts, t.status)) {
+      counts[t.status] += 1
+    }
+    if (isPreviewFail(t)) counts.preview += 1
+  }
+  counts.await = counts.await_confirm + counts.await_source + counts.await_exist
+  return counts
+})
+const totalAllTasks = computed(() => statusCounts.value.all)
+const totalPages = computed(() => Math.max(1, Math.ceil((filteredTotal.value || 0) / PAGE_SIZE)))
+
 const selectedCount = computed(() => selectedIds.value.size)
 const allSelected = computed(() => tasks.value.length > 0 && tasks.value.every(t => selectedIds.value.has(t.id)))
 const someSelected = computed(() => selectedCount.value > 0)
-const pausableCount = computed(() => tasks.value.filter(canResume).length)
-const activeCount = computed(() => tasks.value.filter(canPause).length)
+const pausableCount = computed(() => statusCounts.value.paused)
+const activeCount = computed(() => statusCounts.value.downloading + statusCounts.value.waiting)
 const selectedTasks = computed(() => tasks.value.filter(t => selectedIds.value.has(t.id)))
 const selectedPausableCount = computed(() => selectedTasks.value.filter(canResume).length)
 const selectedActiveCount = computed(() => selectedTasks.value.filter(canPause).length)
 const selectedDeletableCount = computed(() => selectedTasks.value.filter(t => t.file_path).length)
 const selectedRetryableCount = computed(() => selectedTasks.value.filter(canRetry).length)
-const failedCount = computed(() => tasks.value.filter(t => t.status === 'error').length)
-const previewFailCount = computed(() => tasks.value.filter(isPreviewFail).length)
+const failedCount = computed(() => statusCounts.value.error)
+const previewFailCount = computed(() => statusCounts.value.preview)
 const statusFilter = ref('all')
 const statusFilterOptions = [
   { value: 'all', label: '全部' },
@@ -471,6 +543,7 @@ const statusFilterOptions = [
   { value: 'completed', label: '已完成' },
 ]
 const filteredTasks = computed(() => {
+  // 后端已按 statusFilter 过滤分页；此处兜底处理 WS 实时状态变更后的当页筛选一致性
   const list = tasks.value
   const f = statusFilter.value
   if (f === 'all') return list
@@ -799,15 +872,64 @@ function toggleBatchMode() {
   if (!batchMode.value) selectedIds.value = new Set()
 }
 
-async function loadList() {
+let loadListSeq = 0
+
+async function loadList(targetPage = currentPage.value) {
+  const seq = ++loadListSeq
+  loadingList.value = true
   try {
-    tasks.value = (await api.download.list()).map(normalizeDownloadTask)
+    const safePage = Math.max(1, Number(targetPage) || 1)
+    const res = await api.download.list({
+      page: safePage,
+      limit: PAGE_SIZE,
+      status: statusFilter.value,
+      slim: 1,
+    })
+    if (seq !== loadListSeq) return
+    if (Array.isArray(res)) {
+      tasks.value = res.map(normalizeDownloadTask)
+      filteredTotal.value = tasks.value.length
+      currentPage.value = 1
+      serverCounts.value = null
+    } else {
+      const items = Array.isArray(res?.items) ? res.items : []
+      const total = Number(res?.total) || 0
+      if (!items.length && safePage > 1 && total > 0) {
+        const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE))
+        currentPage.value = lastPage
+        loadingList.value = false
+        return loadList(lastPage)
+      }
+      tasks.value = items.map(normalizeDownloadTask)
+      filteredTotal.value = total
+      currentPage.value = Number(res?.page) || safePage
+      if (res?.counts && typeof res.counts === 'object') {
+        serverCounts.value = res.counts
+      }
+    }
     const valid = new Set(tasks.value.map(t => t.id))
     selectedIds.value = new Set([...selectedIds.value].filter(id => valid.has(id)))
   } catch {}
+  finally {
+    if (seq === loadListSeq) loadingList.value = false
+  }
 }
 
-function countByStatus(s) { return tasks.value.filter(t => t.status === s).length }
+function selectStatusFilter(nextStatus) {
+  if (statusFilter.value === nextStatus) return
+  statusFilter.value = nextStatus
+  currentPage.value = 1
+  selectedIds.value = new Set()
+  loadList(1)
+}
+
+function goPage(nextPage) {
+  const clamped = Math.min(totalPages.value, Math.max(1, Number(nextPage) || 1))
+  if (clamped === currentPage.value) return
+  currentPage.value = clamped
+  selectedIds.value = new Set()
+  loadList(clamped)
+}
 
 function formatTaskError(task) {
   const exist = task.meta?.existFileOffer
@@ -935,12 +1057,27 @@ async function resumeAll() {
   }
 }
 
+async function collectFailedTasksByStatus(status) {
+  const collected = []
+  let page = 1
+  for (;;) {
+    const res = await api.download.list({ page, limit: 200, status, slim: 1 })
+    const items = Array.isArray(res) ? res : (res?.items || [])
+    for (const item of items) {
+      if (item?.id) collected.push(item)
+    }
+    if (Array.isArray(res) || !res?.hasMore || page >= 50) break
+    page += 1
+  }
+  return collected
+}
+
 async function retryAllFailed() {
-  const failed = tasks.value.filter(t => t.status === 'error')
-  if (!failed.length || retryingFailed.value) return
+  if (!failedCount.value || retryingFailed.value) return
   retryingFailed.value = true
   let ok = 0
   try {
+    const failed = await collectFailedTasksByStatus('error')
     for (const task of failed) {
       try {
         await api.download.resume(task.id)
@@ -955,11 +1092,11 @@ async function retryAllFailed() {
 }
 
 async function retryPreviewFails() {
-  const failed = tasks.value.filter(isPreviewFail)
-  if (!failed.length || retryingFailed.value) return
+  if (!previewFailCount.value || retryingFailed.value) return
   retryingFailed.value = true
   let ok = 0
   try {
+    const failed = await collectFailedTasksByStatus('preview')
     for (const task of failed) {
       try {
         await api.download.resume(task.id)
@@ -1121,10 +1258,10 @@ async function dismiss(id) {
 }
 
 async function dismissAll() {
-  if (!tasks.value.length) return
+  if (!totalAllTasks.value) return
   const ok = await appConfirm({
     title: '清理全部列表',
-    message: `确定将 ${tasks.value.length} 个任务移出列表吗？`,
+    message: `确定将 ${totalAllTasks.value} 个任务移出列表吗？`,
     hint: '已下载的文件不会删除。',
     confirmText: '移出列表',
   })
@@ -1132,6 +1269,12 @@ async function dismissAll() {
   try {
     const res = await api.download.dismissAll()
     tasks.value = []
+    filteredTotal.value = 0
+    currentPage.value = 1
+    serverCounts.value = {
+      all: 0, completed: 0, downloading: 0, waiting: 0, paused: 0,
+      error: 0, preview: 0, await_confirm: 0, await_source: 0, await_exist: 0, await: 0,
+    }
     selectedIds.value = new Set()
     showToast(`已清理 ${res.count || 0} 项（文件保留）`, 'success')
   } catch (e) {
@@ -1532,6 +1675,19 @@ function onPacedJobCancelled(job) {
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
 .empty { text-align: center; padding: 60px 0; color: var(--text-muted); font-size: 14px; }
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 6px 0;
+}
+.pagination-info {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
 
 .toast {
   position: fixed;

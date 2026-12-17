@@ -102,6 +102,7 @@
   "name": "在线音源",
   "version": "1.0.0",
   "description": "搜索、发现、取链试听、网络下载与音源管理（第三方功能包，非柠檬官方宣发）",
+  "homepage": "https://example.com/my-plugin",
   "engines": { "lemonPlugin": 1 },
   "main": "index.js",
   "permissions": [
@@ -134,6 +135,7 @@
 | `name` | 是 | 展示名 |
 | `version` | 是 | 插件自身 semver 字符串 |
 | `description` | 否 | 简介 |
+| `homepage` | 否 | 插件主页 / 文档 / 仓库链接；**有值时必须是 `http://` 或 `https://` URL**，非法则拒绝加载；商店页会显示「访问插件首页」 |
 | `engines.lemonPlugin` | 是 | 必须为 `1`（与当前核心一致） |
 | `main` | 是 | 相对包根的入口模块（ESM） |
 | `access` | 否 | 插件默认访问范围：`"admin"`（仅管理员）或 `"all"`（全员可用，缺省默认 `"all"`）；非法值将被宿主拒绝加载 |

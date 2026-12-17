@@ -6,7 +6,7 @@
   //   capabilities                      — 可选，能力标签
   //   badge                             — 可选，商店角标文案
   //   zipUrl                            — 必填，插件 zip 直链
-  //   homepage                          — 可选
+  //   homepage                          — 可选；插件主页 http(s)，商店显示「访问插件首页」
   "version": 1,
   "updatedAt": "2026-12-13",
   "plugins": [

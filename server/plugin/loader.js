@@ -100,7 +100,27 @@ function wrapPluginLoadError(err) {
 }
 
 /**
- * @returns {{ id: string, name: string, version: string, description: string, main: string, permissions: string[], contributes: { capabilities: string[] }, engines: object }}
+ * 可选 `homepage`：有值时必须是 http(s) URL；空则省略。
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizePluginHomepage(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  let u
+  try {
+    u = new URL(s)
+  } catch {
+    throw Object.assign(new Error('清单 homepage 必须是合法的 http(s) URL'), { code: 'MANIFEST_INVALID' })
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw Object.assign(new Error('清单 homepage 仅支持 http/https'), { code: 'MANIFEST_INVALID' })
+  }
+  return u.toString()
+}
+
+/**
+ * @returns {{ id: string, name: string, version: string, description: string, homepage: string, main: string, permissions: string[], contributes: { capabilities: string[] }, engines: object }}
  */
 export function readPluginManifest(pluginDir) {
   const manifestPath = path.join(pluginDir, 'lemon-plugin.json')
@@ -137,11 +157,13 @@ export function readPluginManifest(pluginDir) {
     throw Object.assign(new Error('清单未声明 contributes.capabilities'), { code: 'MANIFEST_INVALID' })
   }
   const access = parseManifestAccess(raw.access)
+  const homepage = normalizePluginHomepage(raw.homepage)
   return {
     id,
     name,
     version,
     description: String(raw.description || ''),
+    homepage,
     main,
     access,
     permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String) : [],

@@ -22,6 +22,8 @@ let prefs = {
 
 /** @type {Map<string, string>} key -> objectURL */
 const liveObjectUrls = new Map()
+const scheduledStores = new Map()
+let activeStoreJob = null
 
 export function setPlayAudioCachePrefs({ enabled, maxBytes } = {}) {
   if (typeof enabled === 'boolean') prefs.enabled = enabled
@@ -74,6 +76,16 @@ function cacheRequestForKey(key) {
 
 export function buildPlayAudioCacheKey(item, source, quality) {
   return playUrlCacheKey(item, source, quality || '128k')
+}
+
+/** Stop delayed or active whole-file fetches when the current track changes. */
+export function cancelScheduledPlayAudioStores() {
+  for (const job of scheduledStores.values()) {
+    if (job.timer) clearTimeout(job.timer)
+    try { job.controller.abort() } catch {}
+  }
+  scheduledStores.clear()
+  activeStoreJob = null
 }
 
 function revokeLiveUrl(key) {
@@ -143,13 +155,31 @@ export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
   // blob/data 已经是本地；勿再存
   if (/^(blob:|data:)/i.test(rawUrl)) return
   // 避免并发重复写入同一键
-  if (scheduleStorePlayAudio._inflight?.has(key)) return
-  if (!scheduleStorePlayAudio._inflight) scheduleStorePlayAudio._inflight = new Set()
-  scheduleStorePlayAudio._inflight.add(key)
+  if (scheduledStores.has(key)) return
+  const job = { timer: 0, controller: new AbortController() }
+  scheduledStores.set(key, job)
+
+  const finish = () => {
+    if (scheduledStores.get(key) === job) scheduledStores.delete(key)
+    if (activeStoreJob === job) activeStoreJob = null
+  }
 
   const run = async () => {
+    job.timer = 0
+    if (scheduledStores.get(key) !== job || job.controller.signal.aborted) return finish()
+    try {
+      if (typeof opts.shouldStore === 'function' && !opts.shouldStore()) return finish()
+    } catch {
+      return finish()
+    }
+    if (activeStoreJob && activeStoreJob !== job) {
+      job.timer = setTimeout(run, 15000)
+      return
+    }
+    activeStoreJob = job
     try {
       const cache = await caches.open(CACHE_NAME)
+      if (job.controller.signal.aborted) return
       const exists = await cache.match(cacheRequestForKey(key))
       if (exists?.ok) {
         const index = readIndex()
@@ -163,11 +193,13 @@ export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
       const res = await fetch(rawUrl, {
         credentials: 'include',
         cache: 'no-store',
+        signal: job.controller.signal,
       })
       if (!res.ok) return
       const len = Number(res.headers.get('content-length') || 0)
       if (len > MAX_SINGLE_BYTES) return
       const buf = await res.arrayBuffer()
+      if (job.controller.signal.aborted) return
       if (!buf?.byteLength || buf.byteLength > MAX_SINGLE_BYTES) return
 
       const index = readIndex()
@@ -184,6 +216,7 @@ export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
           'X-Lemon-Audio-Quality': String(quality || ''),
         },
       })
+      if (job.controller.signal.aborted) return
       await cache.put(cacheRequestForKey(key), body)
 
       index.entries = index.entries.filter((e) => e.key !== key)
@@ -198,14 +231,14 @@ export function scheduleStorePlayAudio(item, source, quality, url, opts = {}) {
     } catch {
       // 忽略：隐私模式 / 配额 / 网络
     } finally {
-      scheduleStorePlayAudio._inflight.delete(key)
+      finish()
     }
   }
 
   // 错峰：本地稍等即可；网络代理流再拉一份会翻倍占带宽，默认延后到接近听完
   const delayRaw = Number(opts?.delayMs)
   const delayMs = Number.isFinite(delayRaw) && delayRaw >= 0 ? delayRaw : 2500
-  setTimeout(run, delayMs)
+  job.timer = setTimeout(run, delayMs)
 }
 
 export async function getPlayAudioCacheStats() {
@@ -220,6 +253,7 @@ export async function getPlayAudioCacheStats() {
 }
 
 export async function clearPlayAudioCache() {
+  cancelScheduledPlayAudioStores()
   for (const key of [...liveObjectUrls.keys()]) revokeLiveUrl(key)
   try {
     if (canUseCacheApi()) await caches.delete(CACHE_NAME)

@@ -36,40 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.21": {
-          "changelog": "本版重点；**插件商店**：侧栏独立入口；官方预置播客 / 电台可一键启用；支持在线目录与本地导入 zip；**在线媒体能力插件化**：搜索 / 发现 / 取链等迁入 `community.online-sources`（导入后启用）；歌词 / 封面 / 标签补全仍走脚本沙箱，无该包亦可补全；**在线目录**：本机已安装的条目不再重复展示（有新版本时仍会显示「可更新」）；**修复**：直开后端或跳转 `/login` 时出现 `Cannot GET /login`（SPA 回退误排除登录页）；未构建前端时给出明确提示；签名版可在关于页使用「立即更新」静默覆盖安装；若失败请到应用中心手动安装本 FPK。本 Release 仅在私有仓发布。",
-          "updated_at": "2026-12-04T22:43:24+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.21/lemon-music-1.2.21-x86.fpk",
-              "sha256": "c35f0ad58b1ef494f8e52eef79bf9df1bae9634751c4e4bf9d1aea786fe1b99b",
-              "size": 7048656
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.21/lemon-music-1.2.21-arm.fpk",
-              "sha256": "341ab2277974c57439280ee66389c04a2c563d175a2269c7b5faa5a66f556bb3",
-              "size": 7048657
-            }
-          }
-        },
-        "1.2.22": {
-          "changelog": "本版重点；**关于页**：仓库链接改为公开仓 `jia070310/lemon-music`；关闭版本检测与应用内 / 后台静默更新（`LEMON_ALLOW_INAPP_UPDATE` 默认关闭）；**介绍站**：文案去音源宣发，能力展示对齐本地库 / 播放 / 播客 / 电台；Pages 改由公开仓部署；**插件商店**：在线目录隐藏本机已装条目（有新版本时仍显示可更新）；签名版若曾开启应用内更新，本版默认关闭；请到应用中心手动安装本 FPK。本 Release 仅在私有仓发布。",
-          "updated_at": "2026-12-04T23:08:32+08:00",
-          "os_min_version": "1.1.8",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.22/lemon-music-1.2.22-x86.fpk",
-              "sha256": "2e67e0a71d1f0971e8da697bfa94909d5892fbf6808725c55b51f88e2fe30304",
-              "size": 7046159
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.22/lemon-music-1.2.22-arm.fpk",
-              "sha256": "97ddb139be14b11cbb52a56dc017920deed4ac45a77cb55b0cb8789cf8644f93",
-              "size": 7046162
-            }
-          }
-        },
         "1.2.23": {
           "changelog": "飞牛上架适配；以包用户运行（不再 root）；桌面入口接入统一网关 `/app/lemon-music`；默认只监听本机 `127.0.0.1`；设置中可开启「局域网端口访问」供 Subsonic / Amcfy 等；其它；Subsonic 元数据深链相关能力与设置页说明完善",
           "updated_at": "2026-12-05T23:08:08+08:00",
@@ -237,6 +203,40 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.36/lemon-music-1.2.36-arm.fpk",
               "sha256": "4429041e1ce56fc41198aa168e2a3ff18ae319aca77cb78aa183290a5a588288",
               "size": 7300893
+            }
+          }
+        },
+        "1.2.37": {
+          "changelog": "本版重点；试听改为单一音质设置；「弱网自动转码」在弱网/远程访问时转约 128k AAC；本地曲库进专辑页只显示本库曲目；带音源进入才拉网络整专（标题区分本地/网络专辑）；强化后台续播与短暂失效恢复；取链瞬时失败自动重试；播放 URL / 音频缓存按音源脚本区分，切歌取消未完成预缓存；本地曲卡顿可在开启弱网自动转码时自动改流畅转码重试",
+          "updated_at": "2026-12-17T01:39:57+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.37/lemon-music-1.2.37-x86.fpk",
+              "sha256": "204c585ae252ca884377bbb1c12d1e6d3b3a888fbaa9ffe674f633c29184d934",
+              "size": 7341444
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.37/lemon-music-1.2.37-arm.fpk",
+              "sha256": "cc3cf6264b12a4b7742edb22a7804fd858da2fbdcf82910979403ef9af31520b",
+              "size": 7341449
+            }
+          }
+        },
+        "1.2.38": {
+          "changelog": "本版重点；大曲库（10 万+）性能：目录范围改主键 B-Tree 扫描，消灭 match-online / 聚合全表扫描；在线匹配改进程内索引 + 响应缓存；搜索页切平台防抖与请求中止，减轻主线程卡死；下载页新增 summary / 分页 slim 列表与索引；启动与角标不再反复全量拉任务；文件管理 / 标签扫描优先走库索引分页，磁盘回退异步分片；伪 FLAC 扫描让出事件循环；路径安全：realpath / 环形 symlink 护栏；插件 bootstrap 恢复管理员 fail-closed",
+          "updated_at": "2026-12-17T02:17:01+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.38/lemon-music-1.2.38-x86.fpk",
+              "sha256": "9d1fb605b026496647120cfc0d3bce4ffc8f3be5677310bfba22c9da47b26ffa",
+              "size": 7367422
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.38/lemon-music-1.2.38-arm.fpk",
+              "sha256": "9eb971ef8ded965787a067d526c3db0c1b36b009c3e6786afbbaf2de46e1657b",
+              "size": 7367344
             }
           }
         }

@@ -36,6 +36,27 @@ export function syncDownloadBadgeFromList(list) {
   syncCount()
 }
 
+export function syncDownloadBadgeFromSummary(summary) {
+  activeIds.clear()
+  const activeTasks = Array.isArray(summary?.activeTasks) ? summary.activeTasks : []
+  for (const t of activeTasks) {
+    if (t?.id && ACTIVE_STATUSES.has(String(t?.status || ''))) {
+      activeIds.add(String(t.id))
+    }
+  }
+  const reportedCount = Number(summary?.activeCount)
+  if (Number.isFinite(reportedCount) && reportedCount > activeIds.size) {
+    activeDownloadCount.value = reportedCount
+    return
+  }
+  syncCount()
+}
+
+export function resetDownloadBadge() {
+  activeIds.clear()
+  syncCount()
+}
+
 export function applyDownloadStatusEvent(d) {
   if (!d?.id) return
   setActive(d.id, ACTIVE_STATUSES.has(String(d.status || '')))
@@ -67,8 +88,8 @@ export function applyDownloadProgressEvent(d) {
 
 export async function refreshDownloadBadge() {
   try {
-    const list = await api.download.list()
-    syncDownloadBadgeFromList(list)
+    const summary = await api.download.summary()
+    syncDownloadBadgeFromSummary(summary)
   } catch {
     // 静默失败，保持现有计数
   }
@@ -77,10 +98,10 @@ export async function refreshDownloadBadge() {
 let unsubs = []
 let inited = false
 
-export function initDownloadBadge() {
+export function initDownloadBadge({ skipInitialFetch = false } = {}) {
   if (inited) return
   inited = true
-  refreshDownloadBadge()
+  if (!skipInitialFetch) refreshDownloadBadge()
   unsubs = [
     onWS('download:status', applyDownloadStatusEvent),
     onWS('download:removed', applyDownloadRemovedEvent),

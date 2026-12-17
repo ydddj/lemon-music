@@ -514,6 +514,7 @@ import {
   peekPlaybackTime,
   applyManualLyrics,
 } from '../stores/player.js'
+import { findActiveLyricIndex } from '../utils/lrc.js'
 import { cleanText, formatArtists } from '../utils/text.js'
 import { resolveActiveWordIndex, getLyricLineEndTime, getWordFillProgress } from '../utils/lrc.js'
 import {
@@ -681,15 +682,7 @@ const liveLyricIdx = computed(() => {
   if (!lines.length) return -1
   const t = Number(lyricClock.value)
   if (!Number.isFinite(t)) return activeLyricIdx.value
-  if (lines.every((line) => line.time === 0)) return -1
-  let idx = -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (t >= lines[i].time) {
-      idx = i
-      break
-    }
-  }
-  return idx
+  return findActiveLyricIndex(lines, t)
 })
 
 const displayActiveLyricIdx = computed(() => (

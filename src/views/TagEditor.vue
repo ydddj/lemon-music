@@ -210,7 +210,7 @@
           </div>
           <div class="file-toolbar-meta">
             <span class="file-count">
-              {{ displayedFiles.length }} / {{ files.length }}
+              {{ displayedFiles.length }} / {{ files.length }}<template v-if="scanTotal > files.length"> (共 {{ scanTotal }})</template>
               <template v-if="missingFilesCount"> · 缺失 {{ missingFilesCount }}</template>
             </span>
             <AppSelect
@@ -438,6 +438,17 @@
               </button>
             </div>
           </div>
+        </div>
+        <div v-if="scanHasMore && browseMode === 'dir'" class="scan-load-more">
+          <span class="scan-load-more-info">已加载 {{ files.length }} / {{ scanTotal }} 首</span>
+          <button
+            type="button"
+            class="btn-ghost btn-sm"
+            :disabled="loadingMoreScan || scanning"
+            @click="loadMoreScanFiles"
+          >
+            {{ loadingMoreScan ? '加载中…' : `加载更多 (${Math.min(TAG_SCAN_PAGE_SIZE, scanTotal - files.length)})` }}
+          </button>
         </div>
         </template>
         <div v-else-if="scanning" class="empty">{{ browseMode === 'artist' ? '正在加载歌手歌曲...' : '正在加载文件夹...' }}</div>
@@ -1417,13 +1428,28 @@ async function selectArtist(artist) {
   }
 }
 
+const TAG_SCAN_PAGE_SIZE = 200
+const scanPage = ref(1)
+const scanTotal = ref(0)
+const scanHasMore = ref(false)
+const scanRecursive = ref(true)
+const loadingMoreScan = ref(false)
+
+function resetScanPagination(total = 0) {
+  scanPage.value = 1
+  scanTotal.value = Number(total) || 0
+  scanHasMore.value = false
+  loadingMoreScan.value = false
+}
+
 function mapListedFiles(list) {
   return (list || []).map(f => ({
     ...f,
     _selected: false,
     _modified: false,
     _metaLoaded: Boolean(
-      f.album || f.genre || f.year || f.comment
+      f._fromIndex
+      || f.album || f.genre || f.year || f.comment
       || (f.title && f.title !== f.parsedTitle)
       || (f.artist && f.artist !== f.parsedArtist),
     ),
@@ -1641,7 +1667,7 @@ async function loadDirs() {
   } catch {}
 }
 
-/** 默认展开一级根目录及其二级子目录（三级及更深保持折叠） */
+/** 默认仅展开根目录第 1 层（子目录按需懒加载，避免大曲库首屏并发扫成百上千个二级目录） */
 async function initTreeExpansion() {
   if (!dirs.value.length) return
   treeCache.value = {}
@@ -1649,6 +1675,7 @@ async function initTreeExpansion() {
     dirs.value,
     getTreeEntry,
     ensureTreeChildren,
+    1,
   )
 }
 
@@ -1660,7 +1687,7 @@ async function ensureTreeChildren(dirPath) {
     [dirPath]: { ...cached, loading: true },
   }
   try {
-    const res = await api.tag.listDir(dirPath)
+    const res = await api.tag.listDir(dirPath, { dirsOnly: true })
     const data = res.data || {}
     treeCache.value = {
       ...treeCache.value,
@@ -1700,16 +1727,18 @@ async function selectFolder(dir) {
   activeDir.value = dir
   scanning.value = true
   files.value = []
+  resetScanPagination(0)
+  scanRecursive.value = true
   editingFile.value = null
   editForm.value = null
   tagCheckResult.value = null
   selectAll.value = false
 
   try {
-    // 并行：补齐树节点子目录 + 递归列出全部音频
+    // 并行：仅补齐树节点子目录（dirsOnly）+ 分页读取音频（优先走 library_index 索引）
     const [listRes, scanRes] = await Promise.all([
-      api.tag.listDir(dir).catch(() => null),
-      api.tag.scan(dir, { recursive: true }),
+      api.tag.listDir(dir, { dirsOnly: true }).catch(() => null),
+      api.tag.scan(dir, { recursive: true, page: 1, limit: TAG_SCAN_PAGE_SIZE }),
     ])
     if (token !== metaLoadToken.value) return
 
@@ -1725,23 +1754,67 @@ async function selectFolder(dir) {
       }
     }
 
-    files.value = mapListedFiles(scanRes?.data)
+    const mapped = mapListedFiles(scanRes?.data)
+    files.value = mapped
+    scanPage.value = Number(scanRes?.page) || 1
+    scanTotal.value = Number(scanRes?.total) || mapped.length
+    scanHasMore.value = Boolean(scanRes?.hasMore)
+
     if (!files.value.length) {
       showToast(scanRes?.tip || '未发现音频文件', 'info')
       saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
       return
     }
     const needTextMeta = files.value.filter(f => !f._metaLoaded)
-    const toastText = needTextMeta.length
-      ? `已递归发现 ${files.value.length} 个文件，正在读取标签...`
-      : `已加载 ${files.value.length} 个文件，正在同步封面/歌词状态...`
-    showToast(toastText, 'info')
-    saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
-    loadMetaInBatches(token)
+    if (needTextMeta.length) {
+      const totalSuffix = scanTotal.value > files.value.length ? `（共 ${scanTotal.value} 个）` : ''
+      showToast(`已加载 ${files.value.length} 个文件${totalSuffix}，正在读取标签...`, 'info')
+      saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
+      loadMetaInBatches(token, needTextMeta)
+    } else {
+      const totalSuffix = scanTotal.value > files.value.length ? ` / 共 ${scanTotal.value} 首` : ''
+      showToast(`已从索引加载 ${files.value.length} 首${totalSuffix}`, 'success')
+      handleMatchPatchesSync()
+      saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
+    }
   } catch (e) {
     showToast(e.message, 'error')
   } finally {
     if (token === metaLoadToken.value) scanning.value = false
+  }
+}
+
+async function loadMoreScanFiles() {
+  if (!activeDir.value || loadingMoreScan.value || scanning.value || !scanHasMore.value) return
+  const token = metaLoadToken.value
+  loadingMoreScan.value = true
+  try {
+    const nextPage = scanPage.value + 1
+    const scanRes = await api.tag.scan(activeDir.value, {
+      recursive: scanRecursive.value,
+      page: nextPage,
+      limit: TAG_SCAN_PAGE_SIZE,
+    })
+    if (token !== metaLoadToken.value) return
+    const existing = new Set(files.value.map(f => f.filePath))
+    const incoming = mapListedFiles(scanRes?.data).filter(f => !existing.has(f.filePath))
+    if (incoming.length) {
+      files.value = [...files.value, ...incoming]
+    }
+    scanPage.value = Number(scanRes?.page) || nextPage
+    scanTotal.value = Number(scanRes?.total) || files.value.length
+    scanHasMore.value = Boolean(scanRes?.hasMore)
+    const needTextMeta = incoming.filter(f => !f._metaLoaded)
+    if (needTextMeta.length) {
+      loadMetaInBatches(token, needTextMeta)
+    } else {
+      handleMatchPatchesSync()
+    }
+    saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
+  } catch (e) {
+    showToast(e.message || '加载更多失败', 'error')
+  } finally {
+    loadingMoreScan.value = false
   }
 }
 
@@ -1753,6 +1826,8 @@ async function scanCurrentLevelOnly() {
   const token = metaLoadToken.value
   scanning.value = true
   files.value = []
+  resetScanPagination(0)
+  scanRecursive.value = false
   editingFile.value = null
   editForm.value = null
   tagCheckResult.value = null
@@ -1773,6 +1848,8 @@ async function scanCurrentLevelOnly() {
     }
 
     files.value = mapListedFiles(data.files)
+    scanTotal.value = files.value.length
+    scanHasMore.value = false
     if (!files.value.length) {
       const subCount = (data.dirs || []).length
       showToast(subCount
@@ -1783,9 +1860,16 @@ async function scanCurrentLevelOnly() {
       saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
       return
     }
-    showToast(`已加载当前层 ${files.value.length} 个文件，正在读取标签...`, 'info')
-    saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
-    loadMetaInBatches(token)
+    const needTextMeta = files.value.filter(f => !f._metaLoaded)
+    if (needTextMeta.length) {
+      showToast(`已加载当前层 ${files.value.length} 个文件，正在读取标签...`, 'info')
+      saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
+      loadMetaInBatches(token, needTextMeta)
+    } else {
+      showToast(`已加载当前层 ${files.value.length} 个文件`, 'success')
+      handleMatchPatchesSync()
+      saveTagEditorSession({ mode: browseMode.value, activeDir: activeDir.value, activeArtist: activeArtist.value, files: files.value })
+    }
   } catch (e) {
     showToast(e.message, 'error')
   } finally {
@@ -1832,24 +1916,26 @@ function applyMetaRow(file, item) {
   return true
 }
 
-async function loadMetaInBatches(token) {
-  if (!files.value.length) return
+async function loadMetaInBatches(token, targetList = null) {
+  const targets = Array.isArray(targetList) ? targetList : files.value
+  if (!targets.length) return
 
   loadingMeta.value = true
-  metaProgress.value = { done: 0, total: files.value.length }
+  metaProgress.value = { done: 0, total: targets.length }
   const batchSize = 8
+  const byPath = new Map(files.value.map(f => [f.filePath, f]))
 
-  for (let i = 0; i < files.value.length; i += batchSize) {
+  for (let i = 0; i < targets.length; i += batchSize) {
     if (token !== metaLoadToken.value) {
       loadingMeta.value = false
       return
     }
 
-    const batch = files.value.slice(i, i + batchSize).map(f => f.filePath)
+    const batch = targets.slice(i, i + batchSize).map(f => f.filePath)
     try {
       const res = await api.tag.readBatch(batch, true)
       for (const item of res.data || []) {
-        const file = files.value.find(f => f.filePath === item.filePath)
+        const file = byPath.get(item.filePath)
         if (!file) continue
         if (!item.ok) {
           console.warn('[tag] read-batch failed:', item.filePath, item.error)
@@ -1861,11 +1947,11 @@ async function loadMetaInBatches(token) {
       showToast(`部分标签读取失败：${e.message}`, 'error')
     }
 
-    metaProgress.value.done = Math.min(i + batchSize, files.value.length)
+    metaProgress.value.done = Math.min(i + batchSize, targets.length)
     syncFilesFromMatchPatches(files.value)
   }
 
-  const failed = files.value.filter(f => !f._metaLoaded)
+  const failed = targets.filter(f => !f._metaLoaded)
   if (failed.length && token === metaLoadToken.value) {
     for (let i = 0; i < failed.length; i += 4) {
       if (token !== metaLoadToken.value) {
@@ -1876,7 +1962,7 @@ async function loadMetaInBatches(token) {
       try {
         const res = await api.tag.readBatch(batch, true)
         for (const item of res.data || []) {
-          const file = files.value.find(f => f.filePath === item.filePath)
+          const file = byPath.get(item.filePath)
           applyMetaRow(file, item)
         }
       } catch {}
@@ -5008,6 +5094,18 @@ tr.playing .play-btn,
     right: 12px;
     bottom: calc(var(--player-height) + var(--mobile-nav-height) + 16px);
   }
+}
+
+.scan-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 12px 0 4px;
+}
+.scan-load-more-info {
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 @media (max-width: 768px) and (max-height: 640px) {

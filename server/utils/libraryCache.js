@@ -14,8 +14,115 @@ import { INITIAL_LETTERS, getPinyinInitial, isValidInitial } from '../shared/pin
 
 let tableReady = false
 let columnsReady = false
-/** @type {{ revision: number, dirsKey: string, tracks: any[], at?: number } | null} */
+/** @type {{ revision: number, mutationSeq: number, db: any, dirsKey: string, tracks: any[], at?: number } | null} */
 let allTracksMemo = null
+/** 本地写入版本号：确保不经 bumpLibraryIndexRevision 的直接写库也能即时失效派生缓存 */
+let localMutationSeq = 0
+/**
+ * 进程内轻量在线匹配查找索引（随 revision/localMutationSeq/db 自动失效）
+ * @type {{ db: any, versionKey: string, byFileBase: Map<string, number[]>, byNormTitle: Map<string, number[]>, paths: string[], titles: string[], artists: string[] } | null}
+ */
+let matchLookupCache = null
+const AGG_CACHE_MAX_DIRS = 8
+const ALBUMS_FILTERED_CACHE_MAX = 32
+const artistsAggCache = new Map()
+const albumsAggCache = new Map()
+const genresAggCache = new Map()
+const tagDirCountCache = new Map()
+
+let lastCheckedDb = null
+let lastCheckedTotalChanges = -1
+let lastCheckedDataVersion = -1
+let lastCheckedMutationSeq = -1
+let lastCheckedRevision = -1
+let lastLibraryFingerprint = ''
+
+/**
+ * 极轻量两级库新鲜度签名：
+ * 1) Fast path：db、revision、localMutationSeq、total_changes()、data_version 均未变 -> O(1) 返回缓存指纹；
+ * 2) 当其他表（如 download_tasks/sessions）写入导致 total_changes() 变化时，仅查一次
+ *    (COUNT(*), MAX(rowid), MAX(mtime)) 校验 library_index 是否真有变更：无变更则继续复用全部曲库缓存，
+ *    若有原始 SQL 直接写入 library_index 则立即变更指纹使缓存自动失效。
+ */
+export function getLibraryCacheVersionKey(dbOverride = null) {
+  const rev = getLibraryIndexRevision()
+  const db = dbOverride || getDB()
+  if (!db) return `${rev}:${localMutationSeq}:none`
+  let tc = 0
+  let dv = 0
+  try {
+    tc = Number(db.prepare('SELECT total_changes() AS tc').get()?.tc) || 0
+    dv = Number(db.pragma('data_version', { simple: true })) || 0
+  } catch {
+    return `${rev}:${localMutationSeq}`
+  }
+  if (
+    db === lastCheckedDb
+    && rev === lastCheckedRevision
+    && localMutationSeq === lastCheckedMutationSeq
+    && tc === lastCheckedTotalChanges
+    && dv === lastCheckedDataVersion
+    && lastLibraryFingerprint
+  ) {
+    return lastLibraryFingerprint
+  }
+  let sig = '0:0:0'
+  try {
+    const row = db.prepare(`
+      SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS r, COALESCE(MAX(mtime), 0) AS m
+      FROM library_index
+    `).get()
+    sig = `${Number(row?.c) || 0}:${Number(row?.r) || 0}:${Number(row?.m) || 0}`
+  } catch {
+    sig = `${tc}:${dv}`
+  }
+  lastCheckedDb = db
+  lastCheckedRevision = rev
+  lastCheckedMutationSeq = localMutationSeq
+  lastCheckedTotalChanges = tc
+  lastCheckedDataVersion = dv
+  // 纳入 PRAGMA data_version：确保外部连接原位 UPDATE（不改变 COUNT/MAX(rowid)/MAX(mtime)）时缓存必然失效；
+  // 同一连接内写其他表时 data_version 与 sig 均不变，仍可复用 10 万行曲库缓存。
+  lastLibraryFingerprint = `${rev}:${localMutationSeq}:${dv}:${sig}`
+  return lastLibraryFingerprint
+}
+
+function invalidateDerivedLibraryCaches({ bumpSeq = true } = {}) {
+  allTracksMemo = null
+  matchLookupCache = null
+  if (artistsAggCache.size) artistsAggCache.clear()
+  if (albumsAggCache.size) albumsAggCache.clear()
+  if (genresAggCache.size) genresAggCache.clear()
+  if (tagDirCountCache.size) tagDirCountCache.clear()
+  lastLibraryFingerprint = ''
+  if (bumpSeq) localMutationSeq += 1
+}
+
+function setBoundedMapEntry(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+/**
+ * 计算严格大于所有以 prefix 为前缀字符串的字典序最小上界（供 SQLite B-Tree 范围索引使用）。
+ * 从末尾向前寻找第一个码元 < 0xFFFF 的字符进位；若整个前缀全为 0xFFFF（无上界）返回 null。
+ */
+export function prefixUpperBound(prefix) {
+  const s = String(prefix || '')
+  if (!s) return ''
+  for (let i = s.length - 1; i >= 0; i -= 1) {
+    const code = s.charCodeAt(i)
+    if (code < 0xffff) {
+      return s.slice(0, i) + String.fromCharCode(code + 1)
+    }
+  }
+  return null
+}
 /** 全量曲目物化缓存有效期（ms）：默认 60s，0 表示禁用常驻缓存（#61） */
 const ALLTRACKS_MEMO_MS = (() => {
   const v = Number(process.env.LEMON_ALLTRACKS_MEMO_MS)
@@ -241,13 +348,67 @@ function scheduleFileBaseBackfill(db) {
   setImmediate(tick)
 }
 
-function filterIndexedPathsByScope(rows, scope) {
+function normalizeIndexScope(rawRoots) {
+  if (rawRoots && typeof rawRoots === 'object' && !Array.isArray(rawRoots) && Array.isArray(rawRoots.roots)) {
+    return rawRoots
+  }
+  const normalized = []
+  const seen = new Set()
+  let allowAll = false
+  for (const item of (Array.isArray(rawRoots) ? rawRoots : [])) {
+    if (!item || typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    let resolved = ''
+    try {
+      const mapped = mapToContainerPath(trimmed) || trimmed
+      if (!mapped || !String(mapped).trim()) continue
+      resolved = path.resolve(mapped)
+    } catch {
+      continue
+    }
+    if (!resolved) continue
+    // 仅当明确配置为文件系统根目录（POSIX `/`）时才放行全路径，避免空/非法根 fail-open
+    if (process.platform !== 'win32' && resolved === path.parse(resolved).root) {
+      allowAll = true
+    }
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (seen.has(key)) continue
+    seen.add(key)
+    normalized.push(resolved)
+  }
+  return {
+    roots: normalized,
+    empty: normalized.length === 0,
+    allowAll,
+  }
+}
+
+function resolveIndexScope({ userId = null, roots = null } = {}) {
+  // 显式传入 roots 数组（含空数组 []）时严格按其生效，绝不回退全库
+  const raw = Array.isArray(roots)
+    ? roots
+    : (userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots())
+  return normalizeIndexScope(raw)
+}
+
+function isPathInIndexScope(fp, scopeOrArray) {
+  if (!fp) return false
+  const scope = normalizeIndexScope(scopeOrArray)
+  if (scope.empty) return false
+  if (scope.allowAll) return true
+  return isPathUnderMusicDirs(fp, scope.roots)
+}
+
+function filterIndexedPathsByScope(rows, scopeOrArray) {
+  const scope = normalizeIndexScope(scopeOrArray)
+  if (scope.empty) return []
   const found = []
   const seen = new Set()
   for (const row of rows) {
     const fp = normalizePathKey(row.file_path)
     if (!fp || seen.has(fp)) continue
-    if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
+    if (!isPathInIndexScope(fp, scope)) continue
     try {
       if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) continue
     } catch {
@@ -259,40 +420,240 @@ function filterIndexedPathsByScope(rows, scope) {
   return found
 }
 
-function resolveIndexScope({ userId = null, roots = null } = {}) {
-  if (Array.isArray(roots) && roots.length) return roots
-  return userId ? getUserAccessibleRoots(userId) : getAllMusicScanRoots()
-}
-
-function escapeSqlLike(value) {
-  return String(value || '').replace(/[\\%_]/g, '\\$&')
-}
-
-function buildScopeSqlFilter(scope = []) {
-  if (!Array.isArray(scope) || !scope.length) return { clause: '', params: [] }
-  const prefixes = []
-  const seen = new Set()
-  for (const rawRoot of scope) {
-    if (!rawRoot) continue
-    let resolved = ''
-    try {
-      resolved = path.resolve(mapToContainerPath(rawRoot) || rawRoot)
-    } catch {
-      continue
-    }
-    if (!resolved) continue
-    if (resolved === path.parse(resolved).root) {
-      return { clause: '', params: [] }
-    }
+export function buildScopeSqlFilter(scopeOrArray = []) {
+  const scope = normalizeIndexScope(scopeOrArray)
+  // fail-closed：空 scope / 无可规范化目录时生成恒假条件，严禁退化为空 WHERE 放行全库
+  if (scope.empty) return { clause: '1 = 0', params: [] }
+  if (scope.allowAll) return { clause: '', params: [] }
+  const clauses = []
+  const params = []
+  for (const resolved of scope.roots) {
     const prefix = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`
-    if (seen.has(prefix)) continue
-    seen.add(prefix)
-    prefixes.push(prefix)
+    const upper = prefixUpperBound(prefix)
+    if (upper === null) {
+      clauses.push('(file_path = ? OR file_path >= ?)')
+      params.push(resolved, prefix)
+    } else {
+      clauses.push('(file_path = ? OR (file_path >= ? AND file_path < ?))')
+      params.push(resolved, prefix, upper)
+    }
   }
-  if (!prefixes.length) return { clause: '', params: [] }
-  const clause = `(${prefixes.map(() => "file_path LIKE ? ESCAPE '\\'").join(' OR ')})`
-  const params = prefixes.map((p) => `${escapeSqlLike(p)}%`)
-  return { clause, params }
+  if (!clauses.length) return { clause: '1 = 0', params: [] }
+  return { clause: `(${clauses.join(' OR ')})`, params }
+}
+
+function pushBucketIndex(map, key, idx) {
+  if (!key) return
+  let bucket = map.get(key)
+  if (!bucket) {
+    bucket = [idx]
+    map.set(key, bucket)
+  } else if (bucket[bucket.length - 1] !== idx) {
+    bucket.push(idx)
+  }
+}
+
+/**
+ * 构建/复用按 libraryIndexRevision + localMutationSeq + data_version 失效的轻量进程内查找索引。
+ * 冷构建单次流式扫全库（无 LIMIT 截断），热查询 O(1) 定位候选桶后再跑 isSameSongForLibraryMatch 复核。
+ */
+function getLibraryMatchLookupIndex(db) {
+  const versionKey = getLibraryCacheVersionKey(db)
+  if (matchLookupCache && matchLookupCache.db === db && matchLookupCache.versionKey === versionKey) {
+    return matchLookupCache
+  }
+  const byFileBase = new Map()
+  const byNormTitle = new Map()
+  const paths = []
+  const titles = []
+  const artists = []
+
+  const stmt = db.prepare('SELECT file_path, title, artist, file_base FROM library_index')
+  for (const row of stmt.iterate()) {
+    const rawPath = row?.file_path
+    if (!rawPath) continue
+    // library_index 主键由 upsertCacheEntry 规范化写入，常规绝对路径免去重复 path.resolve 开销
+    const fp = (rawPath.startsWith(path.sep) && !rawPath.includes('..') && !rawPath.includes('//'))
+      ? rawPath
+      : normalizePathKey(rawPath)
+    if (!fp) continue
+    const idx = paths.length
+    const title = row.title || ''
+    const artist = row.artist || ''
+    paths.push(fp)
+    titles.push(title)
+    artists.push(artist)
+
+    const fb = row.file_base || normalizeAudioFileBaseKey(fp)
+    if (fb) pushBucketIndex(byFileBase, fb, idx)
+
+    const normTitle = title ? normalizeSongTitle(title) : ''
+    if (normTitle) pushBucketIndex(byNormTitle, normTitle, idx)
+
+    // 当标签缺失或文件名未包含当前标题（疑似错标/占位标题）时，额外索引文件名解析出的候选歌名（含 swapped）
+    const titleLooksInFilename = Boolean(
+      title
+      && artist
+      && fb
+      && fb.includes(title.toLowerCase()),
+    )
+    if (!titleLooksInFilename) {
+      const baseName = path.basename(fp)
+      if (baseName) {
+        const parsed = parseFilename(baseName)
+        if (parsed?.title && parsed.title !== title) {
+          const parsedNorm = normalizeSongTitle(parsed.title)
+          if (parsedNorm && parsedNorm !== normTitle) {
+            pushBucketIndex(byNormTitle, parsedNorm, idx)
+          }
+        }
+        if (parsed?.swapped?.title) {
+          const swappedNorm = normalizeSongTitle(parsed.swapped.title)
+          if (swappedNorm && swappedNorm !== normTitle) {
+            pushBucketIndex(byNormTitle, swappedNorm, idx)
+          }
+        }
+      }
+    }
+  }
+
+  matchLookupCache = {
+    db,
+    versionKey,
+    byFileBase,
+    byNormTitle,
+    paths,
+    titles,
+    artists,
+  }
+  return matchLookupCache
+}
+
+function checkIndexedFilePath(fp, scopeOrArray, { statCache = null, verifyDisk = true } = {}) {
+  if (!fp) return false
+  if (!isPathInIndexScope(fp, scopeOrArray)) return false
+  if (!verifyDisk) return true
+  if (statCache && statCache.has(fp)) return statCache.get(fp)
+  let ok = false
+  try {
+    ok = fs.existsSync(fp) && fs.statSync(fp).isFile()
+  } catch {
+    ok = false
+  }
+  if (statCache) statCache.set(fp, ok)
+  return ok
+}
+
+function lookupExistingInIndex(index, task, {
+  baseName = '',
+  scope = null,
+  statCache = null,
+  verifyDisk = true,
+} = {}) {
+  const scopeInfo = normalizeIndexScope(scope)
+  if (scopeInfo.empty) return []
+  const seen = new Set()
+  const out = []
+  const MAX_RESULTS = 50
+  const acceptPath = (fp) => {
+    if (!fp || seen.has(fp)) return false
+    if (!checkIndexedFilePath(fp, scopeInfo, { statCache, verifyDisk })) return false
+    seen.add(fp)
+    out.push(fp)
+    return true
+  }
+
+  const keys = buildDownloadFileBaseCandidates(task, baseName)
+  for (const key of keys) {
+    const bucket = index.byFileBase.get(key)
+    if (!bucket) continue
+    for (const idx of bucket) {
+      acceptPath(index.paths[idx])
+      if (out.length >= MAX_RESULTS) return out
+    }
+  }
+
+  const wantTitle = String(task?.name || task?.title || '').trim()
+  const wantArtist = String(task?.singer || task?.artist || task?.albumArtist || '').trim()
+  const wantNormTitle = wantTitle ? normalizeSongTitle(wantTitle) : ''
+  const wantNormArtist = wantArtist ? normalizeSongArtist(wantArtist) : ''
+  if (wantNormTitle && wantNormArtist) {
+    const bucket = index.byNormTitle.get(wantNormTitle)
+    if (bucket && bucket.length) {
+      const probe = { name: wantTitle, singer: wantArtist }
+      for (const idx of bucket) {
+        const fp = index.paths[idx]
+        if (!fp || seen.has(fp)) continue
+        if (!isPathInIndexScope(fp, scopeInfo)) continue
+
+        let matched = isSameSongForLibraryMatch(probe, {
+          name: index.titles[idx] || '',
+          singer: index.artists[idx] || '',
+        })
+        if (!matched) {
+          const parsed = parseFilename(path.basename(fp))
+          matched = Boolean(
+            (parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+              probe,
+              { name: parsed.title, singer: parsed.artist },
+            ))
+            || (parsed?.swapped?.title && parsed?.swapped?.artist && isSameSongForLibraryMatch(
+              probe,
+              { name: parsed.swapped.title, singer: parsed.swapped.artist },
+            )),
+          )
+        }
+        if (matched) {
+          acceptPath(fp)
+          if (out.length >= MAX_RESULTS) break
+        }
+      }
+    }
+  }
+
+  return out
+}
+
+/**
+ * 在线搜索结果批量对照本地曲库（全库覆盖无 LIMIT 截断，热查询 O(1) 分桶）。
+ * @param {Array<{ key?: string, id?: string, name?: string, title?: string, singer?: string, artist?: string }>} songs
+ * @param {{ userId?: string|null, roots?: string[]|null, verifyDisk?: boolean }} [opts]
+ * @returns {{ matches: Record<string, { paths: string[], path: string, count: number }>, checked: number }}
+ */
+export function matchOnlineSongsInLibrary(songs = [], {
+  userId = null,
+  roots = null,
+  verifyDisk = true,
+} = {}) {
+  const list = Array.isArray(songs) ? songs.slice(0, 120) : []
+  if (!list.length) return { matches: {}, checked: 0 }
+  ensureLibraryCacheTable()
+  const db = getDB()
+  if (!db) return { matches: {}, checked: list.length }
+
+  const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return { matches: {}, checked: list.length }
+
+  const index = getLibraryMatchLookupIndex(db)
+  const statCache = verifyDisk ? new Map() : null
+  const matches = {}
+
+  for (let i = 0; i < list.length; i += 1) {
+    const song = list[i] || {}
+    const name = String(song.name || song.title || '').trim()
+    const singer = String(song.singer || song.artist || '').trim()
+    if (!name) continue
+    const key = String(song.key || song.id || `${name}::${singer}::${i}`)
+    const paths = lookupExistingInIndex(index, { name, singer }, { scope, statCache, verifyDisk })
+    if (!paths.length) continue
+    matches[key] = {
+      paths,
+      path: paths[0],
+      count: paths.length,
+    }
+  }
+
+  return { matches, checked: list.length }
 }
 
 /**
@@ -308,6 +669,9 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
   const db = getDB()
   if (!db) return []
 
+  const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return []
+
   let rows = []
   try {
     rows = db.prepare(`
@@ -317,30 +681,43 @@ export function findIndexedFilesByAudioBase(baseName, { userId = null, roots = n
     return []
   }
   if (!rows.length) return []
-  return filterIndexedPathsByScope(rows, resolveIndexScope({ userId, roots }))
+  return filterIndexedPathsByScope(rows, scope)
 }
 
 /**
  * 下载同名检测专用：多文件名候选 + 歌名/歌手身份匹配（覆盖「06. 歌手 - 歌名」等命名）。
+ * 优先走进程内 revision-cached 查找索引（零全表 LIKE 扫描，覆盖全库不丢歌）。
  * @returns {string[]}
  */
 export function findIndexedExistingForDownload(task, {
   baseName = '',
   userId = null,
   roots = null,
-  /** 可选：单次请求复用的索引行，避免每曲全表扫描 */
+  /** 兼容旧调用方显式传入自定义索引行数组 */
   indexRows = null,
+  verifyDisk = true,
 } = {}) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
   const scope = resolveIndexScope({ userId, roots })
+  if (scope.empty) return []
+
+  // 常规路径：直接走 revision-cached 内存查找索引（涵盖 file_base + title/artist + 文件名解析）
+  if (!Array.isArray(indexRows)) {
+    const index = getLibraryMatchLookupIndex(db)
+    return lookupExistingInIndex(index, task, { baseName, scope, verifyDisk })
+  }
+
+  // 兼容显式传入 indexRows 的旧调用方：先查精确 file_base，再扫传入行，已命中即短路
   const scopeSql = buildScopeSqlFilter(scope)
   const seen = new Set()
   const out = []
   const pushRows = (rows) => {
-    for (const fp of filterIndexedPathsByScope(rows || [], scope)) {
-      if (seen.has(fp)) continue
+    for (const row of rows || []) {
+      const fp = normalizePathKey(row?.file_path)
+      if (!fp || seen.has(fp)) continue
+      if (!checkIndexedFilePath(fp, scope, { verifyDisk })) continue
       seen.add(fp)
       out.push(fp)
     }
@@ -358,96 +735,39 @@ export function findIndexedExistingForDownload(task, {
     } catch { /* ignore */ }
   }
 
-  // 身份匹配：与查重/同曲统一口径（繁简、尾部杂文）；SQL 先按用户根目录收敛，再在 JS 比对
   const wantTitle = String(task?.name || '').trim()
   const wantArtist = String(task?.singer || task?.albumArtist || '').trim()
   if (wantTitle && wantArtist && normalizeSongTitle(wantTitle) && normalizeSongArtist(wantArtist)) {
-    try {
-      const whereScope = scopeSql.clause ? `WHERE ${scopeSql.clause}` : ''
-      const rows = Array.isArray(indexRows)
-        ? indexRows
-        : db.prepare(`
-            SELECT file_path, title, artist FROM library_index
-            ${whereScope}
-            LIMIT 20000
-          `).all(...scopeSql.params)
-      const probe = { name: wantTitle, singer: wantArtist }
-      const matched = []
-      for (const row of rows || []) {
-        if (!row?.file_path) continue
-        if (Array.isArray(indexRows) && scope.length) {
-          const fp = normalizePathKey(row.file_path)
-          if (!fp || !isPathUnderMusicDirs(fp, scope)) continue
-        }
-        if (isSameSongForLibraryMatch(probe, {
-          name: row.title || '',
-          singer: row.artist || '',
-        })) {
-          matched.push({ file_path: row.file_path })
-          if (matched.length >= 50) break
-        }
+    const probe = { name: wantTitle, singer: wantArtist }
+    const matched = []
+    for (const row of indexRows) {
+      if (!row?.file_path) continue
+      const fp = normalizePathKey(row.file_path)
+      if (!fp || seen.has(fp)) continue
+      if (!isPathInIndexScope(fp, scope)) continue
+      let ok = isSameSongForLibraryMatch(probe, {
+        name: row.title || '',
+        singer: row.artist || '',
+      })
+      if (!ok) {
+        const parsed = parseFilename(path.basename(fp))
+        ok = Boolean(
+          (parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
+            probe,
+            { name: parsed.title, singer: parsed.artist },
+          ))
+          || (parsed?.swapped?.title && parsed?.swapped?.artist && isSameSongForLibraryMatch(
+            probe,
+            { name: parsed.swapped.title, singer: parsed.swapped.artist },
+          )),
+        )
       }
-      pushRows(matched)
-    } catch { /* ignore */ }
-
-    // 文件名解析兜底：SQL WHERE 前置用户根目录范围 + 按 rowid 分批扫描，再经 parseFilename + isSameSongForLibraryMatch 严格身份复核
-    // （避免其他用户目录或无关衍生曲挤占批次配额，并防短歌名/Live/Remix/衍生曲误命中）
-    const titleHint = collapseDupField(wantTitle)
-    const artistHint = collapseDupField(wantArtist).split(/[/／,，&＆+、]/)[0]?.trim() || ''
-    if (titleHint && artistHint) {
-      try {
-        const probe = { name: wantTitle, singer: wantArtist }
-        const likeTitle = `%${escapeSqlLike(titleHint)}%`
-        const likeArtist = `%${escapeSqlLike(artistHint)}%`
-        const scopeAnd = scopeSql.clause ? ` AND ${scopeSql.clause}` : ''
-        const stmt = db.prepare(`
-          SELECT rowid AS rid, file_path, file_base FROM library_index
-          WHERE rowid > ? AND file_base LIKE ? ESCAPE '\\' AND file_base LIKE ? ESCAPE '\\'${scopeAnd}
-          ORDER BY rowid ASC
-          LIMIT 200
-        `)
-        const MAX_BATCHES = 20
-        const MAX_VERIFIED = 50
-        let cursor = 0
-        let totalVerified = 0
-        for (let batch = 0; batch < MAX_BATCHES && totalVerified < MAX_VERIFIED; batch += 1) {
-          const rows = stmt.all(cursor, likeTitle, likeArtist, ...scopeSql.params)
-          if (!rows || !rows.length) break
-          cursor = Number(rows[rows.length - 1].rid) || cursor
-          const scopedRows = []
-          for (const row of rows) {
-            const fp = normalizePathKey(row?.file_path)
-            if (!fp) continue
-            if (scope.length && !isPathUnderMusicDirs(fp, scope)) continue
-            scopedRows.push(row)
-          }
-          if (scopedRows.length) {
-            const verified = []
-            for (const row of scopedRows) {
-              const parsed = parseFilename(path.basename(row.file_path))
-              const matchedPrimary = parsed?.title && parsed?.artist && isSameSongForLibraryMatch(
-                probe,
-                { name: parsed.title, singer: parsed.artist },
-              )
-              const matchedSwapped = !matchedPrimary
-                && parsed?.swapped?.title
-                && parsed?.swapped?.artist
-                && isSameSongForLibraryMatch(
-                  probe,
-                  { name: parsed.swapped.title, singer: parsed.swapped.artist },
-                )
-              if (matchedPrimary || matchedSwapped) {
-                verified.push(row)
-                totalVerified += 1
-                if (totalVerified >= MAX_VERIFIED) break
-              }
-            }
-            pushRows(verified)
-          }
-          if (rows.length < 200) break
-        }
-      } catch { /* ignore */ }
+      if (ok) {
+        matched.push({ file_path: fp })
+        if (matched.length >= 50) break
+      }
     }
+    pushRows(matched)
   }
 
   return out
@@ -577,16 +897,29 @@ function rowToSlimFile(row) {
   return attachTrackId(out, row)
 }
 
-export function buildDirSqlFilter(dirs) {
-  const musicDirs = (dirs || []).filter(Boolean)
+export function buildDirSqlFilter(dirs, { pathImpl = path } = {}) {
+  const musicDirs = (dirs || []).filter((d) => typeof d === 'string' && d.trim())
   if (!musicDirs.length) return null
+  const sep = pathImpl?.sep || path.sep
+  const resolveFn = typeof pathImpl?.resolve === 'function' ? pathImpl.resolve : path.resolve
   const clauses = []
   const params = []
+  const seen = new Set()
   for (const dir of musicDirs) {
-    const base = normalizePathKey(dir)
-    clauses.push('(file_path = ? OR file_path LIKE ?)')
-    params.push(base, base + path.sep + '%')
+    const base = resolveFn(String(dir).trim())
+    if (!base || seen.has(base)) continue
+    seen.add(base)
+    const prefix = base.endsWith(sep) ? base : `${base}${sep}`
+    const upper = prefixUpperBound(prefix)
+    if (upper === null) {
+      clauses.push('(file_path = ? OR file_path >= ?)')
+      params.push(base, prefix)
+    } else {
+      clauses.push('(file_path = ? OR (file_path >= ? AND file_path < ?))')
+      params.push(base, prefix, upper)
+    }
   }
+  if (!clauses.length) return null
   return {
     where: clauses.join(' OR '),
     params,
@@ -597,14 +930,15 @@ export function getAllCachedTracks(dirsOverride = null) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
-  const dirs = (Array.isArray(dirsOverride) ? dirsOverride : getMusicPaths()).filter(Boolean)
+  const dirs = (Array.isArray(dirsOverride) ? dirsOverride : getMusicPaths()).filter((d) => typeof d === 'string' && d.trim())
   if (!dirs.length) return []
 
-  const revision = getLibraryIndexRevision()
+  const versionKey = getLibraryCacheVersionKey(db)
   const dirsKey = dirs.map((d) => normalizePathKey(d)).sort().join('\n')
   const memoFresh = ALLTRACKS_MEMO_MS > 0
     && allTracksMemo
-    && allTracksMemo.revision === revision
+    && allTracksMemo.db === db
+    && allTracksMemo.versionKey === versionKey
     && allTracksMemo.dirsKey === dirsKey
     && Array.isArray(allTracksMemo.tracks)
     && Date.now() - (allTracksMemo.at || 0) < ALLTRACKS_MEMO_MS
@@ -613,30 +947,90 @@ export function getAllCachedTracks(dirsOverride = null) {
   }
 
   const filter = buildDirSqlFilter(dirs)
+  if (!filter) return []
   // iterate 流式转换，避免一次性物化全部 rows（#61）
   const baseSql = 'SELECT file_path, mtime, size, meta_json, track_id FROM library_index'
-  const sql = filter
-    ? `${baseSql} WHERE ${filter.where} ORDER BY mtime DESC`
-    : `${baseSql} ORDER BY mtime DESC`
+  const sql = `${baseSql} WHERE ${filter.where} ORDER BY mtime DESC`
   const stmt = db.prepare(sql)
-  const iter = filter ? stmt.iterate(...filter.params) : stmt.iterate()
+  const iter = stmt.iterate(...filter.params)
   const tracks = []
   for (const row of iter) tracks.push(rowToSlimFile(row))
-  allTracksMemo = { revision, dirsKey, tracks, at: Date.now() }
+  allTracksMemo = { db, versionKey, dirsKey, tracks, at: Date.now() }
   return tracks
 }
 
-/** 索引变更后丢弃全量物化缓存（bump revision 时也会因 revision 失配自动失效） */
+/** 索引变更后丢弃全量物化缓存、聚合缓存与在线匹配内存索引 */
 export function clearAllCachedTracksMemo() {
-  allTracksMemo = null
+  invalidateDerivedLibraryCaches({ bumpSeq: true })
+}
+
+function isRealPathWithinRoots(realTarget, realRoots) {
+  if (!realTarget || !Array.isArray(realRoots) || !realRoots.length) return false
+  const a = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget
+  return realRoots.some((rootReal) => {
+    const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+    const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+    return a === b || a.startsWith(prefix)
+  })
+}
+
+function resolveConfiguredMusicRealRootsSync() {
+  const out = []
+  const seen = new Set()
+  for (const raw of getAllMusicScanRoots() || []) {
+    const mapped = mapToContainerPath((raw || '').trim()) || String(raw || '').trim()
+    if (!mapped) continue
+    let real = ''
+    try {
+      real = fs.realpathSync(path.resolve(mapped))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
+async function resolveConfiguredMusicRealRootsAsync() {
+  const out = []
+  const seen = new Set()
+  for (const raw of getAllMusicScanRoots() || []) {
+    const mapped = mapToContainerPath((raw || '').trim()) || String(raw || '').trim()
+    if (!mapped) continue
+    let real = ''
+    try {
+      real = await fs.promises.realpath(path.resolve(mapped))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
 }
 
 export function buildDiskIndex(dirs) {
   const map = new Map()
+  const allowedRealRoots = resolveConfiguredMusicRealRootsSync()
+  if (!allowedRealRoots.length) return map
   for (const dir of dirs) {
     if (!isUnderConfiguredMusicDir(dir)) continue
     if (!fs.existsSync(dir)) continue
-    const paths = listAudioFiles(dir)
+    let dirReal = ''
+    try {
+      dirReal = fs.realpathSync(path.resolve(dir))
+    } catch {
+      continue
+    }
+    if (!isRealPathWithinRoots(dirReal, allowedRealRoots)) continue
+    const paths = listAudioFiles(dir, { allowedRealRoots })
     for (const fp of paths) {
       const key = normalizePathKey(fp)
       try {
@@ -656,10 +1050,19 @@ export function buildDiskIndex(dirs) {
 /** 与 buildDiskIndex 等价，stat 按小批同步 + 批间让出事件循环（#60） */
 export async function buildDiskIndexAsync(dirs) {
   const map = new Map()
+  const allowedRealRoots = await resolveConfiguredMusicRealRootsAsync()
+  if (!allowedRealRoots.length) return map
   for (const dir of dirs) {
     if (!isUnderConfiguredMusicDir(dir)) continue
     if (!fs.existsSync(dir)) continue
-    const paths = await listAudioFilesAsync(dir)
+    let dirReal = ''
+    try {
+      dirReal = await fs.promises.realpath(path.resolve(dir))
+    } catch {
+      continue
+    }
+    if (!isRealPathWithinRoots(dirReal, allowedRealRoots)) continue
+    const paths = await listAudioFilesAsync(dir, { allowedRealRoots })
     for (let i = 0; i < paths.length; i += STAT_BATCH) {
       const end = Math.min(i + STAT_BATCH, paths.length)
       for (let j = i; j < end; j++) {
@@ -738,6 +1141,7 @@ function deleteRemovedCacheRows(db, removed) {
     for (const p of paths) stmt.run(p)
   })
   delMany(removed)
+  invalidateDerivedLibraryCaches({ bumpSeq: true })
 }
 
 export function syncLibraryIndex(dirs, { partial = false } = {}) {
@@ -879,6 +1283,7 @@ export function upsertCacheEntry(filePath, mtime, size, meta, { preserveTrackId 
     fields.hasPicture,
     fields.hasLyrics,
   )
+  invalidateDerivedLibraryCaches({ bumpSeq: true })
 }
 
 export function removeCachePaths(paths) {
@@ -896,6 +1301,7 @@ export function removeCachePaths(paths) {
   })
   const n = delMany(list)
   if (n > 0) {
+    invalidateDerivedLibraryCaches({ bumpSeq: true })
     bumpLibraryIndexRevision()
   }
   return n
@@ -1267,13 +1673,58 @@ export function resolvePathByTrackId(trackId) {
   return row?.file_path || ''
 }
 
-/** 用 SQLite 缓存补全文件列表（标签编辑 / 快速扫描） */
+/** 用 SQLite 缓存批量补全文件列表（分块 WHERE file_path IN (...)，消灭 N+1 查库与重复 stat） */
 export function enrichFilesFromCache(files) {
-  return (files || []).map((file) => {
+  const list = Array.isArray(files) ? files : []
+  if (!list.length) return []
+  ensureLibraryCacheTable()
+  const db = getDB()
+  if (!db) return list
+
+  const keySet = new Set()
+  const keyList = []
+  for (const file of list) {
+    const fp = file?.filePath
+    if (!fp) continue
+    const key = normalizePathKey(fp)
+    if (!key || keySet.has(key)) continue
+    keySet.add(key)
+    keyList.push(key)
+  }
+  if (!keyList.length) return list
+
+  const cachedMap = new Map()
+  const CHUNK_SIZE = 500
+  for (let i = 0; i < keyList.length; i += CHUNK_SIZE) {
+    const chunk = keyList.slice(i, i + CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(',')
+    try {
+      const rows = db.prepare(`
+        SELECT file_path, mtime, size, meta_json, has_picture, has_lyrics, track_id
+        FROM library_index WHERE file_path IN (${placeholders})
+      `).all(...chunk)
+      for (const row of rows) {
+        const entry = rowToFile(row)
+        entry.hasPicture = Boolean(entry.hasPicture || row.has_picture)
+        entry.hasLyrics = Boolean(entry.hasLyrics || row.has_lyrics)
+        cachedMap.set(normalizePathKey(row.file_path), entry)
+      }
+    } catch { /* ignore */ }
+  }
+
+  return list.map((file) => {
     const fp = file?.filePath
     if (!fp) return file
-    const cached = getCacheEntry(fp)
-    if (!cached || !isDiskEntryFresh(cached, fp) || needsAlbumCacheRefresh(cached)) return file
+    const key = normalizePathKey(fp)
+    const cached = cachedMap.get(key)
+    if (!cached) return file
+    let fresh = false
+    if (Number(file.mtime) > 0 && Number(file.size) >= 0 && file.size !== undefined) {
+      fresh = Math.abs((cached.mtime || 0) - Number(file.mtime)) < 2 && (cached.size || 0) === Number(file.size)
+    } else {
+      fresh = isDiskEntryFresh(cached, fp)
+    }
+    if (!fresh || needsAlbumCacheRefresh(cached)) return file
     return {
       ...file,
       ...cached,
@@ -1281,6 +1732,109 @@ export function enrichFilesFromCache(files) {
       fileName: file.fileName || cached.fileName || path.basename(fp),
     }
   })
+}
+
+/**
+ * 从 library_index 按目录范围分页读取标签文件（供 POST /api/tag/scan 优先走主键 B-Tree 索引，避免主线程 30 万次 statSync）。
+ * @param {string} dirPath
+ * @param {{ recursive?: boolean, page?: number|null, limit?: number|null, defaultCap?: number }} [opts]
+ * @returns {{ items: object[], total: number, page: number, limit: number, hasMore: boolean, truncated: boolean }}
+ */
+export function queryTagFilesFromIndex(dirPath, {
+  recursive = true,
+  page = null,
+  limit = null,
+  defaultCap = 2000,
+} = {}) {
+  ensureLibraryCacheTable()
+  const db = getDB()
+  if (!db || !dirPath) {
+    return { items: [], total: 0, page: 1, limit: 0, hasMore: false, truncated: false }
+  }
+  const base = normalizePathKey(dirPath)
+  const filter = buildDirSqlFilter([base])
+  if (!filter) {
+    return { items: [], total: 0, page: 1, limit: 0, hasMore: false, truncated: false }
+  }
+
+  const clauses = [`(${filter.where})`]
+  const params = [...filter.params]
+
+  if (!recursive) {
+    const prefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`
+    // SQLite substr 是 1-based：去掉目录前缀后不应再包含路径分隔符
+    clauses.push('instr(substr(file_path, ?), ?) = 0')
+    params.push(prefix.length + 1, path.sep)
+  }
+
+  const where = clauses.join(' AND ')
+  const versionKey = getLibraryCacheVersionKey()
+  const countCacheKey = `${base}\n${recursive ? '1' : '0'}`
+  const cachedCount = tagDirCountCache.get(countCacheKey)
+  let total = 0
+  if (cachedCount && cachedCount.db === db && cachedCount.versionKey === versionKey) {
+    total = cachedCount.total
+  } else {
+    total = db.prepare(`SELECT COUNT(*) AS n FROM library_index WHERE ${where}`).get(...params)?.n || 0
+    setBoundedMapEntry(tagDirCountCache, countCacheKey, { db, versionKey, total }, 64)
+  }
+  if (!total) {
+    return { items: [], total: 0, page: 1, limit: limit ? clampInt(limit, 200, 1, 500) : 0, hasMore: false, truncated: false }
+  }
+
+  const paginated = page != null || limit != null
+  const safePage = paginated ? clampInt(page, 1, 1, 1_000_000) : 1
+  const safeLimit = paginated
+    ? clampInt(limit, 200, 1, 500)
+    : clampInt(defaultCap, 2000, 1, 5000)
+  const offset = (safePage - 1) * safeLimit
+
+  const rows = db.prepare(`
+    SELECT file_path, mtime, size, title, artist, album_artist, album, year, genre,
+           duration, format, track_no, has_picture, has_lyrics, track_id
+    FROM library_index
+    WHERE ${where}
+    ORDER BY file_path ASC
+    LIMIT ? OFFSET ?
+  `).all(...params, safeLimit, offset)
+
+  const items = rows.map((row) => {
+    const fileName = path.basename(row.file_path || '')
+    const parsed = (!row.title || !row.artist) ? parseFilename(fileName) : null
+    return attachTrackId({
+      filePath: row.file_path,
+      fileName,
+      mtime: row.mtime || 0,
+      size: row.size || 0,
+      parsedTitle: row.title || parsed?.title || '',
+      parsedArtist: row.artist || parsed?.artist || '',
+      title: row.title || parsed?.title || '',
+      artist: row.artist || parsed?.artist || '',
+      albumArtist: row.album_artist || '',
+      album: row.album || '',
+      year: row.year || '',
+      genre: row.genre || '',
+      comment: '',
+      duration: row.duration || 0,
+      format: row.format || '',
+      track: row.track_no || '',
+      hasPicture: Boolean(row.has_picture),
+      hasLyrics: Boolean(row.has_lyrics),
+      lyric: '',
+      pictureBase64: '',
+      _fromIndex: true,
+    }, row)
+  })
+
+  const hasMore = offset + items.length < total
+  return {
+    items,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    hasMore,
+    truncated: !paginated && hasMore,
+  }
 }
 
 /** 优先读缓存，未命中再扫描并写入 library_index（音乐库与标签编辑共用） */
@@ -1565,8 +2119,116 @@ function pushArtistMatchFilter(clauses, params, artist) {
   )
 }
 
+function buildDirsCacheKey(dirs) {
+  return [...new Set((dirs || []).map((d) => normalizePathKey(d)).filter(Boolean))].sort().join('\n')
+}
+
+function sortArtistItems(items, sort, q = '') {
+  return [...items].sort((a, b) => {
+    if (sort === 'name') {
+      const ia = ARTIST_INITIAL_ORDER.get(a.initial) ?? ARTIST_INITIAL_ORDER.size
+      const ib = ARTIST_INITIAL_ORDER.get(b.initial) ?? ARTIST_INITIAL_ORDER.size
+      if (ia !== ib) return ia - ib
+      const cmp = artistPinyinCollator.compare(a.name, b.name)
+      if (cmp !== 0) return cmp
+      return a.name.localeCompare(b.name)
+    }
+    if (a.name === VARIOUS_ARTISTS_NAME && b.name !== VARIOUS_ARTISTS_NAME) return -1
+    if (b.name === VARIOUS_ARTISTS_NAME && a.name !== VARIOUS_ARTISTS_NAME) return 1
+    if (sort === 'relevance' && q) {
+      const an = String(a.name || '').toLowerCase()
+      const bn = String(b.name || '').toLowerCase()
+      const ae = an === q ? 0 : 1
+      const be = bn === q ? 0 : 1
+      if (ae !== be) return ae - be
+      const as = an.startsWith(q) ? 0 : 1
+      const bs = bn.startsWith(q) ? 0 : 1
+      if (as !== bs) return as - bs
+      if ((b.trackCount || 0) !== (a.trackCount || 0)) return (b.trackCount || 0) - (a.trackCount || 0)
+      return an.localeCompare(bn, 'zh-CN')
+    }
+    if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
+    return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
+  })
+}
+
+function getArtistsAggregate(db, dirs, filter) {
+  const versionKey = getLibraryCacheVersionKey()
+  const dirsKey = buildDirsCacheKey(dirs)
+  const hit = artistsAggCache.get(dirsKey)
+  if (hit && hit.db === db && hit.versionKey === versionKey) {
+    return hit
+  }
+
+  const stmt = db.prepare(`
+    SELECT file_path, artist, album, mtime, has_picture
+    FROM library_index
+    WHERE ${filter.where}
+  `)
+  const map = new Map()
+  for (const row of stmt.iterate(...filter.params)) {
+    const names = artistNamesForIndex(row.artist)
+    for (const name of names) {
+      const id = artistToId(name)
+      let entry = map.get(id)
+      if (!entry) {
+        entry = {
+          id,
+          name,
+          trackCount: 0,
+          albumSet: new Set(),
+          latestMtime: 0,
+          coverPath: '',
+        }
+        map.set(id, entry)
+      }
+      entry.trackCount += 1
+      if (row.album) entry.albumSet.add(row.album)
+      if ((row.mtime || 0) > entry.latestMtime) entry.latestMtime = row.mtime || 0
+      if (!entry.coverPath && row.has_picture) entry.coverPath = row.file_path
+    }
+  }
+
+  const initialCounts = createEmptyInitialCounts()
+  const byLowerName = new Map()
+  const allItems = []
+  for (const a of map.values()) {
+    const initial = getPinyinInitial(a.name)
+    initialCounts[initial] = (initialCounts[initial] || 0) + 1
+    const item = {
+      id: a.id,
+      name: a.name,
+      initial,
+      trackCount: a.trackCount,
+      albumCount: a.albumSet.size,
+      latestMtime: a.latestMtime,
+      coverPath: a.coverPath,
+    }
+    allItems.push(item)
+    const lower = a.name.toLowerCase()
+    const prev = byLowerName.get(lower)
+    if (!prev) {
+      byLowerName.set(lower, { trackCount: item.trackCount, albumCount: item.albumCount })
+    } else {
+      prev.trackCount += item.trackCount
+      prev.albumCount = Math.max(prev.albumCount, item.albumCount)
+    }
+  }
+
+  const agg = {
+    db,
+    versionKey,
+    allItems,
+    initialCounts,
+    byLowerName,
+    sortedBy: new Map(),
+  }
+  setBoundedMapEntry(artistsAggCache, dirsKey, agg, AGG_CACHE_MAX_DIRS)
+  return agg
+}
+
 /**
- * 按歌手名批量取本地曲数/专辑数（一次扫库，供收藏列表等）
+ * 按歌手名批量取本地曲数/专辑数（复用聚合缓存，供收藏列表等）
  * @param {string[]} names
  * @param {{ dirs?: string[] }} [opts]
  * @returns {Record<string, { trackCount: number, albumCount: number }>}
@@ -1588,33 +2250,13 @@ export function queryArtistStatsByNames(names = [], opts = {}) {
   const filter = buildDirSqlFilter(dirs)
   if (!filter) return empty
 
-  const rows = db.prepare(`
-    SELECT artist, album
-    FROM library_index
-    WHERE ${filter.where}
-  `).all(...filter.params)
-
-  const agg = new Map()
-  for (const row of rows) {
-    const parts = artistNamesForIndex(row.artist)
-    for (const name of parts) {
-      const key = String(name || '').toLowerCase()
-      if (!want.has(key)) continue
-      if (!agg.has(key)) {
-        agg.set(key, { trackCount: 0, albumSet: new Set() })
-      }
-      const entry = agg.get(key)
-      entry.trackCount += 1
-      if (row.album) entry.albumSet.add(row.album)
-    }
-  }
-
+  const agg = getArtistsAggregate(db, dirs, filter)
   const out = {}
   for (const [key, displayName] of want) {
-    const hit = agg.get(key)
+    const hit = agg.byLowerName.get(key)
     out[displayName] = {
       trackCount: hit?.trackCount || 0,
-      albumCount: hit?.albumSet?.size || 0,
+      albumCount: hit?.albumCount || 0,
     }
   }
   return out
@@ -1647,90 +2289,91 @@ export function queryArtists(opts = {}) {
     return { items: [], total: 0, totalAll: 0, initialCounts: createEmptyInitialCounts(), page, limit }
   }
 
-  const rows = db.prepare(`
-    SELECT file_path, artist, album, mtime, has_picture
-    FROM library_index
-    WHERE ${filter.where}
-  `).all(...filter.params)
-
-  const map = new Map()
+  const agg = getArtistsAggregate(db, dirs, filter)
   const q = String(opts.q || '').trim().toLowerCase()
-  for (const row of rows) {
-    const names = artistNamesForIndex(row.artist)
-    for (const name of names) {
-      if (q && !name.toLowerCase().includes(q)) continue
-      const id = artistToId(name)
-      if (!map.has(id)) {
-        map.set(id, {
-          id,
-          name,
-          trackCount: 0,
-          albumSet: new Set(),
-          latestMtime: 0,
-          coverPath: '',
-        })
-      }
-      const entry = map.get(id)
-      entry.trackCount += 1
-      if (row.album) entry.albumSet.add(row.album)
-      if ((row.mtime || 0) > entry.latestMtime) entry.latestMtime = row.mtime || 0
-      if (!entry.coverPath && row.has_picture) entry.coverPath = row.file_path
-    }
-  }
-
-  const initialCounts = createEmptyInitialCounts()
-  let items = [...map.values()].map((a) => {
-    const initial = getPinyinInitial(a.name)
-    initialCounts[initial] = (initialCounts[initial] || 0) + 1
-    return {
-      id: a.id,
-      name: a.name,
-      initial,
-      trackCount: a.trackCount,
-      albumCount: a.albumSet.size,
-      latestMtime: a.latestMtime,
-      coverPath: a.coverPath,
-    }
-  })
-
-  const totalAll = items.length
   const rawInitial = String(opts.initial || '').trim().toUpperCase()
-  if (isValidInitial(rawInitial)) {
-    items = items.filter((a) => a.initial === rawInitial)
+  const hasInitial = isValidInitial(rawInitial)
+  const sort = String(opts.sort || 'count')
+
+  let sorted
+  let totalAll
+  let initialCounts
+
+  if (!q && !hasInitial) {
+    totalAll = agg.allItems.length
+    initialCounts = { ...agg.initialCounts }
+    sorted = agg.sortedBy.get(sort)
+    if (!sorted) {
+      sorted = sortArtistItems(agg.allItems, sort, '')
+      agg.sortedBy.set(sort, sorted)
+    }
+  } else {
+    let baseList = agg.allItems
+    if (q) {
+      initialCounts = createEmptyInitialCounts()
+      const matched = []
+      for (const a of agg.allItems) {
+        if (!a.name.toLowerCase().includes(q)) continue
+        initialCounts[a.initial] = (initialCounts[a.initial] || 0) + 1
+        matched.push(a)
+      }
+      baseList = matched
+    } else {
+      initialCounts = { ...agg.initialCounts }
+    }
+    totalAll = baseList.length
+    const filtered = hasInitial ? baseList.filter((a) => a.initial === rawInitial) : baseList
+    sorted = sortArtistItems(filtered, sort, q)
   }
 
-  const sort = String(opts.sort || 'count')
-  items.sort((a, b) => {
-    if (sort === 'name') {
-      const ia = ARTIST_INITIAL_ORDER.get(a.initial) ?? ARTIST_INITIAL_ORDER.size
-      const ib = ARTIST_INITIAL_ORDER.get(b.initial) ?? ARTIST_INITIAL_ORDER.size
-      if (ia !== ib) return ia - ib
-      const cmp = artistPinyinCollator.compare(a.name, b.name)
-      if (cmp !== 0) return cmp
-      return a.name.localeCompare(b.name)
-    }
-    if (a.name === VARIOUS_ARTISTS_NAME && b.name !== VARIOUS_ARTISTS_NAME) return -1
-    if (b.name === VARIOUS_ARTISTS_NAME && a.name !== VARIOUS_ARTISTS_NAME) return 1
-    if (sort === 'relevance' && q) {
-      const an = String(a.name || '').toLowerCase()
-      const bn = String(b.name || '').toLowerCase()
-      const ae = an === q ? 0 : 1
-      const be = bn === q ? 0 : 1
-      if (ae !== be) return ae - be
-      const as = an.startsWith(q) ? 0 : 1
-      const bs = bn.startsWith(q) ? 0 : 1
-      if (as !== bs) return as - bs
-      if ((b.trackCount || 0) !== (a.trackCount || 0)) return (b.trackCount || 0) - (a.trackCount || 0)
-      return an.localeCompare(bn, 'zh-CN')
-    }
-    if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
-    return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
-  })
-
-  const total = items.length
+  const total = sorted.length
   const start = (page - 1) * limit
-  items = items.slice(start, start + limit)
+  const items = sorted.slice(start, start + limit)
   return { items, total, totalAll, initialCounts, page, limit }
+}
+
+function sortAlbumItems(items, sort) {
+  return [...items].sort((a, b) => {
+    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
+    if (sort === 'artist') return a.artist.localeCompare(b.artist, 'zh-CN') || a.name.localeCompare(b.name, 'zh-CN')
+    if (sort === 'count') return b.trackCount - a.trackCount
+    return (b.latestMtime || 0) - (a.latestMtime || 0)
+  })
+}
+
+function mapAlbumRows(rows) {
+  return rows.map((r) => {
+    const albumName = r.album_name || '未知专辑'
+    const artistName = r.artist_name || '未知艺术家'
+    return {
+      id: `${encodeURIComponent(artistName)}::${encodeURIComponent(albumName)}`,
+      name: albumName,
+      artist: artistName,
+      trackCount: r.track_count || 0,
+      latestMtime: r.latest_mtime || 0,
+      year: r.year || '',
+      genre: r.genre || '',
+      coverPath: r.cover_path || '',
+    }
+  }).filter((a) => a.name !== '未知专辑' || a.trackCount > 0)
+}
+
+function getAlbumsDirCache(db, dirs) {
+  const versionKey = getLibraryCacheVersionKey()
+  const dirsKey = buildDirsCacheKey(dirs)
+  const hit = albumsAggCache.get(dirsKey)
+  if (hit && hit.db === db && hit.versionKey === versionKey) {
+    return hit
+  }
+  const entry = {
+    db,
+    versionKey,
+    allItems: null,
+    sortedBy: new Map(),
+    filteredBy: new Map(),
+  }
+  setBoundedMapEntry(albumsAggCache, dirsKey, entry, AGG_CACHE_MAX_DIRS)
+  return entry
 }
 
 /**
@@ -1747,90 +2390,108 @@ export function queryAlbums(opts = {}) {
   const filter = buildDirSqlFilter(dirs)
   if (!filter) return { items: [], total: 0, page, limit }
 
-  const params = [...filter.params]
-  let where = filter.where
   const q = String(opts.q || '').trim()
-  if (q) {
-    const like = `%${escapeLike(q)}%`
-    where = `(${where}) AND (album LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album_artist LIKE ? ESCAPE '\\')`
-    params.push(like, like, like)
-  }
   const album = String(opts.album || '').trim()
-  if (album) {
-    if (album === '未知专辑') {
-      where = `(${where}) AND (NULLIF(TRIM(album), '') IS NULL OR album = ? COLLATE NOCASE)`
-      params.push(album)
-    } else {
-      where = `(${where}) AND album = ? COLLATE NOCASE`
-      params.push(album)
-    }
-  }
   const albumArtist = String(opts.albumArtist || '').trim()
-  if (albumArtist) {
-    where = `(${where}) AND (
-      CASE
-        WHEN NULLIF(album_artist, '') IS NOT NULL THEN album_artist
-        WHEN NULLIF(artist, '') IS NOT NULL THEN artist
-        ELSE '未知艺术家'
-      END
-    ) = ? COLLATE NOCASE`
-    params.push(albumArtist)
-  }
   const artist = String(opts.artist || '').trim()
-  if (artist && !albumArtist) {
-    const albumClauses = []
-    const albumParams = []
-    pushArtistMatchFilter(albumClauses, albumParams, artist)
-    if (albumClauses.length) {
-      where = `(${where}) AND (${albumClauses.join(' AND ')})`
-      params.push(...albumParams)
+  const sort = String(opts.sort || 'recent')
+  const cacheEntry = getAlbumsDirCache(db, dirs)
+
+  const hasFilter = Boolean(q || album || albumArtist || artist)
+  let sorted
+
+  if (!hasFilter) {
+    if (!cacheEntry.allItems) {
+      const rows = db.prepare(`
+        SELECT
+          CASE WHEN NULLIF(album, '') IS NULL THEN '未知专辑' ELSE album END AS album_name,
+          CASE
+            WHEN NULLIF(album_artist, '') IS NOT NULL THEN album_artist
+            WHEN NULLIF(artist, '') IS NOT NULL THEN artist
+            ELSE '未知艺术家'
+          END AS artist_name,
+          COUNT(*) AS track_count,
+          MAX(mtime) AS latest_mtime,
+          MAX(year) AS year,
+          MAX(genre) AS genre,
+          MAX(CASE WHEN has_picture = 1 THEN file_path ELSE NULL END) AS cover_path
+        FROM library_index
+        WHERE ${filter.where}
+        GROUP BY album_name, artist_name
+      `).all(...filter.params)
+      cacheEntry.allItems = mapAlbumRows(rows)
     }
+    sorted = cacheEntry.sortedBy.get(sort)
+    if (!sorted) {
+      sorted = sortAlbumItems(cacheEntry.allItems, sort)
+      cacheEntry.sortedBy.set(sort, sorted)
+    }
+  } else {
+    const filterKey = JSON.stringify([q, album, albumArtist, artist])
+    let baseList = cacheEntry.filteredBy.get(filterKey)
+    if (!baseList) {
+      const params = [...filter.params]
+      let where = filter.where
+      if (q) {
+        const like = `%${escapeLike(q)}%`
+        where = `(${where}) AND (album LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album_artist LIKE ? ESCAPE '\\')`
+        params.push(like, like, like)
+      }
+      if (album) {
+        if (album === '未知专辑') {
+          where = `(${where}) AND (NULLIF(TRIM(album), '') IS NULL OR album = ? COLLATE NOCASE)`
+          params.push(album)
+        } else {
+          where = `(${where}) AND album = ? COLLATE NOCASE`
+          params.push(album)
+        }
+      }
+      if (albumArtist) {
+        where = `(${where}) AND (
+          CASE
+            WHEN NULLIF(album_artist, '') IS NOT NULL THEN album_artist
+            WHEN NULLIF(artist, '') IS NOT NULL THEN artist
+            ELSE '未知艺术家'
+          END
+        ) = ? COLLATE NOCASE`
+        params.push(albumArtist)
+      }
+      if (artist && !albumArtist) {
+        const albumClauses = []
+        const albumParams = []
+        pushArtistMatchFilter(albumClauses, albumParams, artist)
+        if (albumClauses.length) {
+          where = `(${where}) AND (${albumClauses.join(' AND ')})`
+          params.push(...albumParams)
+        }
+      }
+
+      const rows = db.prepare(`
+        SELECT
+          CASE WHEN NULLIF(album, '') IS NULL THEN '未知专辑' ELSE album END AS album_name,
+          CASE
+            WHEN NULLIF(album_artist, '') IS NOT NULL THEN album_artist
+            WHEN NULLIF(artist, '') IS NOT NULL THEN artist
+            ELSE '未知艺术家'
+          END AS artist_name,
+          COUNT(*) AS track_count,
+          MAX(mtime) AS latest_mtime,
+          MAX(year) AS year,
+          MAX(genre) AS genre,
+          MAX(CASE WHEN has_picture = 1 THEN file_path ELSE NULL END) AS cover_path
+        FROM library_index
+        WHERE ${where}
+        GROUP BY album_name, artist_name
+      `).all(...params)
+      baseList = mapAlbumRows(rows)
+      setBoundedMapEntry(cacheEntry.filteredBy, filterKey, baseList, ALBUMS_FILTERED_CACHE_MAX)
+    }
+    sorted = sortAlbumItems(baseList, sort)
   }
 
-  const rows = db.prepare(`
-    SELECT
-      CASE WHEN NULLIF(album, '') IS NULL THEN '未知专辑' ELSE album END AS album_name,
-      CASE
-        WHEN NULLIF(album_artist, '') IS NOT NULL THEN album_artist
-        WHEN NULLIF(artist, '') IS NOT NULL THEN artist
-        ELSE '未知艺术家'
-      END AS artist_name,
-      COUNT(*) AS track_count,
-      MAX(mtime) AS latest_mtime,
-      MAX(year) AS year,
-      MAX(genre) AS genre,
-      MAX(CASE WHEN has_picture = 1 THEN file_path ELSE NULL END) AS cover_path
-    FROM library_index
-    WHERE ${where}
-    GROUP BY album_name, artist_name
-  `).all(...params)
-
-  let items = rows.map((r) => {
-    const albumName = r.album_name || '未知专辑'
-    const artistName = r.artist_name || '未知艺术家'
-    return {
-      id: `${encodeURIComponent(artistName)}::${encodeURIComponent(albumName)}`,
-      name: albumName,
-      artist: artistName,
-      trackCount: r.track_count || 0,
-      latestMtime: r.latest_mtime || 0,
-      year: r.year || '',
-      genre: r.genre || '',
-      coverPath: r.cover_path || '',
-    }
-  }).filter((a) => a.name !== '未知专辑' || a.trackCount > 0)
-
-  const sort = String(opts.sort || 'recent')
-  items.sort((a, b) => {
-    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
-    if (sort === 'artist') return a.artist.localeCompare(b.artist, 'zh-CN') || a.name.localeCompare(b.name, 'zh-CN')
-    if (sort === 'count') return b.trackCount - a.trackCount
-    return (b.latestMtime || 0) - (a.latestMtime || 0)
-  })
-
-  const total = items.length
+  const total = sorted.length
   const start = (page - 1) * limit
-  items = items.slice(start, start + limit)
+  const items = sorted.slice(start, start + limit)
   return { items, total, page, limit }
 }
 
@@ -1856,6 +2517,71 @@ function genreToId(name) {
   return encodeURIComponent(String(name || ''))
 }
 
+function sortGenreItems(items, sort) {
+  return [...items].sort((a, b) => {
+    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
+    if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
+    return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
+  })
+}
+
+function getGenresAggregate(db, dirs, filter) {
+  const versionKey = getLibraryCacheVersionKey()
+  const dirsKey = buildDirsCacheKey(dirs)
+  const hit = genresAggCache.get(dirsKey)
+  if (hit && hit.db === db && hit.versionKey === versionKey) {
+    return hit
+  }
+
+  const stmt = db.prepare(`
+    SELECT file_path, artist, genre, mtime, has_picture
+    FROM library_index
+    WHERE ${filter.where}
+  `)
+  const map = new Map()
+  for (const row of stmt.iterate(...filter.params)) {
+    const tags = splitGenreTags(row.genre)
+    if (!tags.length) continue
+    for (const name of tags) {
+      if (name === '未知风格') continue
+      const id = genreToId(name)
+      let entry = map.get(id)
+      if (!entry) {
+        entry = {
+          id,
+          name,
+          trackCount: 0,
+          artistSet: new Set(),
+          latestMtime: 0,
+          coverPath: '',
+        }
+        map.set(id, entry)
+      }
+      entry.trackCount += 1
+      if (row.artist) entry.artistSet.add(row.artist)
+      if ((row.mtime || 0) > entry.latestMtime) entry.latestMtime = row.mtime || 0
+      if (!entry.coverPath && row.has_picture) entry.coverPath = row.file_path
+    }
+  }
+
+  const allItems = [...map.values()].map((g) => ({
+    id: g.id,
+    name: g.name,
+    trackCount: g.trackCount,
+    artistCount: g.artistSet.size,
+    latestMtime: g.latestMtime,
+    coverPath: g.coverPath,
+  }))
+  const agg = {
+    db,
+    versionKey,
+    allItems,
+    sortedBy: new Map(),
+  }
+  setBoundedMapEntry(genresAggCache, dirsKey, agg, AGG_CACHE_MAX_DIRS)
+  return agg
+}
+
 /**
  * 风格聚合（一首歌可属多个标签）；排除「未知风格」
  */
@@ -1870,58 +2596,25 @@ export function queryGenres(opts = {}) {
   const filter = buildDirSqlFilter(dirs)
   if (!filter) return { items: [], total: 0, page, limit }
 
-  const rows = db.prepare(`
-    SELECT file_path, artist, genre, mtime, has_picture
-    FROM library_index
-    WHERE ${filter.where}
-  `).all(...filter.params)
-
-  const map = new Map()
+  const agg = getGenresAggregate(db, dirs, filter)
   const q = String(opts.q || '').trim().toLowerCase()
-  for (const row of rows) {
-    const tags = splitGenreTags(row.genre)
-    if (!tags.length) continue
-    for (const name of tags) {
-      if (name === '未知风格') continue
-      if (q && !name.toLowerCase().includes(q)) continue
-      const id = genreToId(name)
-      if (!map.has(id)) {
-        map.set(id, {
-          id,
-          name,
-          trackCount: 0,
-          artistSet: new Set(),
-          latestMtime: 0,
-          coverPath: '',
-        })
-      }
-      const entry = map.get(id)
-      entry.trackCount += 1
-      if (row.artist) entry.artistSet.add(row.artist)
-      if ((row.mtime || 0) > entry.latestMtime) entry.latestMtime = row.mtime || 0
-      if (!entry.coverPath && row.has_picture) entry.coverPath = row.file_path
+  const sort = String(opts.sort || 'count')
+
+  let sorted
+  if (!q) {
+    sorted = agg.sortedBy.get(sort)
+    if (!sorted) {
+      sorted = sortGenreItems(agg.allItems, sort)
+      agg.sortedBy.set(sort, sorted)
     }
+  } else {
+    const filtered = agg.allItems.filter((g) => g.name.toLowerCase().includes(q))
+    sorted = sortGenreItems(filtered, sort)
   }
 
-  let items = [...map.values()].map((g) => ({
-    id: g.id,
-    name: g.name,
-    trackCount: g.trackCount,
-    artistCount: g.artistSet.size,
-    latestMtime: g.latestMtime,
-    coverPath: g.coverPath,
-  }))
-
-  const sort = String(opts.sort || 'count')
-  items.sort((a, b) => {
-    if (sort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
-    if (sort === 'recent') return (b.latestMtime || 0) - (a.latestMtime || 0)
-    return b.trackCount - a.trackCount || (b.latestMtime || 0) - (a.latestMtime || 0)
-  })
-
-  const total = items.length
+  const total = sorted.length
   const start = (page - 1) * limit
-  items = items.slice(start, start + limit)
+  const items = sorted.slice(start, start + limit)
   return { items, total, page, limit }
 }
 

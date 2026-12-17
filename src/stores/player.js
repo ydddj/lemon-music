@@ -14,6 +14,7 @@ import {
 } from '../utils/playUrlCache.js'
 import {
   getCachedAudioObjectUrl,
+  cancelScheduledPlayAudioStores,
   scheduleStorePlayAudio,
   setPlayAudioCachePrefs,
   getPlayAudioCacheStats,
@@ -41,7 +42,7 @@ import {
   ROAM_PICK_SIZE,
   ROAM_REFILL_THRESHOLD,
 } from './library.js'
-import { parseLyricRich, lyricHasWords, lyricHasTiming, synthesizeWordTimings, resolveActiveWordIndex, getLyricLineEndTime } from '../utils/lrc.js'
+import { parseLyricRich, lyricHasWords, lyricHasTiming, synthesizeWordTimings, resolveActiveWordIndex, getLyricLineEndTime, findActiveLyricIndex } from '../utils/lrc.js'
 import { formatArtists } from '../utils/text.js'
 import { getTrackFilePath, isLocalTrack, isSameTrackPath } from '../utils/trackPath.js'
 import { currentUser } from '../utils/auth.js'
@@ -75,7 +76,6 @@ import { isPwaStandalone } from '../utils/pwa.js'
 import { logRuntime, snapshotAudioError } from '../utils/runtimeLog.js'
 import {
   isConstrainedNetwork,
-  isCellularNetwork,
   isTouchMobileDevice,
   isLocalNetworkAccess,
 } from '../utils/device.js'
@@ -248,8 +248,8 @@ export async function setVisualizerStyle(_style) {
   visualizerStyle.value = 'classic'
 }
 /**
- * 本地流畅转码：开启后公网本地 FLAC 等优先转 AAC（弱网/车机更稳）。
- * 关闭时默认直出原格式；公网卡住会临时转码重试，不改本开关。
+ * 弱网自动转码：开启后弱网（含公网远程访问）下本地 FLAC 等优先转 AAC。
+ * 关闭时默认直出原格式；卡住可弹窗询问，不改本开关。
  */
 export const smoothStreamEnabled = ref(false)
 export const PLAYER_SMOOTH_STREAM_KEY = 'player.smoothStream'
@@ -275,6 +275,7 @@ let weakNetSmoothPromptMutedUntil = 0
 const WEAK_NET_SMOOTH_PROMPT_COOLDOWN_MS = 45 * 60 * 1000
 /** 公网本地曲：本会话内已做过「单次流畅转码」静默重试的曲目，避免每首都弹窗 */
 const localWanSilentSmoothKeys = new Set()
+let localStallSmoothRetryTrackKey = ''
 
 function shouldOfferWeakNetSmoothPrompt() {
   if (smoothStreamEnabled.value) return false
@@ -310,15 +311,15 @@ function canSilentSmoothRetryLocal(item, source, reason = 'error') {
 }
 
 /**
- * 公网本地直出硬失败：静默 forceSmoothLocalOnce 一次。
- * 开播卡住（stall）不调用——改为弹窗询问是否开启「本地转码」。
+ * 弱网本地直出硬失败：静默 forceSmoothLocalOnce 一次。
+ * 开播卡住（stall）不调用——改为弹窗询问是否开启「弱网自动转码」。
  * @returns {Promise<boolean>} 是否已发起静默重试
  */
 async function trySilentSmoothRetryLocal(idx, item, source, reason = 'error') {
   if (!canSilentSmoothRetryLocal(item, source, reason)) return false
   const key = getTrackKey(item, source || item.source || 'local')
   localWanSilentSmoothKeys.add(key)
-  showPlayerNotice('原格式无法直出，正在改用流畅转码重试…', 5000)
+  showPlayerNotice('原格式无法直出，正在改用弱网转码重试…', 5000)
   logPlayerIssue('warn', 'public local silent smooth retry', {
     event: 'track.fallback.silent-smooth',
     reason,
@@ -333,7 +334,7 @@ async function trySilentSmoothRetryLocal(idx, item, source, reason = 'error') {
 }
 
 /**
- * 弹窗询问是否长期开启「本地转码」（仅本地曲、公网）。
+ * 弹窗询问是否长期开启「弱网自动转码」（仅本地曲、非局域网）。
  * 在线音源卡顿来自 NAS→平台 CDN，开转码帮不上忙。
  * 卡住时询问；解码硬失败才静默单次转码。
  * @returns {'enabled'|'declined'|'skip'}
@@ -343,17 +344,17 @@ async function maybeOfferSmoothStreamOnWeakNet(isLocalTrackNow) {
   if (!shouldOfferWeakNetSmoothPrompt()) return 'skip'
   const constrained = isConstrainedNetwork()
   const ok = await appConfirm({
-    title: constrained ? '弱网播放' : '公网播放较慢',
+    title: constrained ? '弱网播放' : '远程播放较慢',
     message: constrained
-      ? '当前网络受限，本地高码率直出易卡顿。是否开启「本地转码」？'
-      : '公网访问服务器本地高码率直出较慢。是否开启「本地转码」，让后续本地曲更稳？',
-    hint: '开启后公网本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
+      ? '当前网络受限，本地高码率直出易卡顿。是否开启「弱网自动转码」？'
+      : '远程访问服务器本地高码率直出较慢。是否开启「弱网自动转码」，让后续本地曲更稳？',
+    hint: '开启后弱网下本地 FLAC 等会优先转约 128k AAC。仅影响本地文件，在线试听仍按「试听音质」。',
     confirmText: '开启',
     cancelText: '暂不',
   })
   if (ok) {
     await enableSmoothStreamForWeakNet()
-    showPlayerNotice('已开启转码，正在重试播放…', 5500)
+    showPlayerNotice('已开启弱网自动转码，正在重试播放…', 5500)
     return 'enabled'
   }
   weakNetSmoothPromptMutedUntil = Date.now() + WEAK_NET_SMOOTH_PROMPT_COOLDOWN_MS
@@ -375,7 +376,31 @@ function markCurrentPlayComboFailed() {
   failedPlayCombos.add(playComboKey(currentPlaySourceApiId, plat, currentPlayQuality.value || getPlayQuality()))
 }
 
-/** 播放卡住/出错：公网本地先静默转码；再考虑弹窗；在线换平台/音源；电台/播客只重连 */
+/** 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。 */
+async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
+  if (!smoothStreamEnabled.value || !item) return false
+  const ext = fileExtOf(getTrackFilePath(item))
+  if (!LOCAL_REPAIR_EXTS.has(ext) || localTrackNeedsForcedSmooth(item, ext)) return false
+  if (String(currentPlayQuality.value || '').toLowerCase() === 'smooth') return false
+
+  const key = getTrackKey(item, source || item.source || 'local')
+  if (!key || localStallSmoothRetryTrackKey === key) return false
+  localStallSmoothRetryTrackKey = key
+  logPlayerIssue('warn', 'local playback stalled; retrying with smooth transcode', {
+    event: 'track.fallback.auto-smooth',
+    key,
+    ext,
+    resumeTime,
+  })
+  await playTrackAt(idx, {
+    fromHistory: true,
+    resumeTime: Math.max(0, Number(resumeTime) || 0),
+    forceSmoothLocalOnce: true,
+  })
+  return true
+}
+
+/** 播放卡住/解码错误时恢复当前曲；在线曲再按平台/音源回退。 */
 async function retryCurrentTrackBeforeSkip(reason = 'stall') {
   if (trackFallbackRetryDepth > 0 || playNextAutoDepth > 0) return false
   const idx = currentQueueIndex.value
@@ -409,7 +434,10 @@ async function retryCurrentTrackBeforeSkip(reason = 'stall') {
     }
 
     if (isLocal) {
-      // 公网：解码硬失败才静默转 AAC；卡住先问是否开「本地转码」，避免 FLAC 误切
+      // 转码未处理（功能关闭、已尝试或格式不支持）时，保留原有错误恢复流程。
+      if (reason === 'stall' && await tryAutoSmoothRetryLocal(idx, item, source, 0)) {
+        return true
+      }
       if (reason === 'error' && await trySilentSmoothRetryLocal(idx, item, source, reason)) {
         return true
       }
@@ -429,7 +457,7 @@ async function retryCurrentTrackBeforeSkip(reason = 'stall') {
       return true
     }
 
-    // 在线曲：绝不弹本地转码「弱网」窗
+    // 在线曲：绝不弹「弱网自动转码」窗
     markCurrentPlayComboFailed()
     const tip = reason === 'error'
       ? '在线音源中断，正在换平台/音源重试…'
@@ -527,10 +555,10 @@ function tickPlayStatSession() {
 const LOCAL_SMOOTH_EXTS = new Set([
   'flac', 'wav', 'aiff', 'aif', 'ape', 'dsf', 'dff', 'wv', 'tak',
 ])
-/** 浏览器无法直出，始终走服务端转码（与「本地转码」开关无关） */
+/** 浏览器无法直出，始终走服务端转码（与「弱网自动转码」开关无关） */
 const LOCAL_FORCE_TRANSCODE_EXTS = new Set(['ape', 'dsf', 'dff', 'alac'])
 /**
- * 直出失败后即使关了「本地转码」也允许转 AAC 修复。
+ * 直出失败后即使关了「弱网自动转码」也允许转 AAC 修复。
  * M4A 常装 ALAC/杜比，浏览器解不了；WMA 同理。
  */
 const LOCAL_ALWAYS_REPAIR_EXTS = new Set(['m4a', 'aac', 'alac', 'mp4', 'wma'])
@@ -1032,10 +1060,13 @@ export function peekPlaybackTime() {
   return Number.isFinite(fallback) ? fallback : 0
 }
 let inited = false
+let playerSettingsReadyPromise = null
 /** 是否已加载可播放的媒体地址（避免 audio.src='' 被解析成页面 URL 误判） */
 let hasMediaSrc = false
 /** 进度跳转进行中：error 时勿立刻弹「链接失效」，交给 commitSeek 恢复 */
 let seekInProgress = false
+let lastUserSeekAt = 0
+let lastUserSeekTarget = 0
 /** 中途 audio.error 自动跳歌，防抖避免连触发 */
 let mediaErrorAutoSkipInFlight = false
 let mediaErrorAutoSkipTimer = null
@@ -1112,6 +1143,8 @@ let pendingBackgroundAutoplayResume = false
 let pendingRoamFinishedKey = ''
 /** 假 ended（时长低估）续播次数，防止死循环 */
 let falseEndedRecoverCount = 0
+let verifiedAudioDuration = { trackKey: '', seconds: 0, sourceSeconds: 0 }
+const remoteDurationByTrack = new Map()
 
 function isDocumentHidden() {
   try {
@@ -2301,7 +2334,7 @@ function shouldAvoidWebAudio() {
   // 频谱关闭 / 后台临时改原生：不创建 AudioContext
   if (backgroundNativeOverride || !visualizerEnabled.value) return true
   // 手机端整机禁用 Web Audio 直通（含频谱），避免无线 CarPlay 幽灵节点
-  // 桌面端即使用「本地转码」也继续挂频谱
+  // 桌面端即使用「弱网自动转码」也继续挂频谱
   if (isMobileAudioClient()) return true
   return false
 }
@@ -2322,7 +2355,9 @@ function recreateMainAudioElement() {
 
 const DEFAULT_PLAY_QUALITY = PLAY_QUALITY_ORIGINAL
 export const PLAYER_PLAY_QUALITY_KEY = 'player.playQuality'
+/** @deprecated 已合并为单一试听音质，保留键名仅兼容旧设置读取 */
 export const PLAYER_PLAY_QUALITY_WIFI_KEY = 'player.playQualityWifi'
+/** @deprecated 已合并为单一试听音质 */
 export const PLAYER_PLAY_QUALITY_MOBILE_KEY = 'player.playQualityMobile'
 export { PLAY_QUALITY_ORIGINAL }
 
@@ -2338,19 +2373,12 @@ export const PLAY_QUALITY_OPTIONS = [
 /** @deprecated 兼容旧引用，等同 PLAY_QUALITY_OPTIONS */
 export const LISTEN_QUALITY_OPTIONS = PLAY_QUALITY_OPTIONS
 
-/** 当前网络下生效的试听音质（由 WiFi / 移动流量偏好推导） */
+/** 全局试听音质（不再按 WiFi / 流量分档） */
 export const playQuality = ref(DEFAULT_PLAY_QUALITY)
-/** Wi‑Fi / 有线偏好（默认原格式） */
-export const playQualityWifi = ref(DEFAULT_PLAY_QUALITY)
-/** 移动流量偏好（默认 128，省流量） */
-export const playQualityMobile = ref('128k')
-/** 当前试听网络档：wifi | mobile */
-export const playNetworkProfile = ref('wifi')
 /** 跨平台同音质补源（默认开） */
 export const crossPlatformSupplement = ref(true)
 /** >0 时静默换平台/音源（推荐歌单取歌等），前台只显示「取歌中」类提示 */
 let quietPlayDepth = 0
-let networkPlayQualityBound = false
 
 function noticeUnlessQuiet(text, ms = 10000) {
   if (quietPlayDepth > 0) return
@@ -2375,45 +2403,33 @@ export function normalizeListenQuality(raw) {
   return DEFAULT_PLAY_QUALITY
 }
 
-function refreshPlayNetworkProfile() {
-  const cellular = isCellularNetwork()
-  playNetworkProfile.value = cellular ? 'mobile' : 'wifi'
-  playQuality.value = normalizeListenQuality(
-    cellular ? playQualityMobile.value : playQualityWifi.value,
-  )
-  return playQuality.value
+/** 从设置映射解析单一试听音质（兼容旧 WiFi/流量分键） */
+function resolvePlayQualityFromSettingsMap(s = {}) {
+  const primary = s[PLAYER_PLAY_QUALITY_KEY]
+  if (primary != null && String(primary).trim() !== '') {
+    return normalizeListenQuality(primary)
+  }
+  const wifi = s[PLAYER_PLAY_QUALITY_WIFI_KEY]
+  if (wifi != null && String(wifi).trim() !== '') {
+    return normalizeListenQuality(wifi)
+  }
+  const mobile = s[PLAYER_PLAY_QUALITY_MOBILE_KEY]
+  if (mobile != null && String(mobile).trim() !== '') {
+    return normalizeListenQuality(mobile)
+  }
+  return DEFAULT_PLAY_QUALITY
 }
 
 export function getPlayQuality() {
-  // 按当前网络选用 WiFi / 移动流量偏好；「本地转码」只作用于本地文件
-  return normalizeListenQuality(
-    playNetworkProfile.value === 'mobile' ? playQualityMobile.value : playQualityWifi.value,
-  )
+  return normalizeListenQuality(playQuality.value)
 }
 
-function bindNetworkPlayQualityWatcher() {
-  if (networkPlayQualityBound || typeof navigator === 'undefined') return
-  networkPlayQualityBound = true
-  const onChange = () => {
-    const prev = playQuality.value
-    const next = refreshPlayNetworkProfile()
-    if (prev !== next) {
-      // 仅提示，不打断当前曲；下一首起按新偏好取链
-      noticeUnlessQuiet(
-        playNetworkProfile.value === 'mobile'
-          ? `已切换移动流量试听：${playQualityLabel(next)}`
-          : `已切换 WiFi 试听：${playQualityLabel(next)}`,
-        3500,
-      )
-    }
-  }
+export async function setPlayQuality(q) {
+  playQuality.value = normalizeListenQuality(q)
   try {
-    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection
-    c?.addEventListener?.('change', onChange)
+    await api.settings.update({ [PLAYER_PLAY_QUALITY_KEY]: playQuality.value })
   } catch {}
-  try {
-    window.addEventListener('online', onChange)
-  } catch {}
+  return playQuality.value
 }
 
 function listTrackQualities(item) {
@@ -2621,10 +2637,27 @@ function bindAudioElementEvents(el) {
     if (isSilentUnlockPlayback(el)) return
     // 假 ended：标称时长偏短但缓冲/元数据明显还有尾巴 → 续播，勿当成曲终
     try {
+      const endedTrackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || 'local')
       const t = Number(el.currentTime) || 0
       const extent = resolveMediaExtentSec(el)
       const meta = resolveTrackDurationSec(currentPlaying.value)
-      const more = Math.max(extent, meta)
+      const matchingDuration = verifiedAudioDuration.trackKey === endedTrackKey
+        ? verifiedAudioDuration
+        : null
+      const verifiedDuration = matchingDuration?.sourceSeconds || matchingDuration?.seconds || 0
+      const more = verifiedDuration || Math.max(extent, meta)
+      if (lastUserSeekAt && Date.now() - lastUserSeekAt < 120000) {
+        logPlayerIssue('warn', 'track ended shortly after seeking', {
+          event: 'track.ended.after-seek',
+          seekTargetSec: lastUserSeekTarget,
+          currentTimeSec: t,
+          browserDurationSec: Number(el.duration) || 0,
+          verifiedDurationSec: verifiedDuration,
+          trackDurationSec: meta,
+          mediaExtentSec: extent,
+          source: currentPlayPlatform.value,
+        })
+      }
       if (
         more > t + 1.25
         && !endedHandling
@@ -3110,7 +3143,7 @@ export function getCurrentPlayStreamRel() {
   if (!item) return ''
   const source = currentPlayPlatform.value || item.source || ''
   const quality = currentPlayQuality.value || getPlayQuality() || '128k'
-  return normalizePlayStreamRel(getCachedPlayUrl(item, source, quality))
+  return normalizePlayStreamRel(getCachedPlayUrl(item, source, quality, currentPlaySourceApiId))
 }
 
 function resolveQueueIndexForCurrent() {
@@ -3200,7 +3233,8 @@ function allowMediaSessionAfterUserPlay() {
 function syncMediaSessionPlaybackState() {
   if (!isBackgroundPlayActive() || !('mediaSession' in navigator)) return
   try {
-    navigator.mediaSession.playbackState = (isPaused.value || isBuffering.value) ? 'paused' : 'playing'
+    const playing = Boolean(audio && !audio.paused && !isPaused.value && !isBuffering.value)
+    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused'
   } catch {}
 }
 
@@ -4678,6 +4712,26 @@ function resolveMediaExtentSec(el = audio) {
  */
 function syncDurationFromAudio() {
   if (!audio) return
+  const activeTrackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
+  if (verifiedAudioDuration.trackKey === activeTrackKey && verifiedAudioDuration.seconds > 0) {
+    const playingTime = Number(audio.currentTime) || 0
+    if (playingTime > verifiedAudioDuration.seconds + 0.25) {
+      if (!verifiedAudioDuration.underreportedLogged) {
+        logPlayerIssue('warn', 'audio playback exceeded reported duration', {
+          event: 'duration.underreported',
+          sourceDurationSec: verifiedAudioDuration.seconds,
+          browserDurationSec: Number(audio.duration) || 0,
+          currentTimeSec: playingTime,
+          source: currentPlayPlatform.value,
+        })
+        verifiedAudioDuration.underreportedLogged = true
+      }
+      verifiedAudioDuration.sourceSeconds = playingTime
+      verifiedAudioDuration.seconds = playingTime + 1.5
+    }
+    duration.value = verifiedAudioDuration.seconds
+    return
+  }
   const raw = Number(audio.duration)
   // Infinity / NaN（直播、部分流式未就绪）：不要覆盖已有占位
   if (!Number.isFinite(raw) || raw <= 0 || raw >= 86400) return
@@ -4970,10 +5024,12 @@ async function playUrlAndVerifyFull(item, source, {
   quality,
 } = {}) {
   const q = quality || resolveTrackPlayQuality(item)
-  clearCachedPlayUrl(item, source, q)
+  clearCachedPlayUrl(item, source, q, sourceApiId)
+  let resolvedSourceApiId = sourceApiId
   const url = await resolvePlayUrl(item, source, q, {
     skipSourceIds,
     sourceApiId: sourceApiId || undefined,
+    onResolvedMeta: (meta) => { resolvedSourceApiId = meta.sourceApiId || resolvedSourceApiId },
     intent,
     // 指定音源≠强制清缓存；仅换源跳过列表 / 显式刷新时才 bypass
     refresh: Boolean(skipSourceIds?.length),
@@ -4982,21 +5038,21 @@ async function playUrlAndVerifyFull(item, source, {
   if (intent != null && intent !== playIntentToken) return { ok: false, aborted: true }
   let activeUrl = url
   try {
-    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q })
+    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q, sourceApiId: resolvedSourceApiId })
   } catch (e) {
     if (e?.aborted || (intent != null && intent !== playIntentToken)) throw e
     if (isPlayProxyUrl(activeUrl) || isAutoplayBlockedError(e) || !isRetryablePlayError(e)) throw e
-    const companion = getPlayUrlCompanion(playUrlCacheKey(item, source, q))
+    const companion = getPlayUrlCompanion(playUrlCacheKey(item, source, q, resolvedSourceApiId))
     const proxyUrl = companion?.proxyUrl || buildClientPlayProxyUrl(companion?.directUrl || activeUrl, source)
     if (!proxyUrl || urlsMatch(proxyUrl, activeUrl)) throw e
-    recoverPlaybackPipeline(getTrackKey(item, source), item, source, q)
+    recoverPlaybackPipeline(getTrackKey(item, source), item, source, q, resolvedSourceApiId)
     activeUrl = proxyUrl
-    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q })
+    await startPlaybackFromUrl(activeUrl, { item, source, isLocal: false, quality: q, sourceApiId: resolvedSourceApiId })
   }
   const actual = await waitForAudioDuration()
   const expected = parseClipDuration(item.interval || item.duration)
   const preview = detectPreviewClip(actual, expected)
-  const sourceId = currentPlaySourceApiId || sourceApiId || ''
+  const sourceId = resolvedSourceApiId || currentPlaySourceApiId || sourceApiId || ''
   const platform = item.source || source || ''
   const reportSongId = item.songId || item.songmid || item.hash || item.copyrightId || item.id || ''
   if (sourceId) {
@@ -5008,10 +5064,10 @@ async function playUrlAndVerifyFull(item, source, {
     }).catch(() => {})
   }
   if (preview) {
-    clearCachedPlayUrl(item, source, q)
+    clearCachedPlayUrl(item, source, q, sourceId)
     return { ok: false, preview, sourceId, platform }
   }
-  setCachedPlayUrl(item, source, q, activeUrl)
+  setCachedPlayUrl(item, source, q, activeUrl, sourceId)
   setCurrentPlayMeta({ platform: platform || source || '', quality: q })
   return { ok: true, platform, sourceId, quality: q }
 }
@@ -5113,8 +5169,12 @@ async function autoSwitchFromPreview(item, source, failedSourceId) {
     }
   }
 
-  if (token === previewSwitchToken) {
-    showPlayerNotice('各音源/平台多为试听或无法完整播放，请更换或激活其它音源', 8000)
+  if (token === previewSwitchToken && intent === playIntentToken) {
+    // No complete source was found. Stop the preview and move on silently.
+    previewWarnedTrackKey = getTrackKey(item, source)
+    try { audio?.pause() } catch {}
+    isPaused.value = true
+    await playNextAuto()
   }
   return false
 }
@@ -5144,20 +5204,25 @@ function maybeWarnPreviewClip(item, source) {
     if (sourceId) api.source.reportHealth(sourceId, true, platform, reportExtra).catch(() => {})
     if (previewSwitchInFlight) {
       previewWarnedTrackKey = trackKey
-      showPlayerNotice(formatPreviewClipMessage(info))
+      try { audio?.pause() } catch {}
+      isPaused.value = true
       return
     }
     previewSwitchInFlight = true
+    const switchIntent = playIntentToken
+    // Don't let a known preview/ad clip play while alternate sources are being checked.
+    try { audio?.pause() } catch {}
+    isPaused.value = true
     autoSwitchFromPreview(item, source, sourceId)
       .then((switched) => {
-        if (!switched) {
-          previewWarnedTrackKey = trackKey
-          showPlayerNotice(formatPreviewClipMessage(info))
-        }
+        if (!switched && switchIntent === playIntentToken) previewWarnedTrackKey = trackKey
       })
       .catch(() => {
         previewWarnedTrackKey = trackKey
-        showPlayerNotice(formatPreviewClipMessage(info))
+        if (playIntentToken !== switchIntent) return
+        try { audio?.pause() } catch {}
+        isPaused.value = true
+        return playNextAuto()
       })
       .finally(() => {
         previewSwitchInFlight = false
@@ -5243,7 +5308,7 @@ function maybePrefetchNextPlayUrl() {
     {},
   )
   const cacheQuality = localSmooth ? `${String(quality || '').replace(/:smooth$/, '')}:smooth` : quality
-  if (getCachedPlayUrl(item, source, cacheQuality) || getCachedPlayUrl(item, source, quality)) {
+  if (getCachedPlayUrl(item, source, cacheQuality, currentPlaySourceApiId) || getCachedPlayUrl(item, source, quality, currentPlaySourceApiId)) {
     nextUrlPrefetchKey = trackKey
     return
   }
@@ -5251,11 +5316,15 @@ function maybePrefetchNextPlayUrl() {
   nextUrlPrefetchKey = trackKey
   nextUrlPrefetchInFlight = true
   const intentAtStart = playIntentToken
-  resolvePlayUrl(item, source, quality, { intent: intentAtStart })
+  let resolvedSourceApiId = ''
+  resolvePlayUrl(item, source, quality, {
+    intent: intentAtStart,
+    onResolvedMeta: (meta) => { resolvedSourceApiId = meta.sourceApiId || '' },
+  })
     .then((url) => {
       if (!url || intentAtStart !== playIntentToken) return
-      rememberLoadedPlayUrl(item, source, url, cacheQuality)
-      if (cacheQuality !== quality) rememberLoadedPlayUrl(item, source, url, quality)
+      rememberLoadedPlayUrl(item, source, url, cacheQuality, resolvedSourceApiId)
+      if (cacheQuality !== quality) rememberLoadedPlayUrl(item, source, url, quality, resolvedSourceApiId)
     })
     .catch(() => {
       if (nextUrlPrefetchKey === trackKey) nextUrlPrefetchKey = ''
@@ -5317,9 +5386,7 @@ export function initPlayer() {
   applyAudioOutput()
 
   restoreSessionState()
-  loadPlayerSettings()
-  bindNetworkPlayQualityWatcher()
-  refreshPlayNetworkProfile()
+  ensurePlayerSettingsReady()
 
   window.addEventListener('beforeunload', () => {
     saveQueueState({ immediate: true })
@@ -5369,9 +5436,25 @@ export function initPlayer() {
       // 桌面：回前台恢复频谱直通
       ensureAudioContextRunning().then(() => ensurePlaybackGraph()).catch(() => {})
     } else if ((isBackgroundPlayActive() || isMobileAudioClient()) && audio && !isPaused.value && !dlnaCastingUdn.value) {
-      if (audio.paused) audio.play().catch(() => {})
-      syncMediaSessionPlaybackState()
-      syncMediaSessionPosition()
+      if (audio.paused) {
+        playAudioWithBackgroundRetry(audio)
+          .then(() => {
+            if (!audio || !hasMediaSrc) return
+            isPaused.value = false
+            pendingBackgroundAutoplayResume = false
+            playerError.value = ''
+            endPlaybackBuffer()
+            syncMediaSessionPlaybackState()
+            syncMediaSessionPosition()
+          })
+          .catch(() => {
+            pendingBackgroundAutoplayResume = true
+            syncMediaSessionPlaybackState()
+          })
+      } else {
+        syncMediaSessionPlaybackState()
+        syncMediaSessionPosition()
+      }
     }
   })
   window.addEventListener('pagehide', () => {
@@ -5612,7 +5695,7 @@ function scheduleMediaErrorAutoSkip(reason = '') {
         localNoSmooth
           ? (isLocalNetworkAccess()
             ? '本地原文件播放中断，已跳过本曲'
-            : '公网本地直出中断。可在设置开启「本地转码」，已跳过本曲')
+            : '远程本地直出中断。可在设置开启「弱网自动转码」，已跳过本曲')
           : '当前曲目各平台/音源暂不可用，已跳过',
         5500,
       )
@@ -5747,23 +5830,11 @@ export async function applyPlayerSettingsFromMap(settings = {}) {
     try { await api.settings.update({ 'player.visualizer': 'false' }) } catch {}
   }
   {
-    const legacy = normalizeListenQuality(s[PLAYER_PLAY_QUALITY_KEY])
-    const hasWifi = s[PLAYER_PLAY_QUALITY_WIFI_KEY] != null && String(s[PLAYER_PLAY_QUALITY_WIFI_KEY]).trim() !== ''
-    const hasMobile = s[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null && String(s[PLAYER_PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
-    playQualityWifi.value = hasWifi
-      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_WIFI_KEY])
-      : legacy
-    playQualityMobile.value = hasMobile
-      ? normalizeListenQuality(s[PLAYER_PLAY_QUALITY_MOBILE_KEY])
-      : (hasWifi ? '128k' : legacy)
-    refreshPlayNetworkProfile()
-    if (!hasWifi || !hasMobile) {
+    const next = resolvePlayQualityFromSettingsMap(s)
+    playQuality.value = next
+    if (normalizeListenQuality(s[PLAYER_PLAY_QUALITY_KEY]) !== next) {
       try {
-        await api.settings.update({
-          [PLAYER_PLAY_QUALITY_WIFI_KEY]: playQualityWifi.value,
-          [PLAYER_PLAY_QUALITY_MOBILE_KEY]: playQualityMobile.value,
-          [PLAYER_PLAY_QUALITY_KEY]: playQuality.value,
-        })
+        await api.settings.update({ [PLAYER_PLAY_QUALITY_KEY]: next })
       } catch {}
     }
   }
@@ -5822,19 +5893,10 @@ export async function loadVisualizerSetting() {
 export async function loadPlayQualitySetting() {
   try {
     const settings = await api.settings.get()
-    const legacy = normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_KEY])
-    playQualityWifi.value = settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null
-      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_WIFI_KEY])
-      : legacy
-    playQualityMobile.value = settings[PLAYER_PLAY_QUALITY_MOBILE_KEY] != null
-      ? normalizeListenQuality(settings[PLAYER_PLAY_QUALITY_MOBILE_KEY])
-      : (settings[PLAYER_PLAY_QUALITY_WIFI_KEY] != null ? '128k' : legacy)
-    refreshPlayNetworkProfile()
+    playQuality.value = resolvePlayQualityFromSettingsMap(settings)
     crossPlatformSupplement.value = settings['download.isUseOtherSource'] !== 'false'
   } catch {
-    playQualityWifi.value = DEFAULT_PLAY_QUALITY
-    playQualityMobile.value = '128k'
-    refreshPlayNetworkProfile()
+    playQuality.value = DEFAULT_PLAY_QUALITY
     crossPlatformSupplement.value = true
   }
 }
@@ -5901,6 +5963,13 @@ export async function clearAudioCache() {
 export { formatCacheBytes }
 
 /** 启动时只拉一次 /settings，再分发到封面/频谱/音质/转码/缓存 */
+function ensurePlayerSettingsReady() {
+  if (!playerSettingsReadyPromise) {
+    playerSettingsReadyPromise = loadPlayerSettings().catch(() => {})
+  }
+  return playerSettingsReadyPromise
+}
+
 export async function loadPlayerSettings() {
   let settings = {}
   try {
@@ -6039,8 +6108,8 @@ function fileExtOf(filePath) {
 }
 
 /**
- * 「本地转码」开关是否作用于当前本地文件。
- * 局域网内直出原文件（带宽足够）；APE/DSD 等浏览器无法直出仍转码。
+ * 「弱网自动转码」开关是否作用于当前本地文件。
+ * 网络良好（局域网）直出原文件；APE/DSD 等浏览器无法直出仍转码。
  */
 function localTrackNeedsForcedSmooth(item, ext = '') {
   const e = String(ext || fileExtOf(getTrackFilePath(item)) || '').toLowerCase()
@@ -6065,9 +6134,9 @@ function shouldTranscodeLocalExt(ext, { forceDirectLocal = false, forceSmoothLoc
   }
   // 未开开关：直出原格式（APE/DSD 除外）
   if (!smoothStreamEnabled.value) return false
-  // 局域网带宽够：即使开了开关也优先直出原文件（车机可再靠失败回退）
+  // 网络良好（局域网）：即使开了开关也优先直出原文件
   if (isLocalNetworkAccess()) return false
-  // 公网 + 已开「本地转码」：首轮就走 AAC，更稳
+  // 弱网 / 远程访问 + 已开「弱网自动转码」：首轮就走 AAC
   return LOCAL_SMOOTH_EXTS.has(ext)
 }
 
@@ -6155,8 +6224,11 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     return res.url || ''
   }
 
-  const cached = getCachedPlayUrl(item, source, quality)
-  if (cached && !options.refresh && !options.sourceApiId && !(options.skipSourceIds?.length)) return cached
+  const cached = getCachedPlayUrl(item, source, quality, options.sourceApiId || '')
+  if (cached && !options.refresh && !(options.skipSourceIds?.length)) {
+    options.onResolvedMeta?.({ url: cached, sourceApiId: options.sourceApiId || '' })
+    return cached
+  }
 
   const payload = buildPlayPayload(item, source, quality)
   if (options.sourceApiId) payload.sourceApiId = options.sourceApiId
@@ -6167,8 +6239,8 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     const res = await api.play.getUrl(payload, { signal: options.signal })
     if (options.intent != null && options.intent !== playIntentToken) return ''
     if (res.sourceInfo?.switched) notifySourceSwitch(res.sourceInfo)
-    if (res.sourceInfo?.id) currentPlaySourceApiId = res.sourceInfo.id
-    else if (options.sourceApiId) currentPlaySourceApiId = options.sourceApiId
+    const resolvedSourceApiId = res.sourceInfo?.id || options.sourceApiId || ''
+    if (resolvedSourceApiId) currentPlaySourceApiId = resolvedSourceApiId
     const proxyUrl = res.proxyUrl || ''
     const directUrl = res.directUrl || ''
     // 直连排第一（HTTPS CDN）；无直连再用服务端给的 url / 代理
@@ -6180,12 +6252,18 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     const fallbackProxy = proxyUrl || buildClientPlayProxyUrl(directUrl || url, source || item?.source || '')
     // 记下代理兜底：直连失败（CORS/解码/过期）再切代理，对齐 lxserver
     if (url || fallbackProxy || directUrl) {
-      setPlayUrlCompanion(playUrlCacheKey(item, source, quality), {
+      setPlayUrlCompanion(playUrlCacheKey(item, source, quality, resolvedSourceApiId), {
         proxyUrl: fallbackProxy,
         directUrl: directUrl || (isDirectCdnUrl(url) ? url : ''),
         mode: isDirectCdnUrl(url) ? 'direct' : 'proxy',
+        sourceApiId: resolvedSourceApiId,
       })
     }
+    options.onResolvedMeta?.({
+      url,
+      sourceApiId: resolvedSourceApiId,
+      actualDurationSec: Number(res.actualDurationSec) || 0,
+    })
     // 仅播放成功后再写入缓存（见 rememberLoadedPlayUrl），避免把失效链留下导致连点仍失败
     if (url && !(options.skipSourceIds?.length)) {
       currentPlayPlatform.value = String(source || item.source || '')
@@ -6227,9 +6305,11 @@ function canReuseLoadedAudio(url, item, source) {
 }
 
 /** 播放失败后重建管道：坏链缓存 + 卡死的 Audio 元素（刷新页面才好的主因） */
-function recoverPlaybackPipeline(trackKey, item, source, quality = getPlayQuality()) {
+function recoverPlaybackPipeline(trackKey, item, source, quality = getPlayQuality(), sourceApiId = currentPlaySourceApiId) {
   clearCachedPlayUrl(item, source, quality)
+  if (sourceApiId) clearCachedPlayUrl(item, source, quality, sourceApiId)
   clearCachedPlayUrl(item, source, `${quality}:smooth`)
+  if (sourceApiId) clearCachedPlayUrl(item, source, `${quality}:smooth`, sourceApiId)
   if (trackKey) destroyMediaAudioCacheEntry(trackKey)
   hasMediaSrc = false
   // 黑屏下重建会丢掉自动播放权限，下一曲连播必挂；优先原地复位
@@ -6245,7 +6325,7 @@ function recoverPlaybackPipeline(trackKey, item, source, quality = getPlayQualit
   applyAudioOutput()
 }
 
-async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal = false, quality = getPlayQuality() } = {}) {
+async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal = false, quality = getPlayQuality(), sourceApiId = '', actualDurationSec = 0 } = {}) {
   const intentAtStart = playIntentToken
   const stillCurrentIntent = () => intentAtStart === playIntentToken
   /** 本轮占用的元素；intent 取消时必须停它，不能只 pause 全局 audio（可能已被下一首换掉） */
@@ -6283,6 +6363,28 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
   bufferedEnd.value = 0
   if (item) applyDurationFallback(item)
   const authedUrl = withStreamAuth(url)
+  const suppliedDuration = Number(actualDurationSec)
+  if (!isLocal && suppliedDuration > 0 && suppliedDuration < 86400) {
+    verifiedAudioDuration = {
+      trackKey: getTrackKey(item, source || item?.source || ''),
+      seconds: suppliedDuration,
+      sourceSeconds: suppliedDuration,
+    }
+    duration.value = suppliedDuration
+  }
+  if (isLocal && /\/api\/play\/local(?:-ape|-smooth)?(?:\?|$)/.test(String(authedUrl))) {
+    fetch(authedUrl, { method: 'HEAD', credentials: 'include', cache: 'no-store' })
+      .then((res) => {
+        if (!res.ok || intentAtStart !== playIntentToken) return
+        const seconds = Number(res.headers.get('x-audio-duration'))
+        if (!(seconds > 0 && seconds < 86400)) return
+        const key = getTrackKey(item, source || item?.source || 'local')
+        if (key !== getTrackKey(currentPlaying.value, currentPlayPlatform.value || 'local')) return
+        verifiedAudioDuration = { trackKey: key, seconds, sourceSeconds: seconds }
+        duration.value = seconds
+      })
+      .catch(() => {})
+  }
   const srcChanged = !urlsMatch(audio.src, url) || Boolean(audio.error)
   // 同链复用且停在 ended/近结尾：必须重载，否则 early play 会从末尾闪播约 1 秒再 ended
   const durHint = Number(audio.duration) || 0
@@ -6504,7 +6606,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
   applyAudioOutput()
   // blob: 来自预缓存，勿写入短时 URL 缓存（会被 revoke）
   if (!/^(blob:|data:)/i.test(String(url || ''))) {
-    rememberLoadedPlayUrl(item, source, url, quality)
+    rememberLoadedPlayUrl(item, source, url, quality, sourceApiId)
   }
   {
     const local = Boolean(isLocal || isLocalTrack(item, source))
@@ -6535,6 +6637,11 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     const storeDelayMs = 90_000
     scheduleStorePlayAudio(item, source || item.source || 'local', storeQuality, authedUrl, {
       delayMs: storeDelayMs,
+      shouldStore: () => {
+        const playing = currentPlaying.value
+        return Boolean(playing)
+          && getTrackKey(playing, playing.source || source) === getTrackKey(item, source)
+      },
     })
   }
 
@@ -6734,6 +6841,29 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
     if (waited >= stallLimitMs) {
       endPlaybackBuffer()
       if (intent !== playIntentToken || token !== playbackKickToken) return
+      if (
+        (isMobileAudioClient() || isTouchMobileDevice())
+        && !liveKick
+        && !audio.error
+        && (Number(audio.currentTime) || 0) < 0.1
+        && audio.readyState >= 2
+      ) {
+        logPlayerIssue('warn', 'mobile playback stayed at zero; retaining current track for a user gesture', {
+          event: 'mobile.playback-not-started',
+          source,
+          readyState: Number(audio.readyState) || 0,
+          networkState: Number(audio.networkState) || 0,
+          bufferedEndSec: readBufferedEndSec(audio),
+          durationSec: Number(audio.duration) || 0,
+          paused: Boolean(audio.paused),
+        })
+        clearPlaybackKickWatch()
+        pendingBackgroundAutoplayResume = true
+        isPaused.value = true
+        endPlaybackBuffer()
+        showPlayerNotice('手机浏览器没有启动播放，请点播放继续', 6000)
+        return
+      }
       const retried = await retryCurrentTrackBeforeSkip('stall')
       if (retried) return
       if (liveKick) {
@@ -7602,6 +7732,8 @@ export async function playTrackAt(index, {
   fromAutoAdvance = false,
 } = {}) {
   if (index < 0 || index >= playQueue.value.length) return
+  await ensurePlayerSettingsReady()
+  if (index < 0 || index >= playQueue.value.length) return
 
   flushPlayStatSession({ fromAudio: true })
 
@@ -7614,6 +7746,9 @@ export async function playTrackAt(index, {
   }
 
   const { item, source } = playQueue.value[index]
+  // Do not let delayed whole-file cache downloads from previous tracks compete
+  // with the current local stream or accumulate during long listening sessions.
+  cancelScheduledPlayAudioStores()
   const trackKey = getTrackKey(item, source)
   // 尽早作废 pointerdown 静音 WAV 解锁，并标 loading，避免 finishUnlock 清掉真实 src
   const intent = ++playIntentToken
@@ -7658,6 +7793,7 @@ export async function playTrackAt(index, {
     enrichedItem.localPath = trackKey.slice(6)
   }
   currentPlaying.value = cleanTrackItem(enrichedItem)
+  verifiedAudioDuration = { trackKey: '', seconds: 0, sourceSeconds: 0 }
   setCoverUrl(item.picUrl || item.img || '')
   const filePath = getTrackFilePath(item)
   if (!coverUrl.value && filePath && item.hasPicture !== false) {
@@ -7748,11 +7884,11 @@ export async function playTrackAt(index, {
   const maxAttempts = isLocal ? 3 : 2
   const audioBrokenAtStart = Boolean(audio?.error)
 
-  async function playWithProxyFallback(url, playItem, playSource, quality, cacheQuality) {
+  async function playWithProxyFallback(url, playItem, playSource, quality, cacheQuality, sourceApiId = '', actualDurationSec = 0) {
     const local = isLocalTrack(playItem, playSource)
-    const companionKey = playUrlCacheKey(playItem, playSource, quality)
+    const companionKey = playUrlCacheKey(playItem, playSource, quality, sourceApiId)
     const companion = getPlayUrlCompanion(companionKey)
-      || getPlayUrlCompanion(playUrlCacheKey(playItem, playSource, cacheQuality))
+      || getPlayUrlCompanion(playUrlCacheKey(playItem, playSource, cacheQuality, sourceApiId))
     // 缓存若是旧代理链、但仍有直连：先直连（直连排第一）
     let primary = url
     if (
@@ -7771,6 +7907,8 @@ export async function playTrackAt(index, {
         source: playSource,
         isLocal: local,
         quality,
+        sourceApiId,
+        actualDurationSec,
       })
       // 直连「假成功」探测：约 1s 后仍无进度/已暂停/报错 → 切代理（对齐 lxserver）
       // 黑屏下定时器会被严重节流，易误判失败并触发重建管道，破坏锁屏连播
@@ -7810,21 +7948,24 @@ export async function playTrackAt(index, {
         || buildClientPlayProxyUrl(companion?.directUrl || primary, playSource)
       if (!proxyUrl || urlsMatch(proxyUrl, primary)) throw e
       // 直连失败 → 同源代理（对齐 lxserver 自动代理）
-      clearCachedPlayUrl(playItem, playSource, cacheQuality)
-      recoverPlaybackPipeline(getTrackKey(playItem, playSource), playItem, playSource, quality)
+      clearCachedPlayUrl(playItem, playSource, cacheQuality, sourceApiId)
+      recoverPlaybackPipeline(getTrackKey(playItem, playSource), playItem, playSource, quality, sourceApiId)
       await startPlaybackFromUrl(proxyUrl, {
         resumeTime,
         item: playItem,
         source: playSource,
         isLocal: false,
         quality,
+        sourceApiId,
+        actualDurationSec,
       })
-      rememberLoadedPlayUrl(playItem, playSource, proxyUrl, cacheQuality)
+      rememberLoadedPlayUrl(playItem, playSource, proxyUrl, cacheQuality, sourceApiId)
       setPlayUrlCompanion(companionKey, {
         ...(companion || {}),
         proxyUrl,
         directUrl: companion?.directUrl || (isDirectCdnUrl(primary) ? primary : ''),
         mode: 'proxy',
+        sourceApiId,
       })
     }
   }
@@ -7836,6 +7977,7 @@ export async function playTrackAt(index, {
     sourceApiId = '',
     skipSourceIds = [],
   } = {}) {
+    if (sourceApiId) currentPlaySourceApiId = sourceApiId
     const playKey = getTrackKey(playItem, playSource)
     const localUseSmooth = isLocalTrack(playItem, playSource)
       && !forceDirectLocal
@@ -7859,11 +8001,13 @@ export async function playTrackAt(index, {
         }
       } catch {}
     }
-    const cachedUrl = bypassCache ? '' : getCachedPlayUrl(playItem, playSource, cacheQuality)
+    const cachedUrl = bypassCache ? '' : getCachedPlayUrl(playItem, playSource, cacheQuality, sourceApiId)
+    let resolvedSourceApiId = sourceApiId
+    let resolvedDurationSec = remoteDurationByTrack.get(playKey) || 0
     const cachedMedia = cachedUrl ? takeMediaAudioCache(playKey, cachedUrl) : null
     if (cachedMedia) {
       await activateCachedAudio(cachedMedia, { resumeTime })
-      rememberLoadedPlayUrl(playItem, playSource, cachedUrl, cacheQuality)
+      rememberLoadedPlayUrl(playItem, playSource, cachedUrl, cacheQuality, sourceApiId)
       const local = isLocalTrack(playItem, playSource)
       setCurrentPlayMeta({
         platform: local ? 'local' : playSource,
@@ -7873,7 +8017,7 @@ export async function playTrackAt(index, {
         isLocal: local,
       })
     } else if (!bypassCache && canReuseLoadedAudio(cachedUrl, playItem, playSource)) {
-      await playWithProxyFallback(cachedUrl, playItem, playSource, quality, cacheQuality)
+      await playWithProxyFallback(cachedUrl, playItem, playSource, quality, cacheQuality, sourceApiId, resolvedDurationSec)
     } else {
       const url = cachedUrl || await resolvePlayUrl(playItem, playSource, quality, {
         signal: playUrlController.signal,
@@ -7883,9 +8027,20 @@ export async function playTrackAt(index, {
         forceSmoothLocal,
         sourceApiId: sourceApiId || undefined,
         skipSourceIds,
+        onResolvedMeta: (meta) => {
+          resolvedSourceApiId = meta.sourceApiId || resolvedSourceApiId
+          const foundDuration = Number(meta.actualDurationSec) || 0
+          if (foundDuration > 0 && foundDuration < 86400) {
+            resolvedDurationSec = foundDuration
+            remoteDurationByTrack.set(playKey, foundDuration)
+            while (remoteDurationByTrack.size > 500) {
+              remoteDurationByTrack.delete(remoteDurationByTrack.keys().next().value)
+            }
+          }
+        },
       })
       if (!url) throw new Error('获取播放链接失败')
-      await playWithProxyFallback(url, playItem, playSource, quality, cacheQuality)
+      await playWithProxyFallback(url, playItem, playSource, quality, cacheQuality, resolvedSourceApiId, resolvedDurationSec)
     }
   }
 
@@ -7934,7 +8089,7 @@ export async function playTrackAt(index, {
   try {
     let lastError = null
 
-    // —— 本地：默认直出原格式；仅「本地转码」开关 / 强制格式才走 AAC ——
+    // —— 本地：默认直出原格式；仅「弱网自动转码」开关 / 强制格式才走 AAC ——
     // APE / DSF / DFF 始终转码，不受开关影响
     if (isLocal) {
       const quality = preferredQuality
@@ -8172,7 +8327,6 @@ export async function playTrackAt(index, {
           try {
             await tryPlayAtQuality(playItem, playSource, quality, {
               forceRefresh: attempt > 0
-                || playSource !== source
                 || skipFailedCombos
                 || (qi === 0 && ai === 0 && audioBrokenAtStart),
               sourceApiId: sourceApiId || undefined,
@@ -8274,7 +8428,7 @@ export async function playTrackAt(index, {
           playerError.value = ''
           const tip = isLocalNetworkAccess()
             ? '局域网直出失败，已跳过本曲'
-            : '本地原文件暂时无法播放。可在设置开启「本地转码」后再试，已跳过本曲'
+            : '本地原文件暂时无法播放。可在设置开启「弱网自动转码」后再试，已跳过本曲'
           showPlayerNotice(tip, 6500)
           logPlayerIssue('warn', message || tip, { item, source, stage: 'playTrackAt.local-direct-skip' })
           playNextAutoDepth += 1
@@ -8295,7 +8449,7 @@ export async function playTrackAt(index, {
       if (isLocal && !preferLocalSmoothTranscode() && message) {
         const hint = isLocalNetworkAccess()
           ? '局域网直出失败，请检查文件或路径'
-          : '本地原文件暂时无法播放。可在设置中开启「本地转码」后重试'
+          : '本地原文件暂时无法播放。可在设置中开启「弱网自动转码」后重试'
         playerError.value = hint
         showPlayerNotice(hint, 6500)
       }
@@ -8337,7 +8491,7 @@ function getAudioElementError(el = audio) {
     if (code === 4) {
       return smoothStreamEnabled.value
         ? '本地文件暂时无法播放，请再点一次'
-        : '本地文件暂时无法播放。网络不佳时可在设置开启「本地转码」'
+        : '本地文件暂时无法播放。网络不佳时可在设置开启「弱网自动转码」'
     }
   }
   if (isLiveRadioPlaying() || isRadioItem(currentPlaying.value)) {
@@ -8755,14 +8909,22 @@ export function seekTo(time) {
   void commitSeek(time)
 }
 
+function getPlaybackDurationSec(el = audio) {
+  const trackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
+  if (
+    verifiedAudioDuration.trackKey === trackKey
+    && verifiedAudioDuration.seconds > 0
+  ) return verifiedAudioDuration.seconds
+  const media = Number(el?.duration)
+  if (Number.isFinite(media) && media > 0 && media < 86400) return media
+  return Number(duration.value) || 0
+}
+
 function clampSeekTime(time) {
   const t = Number(time)
   if (!Number.isFinite(t) || t < 0) return 0
   // 优先元素真实时长，与进度条总时长源一致
-  const media = Number(audio?.duration)
-  const max = (Number.isFinite(media) && media > 0)
-    ? media
-    : (Number(duration.value) || 0)
+  const max = getPlaybackDurationSec()
   // 贴尾 0.05s 极易落到「有进度无样本」的静音区；自然连播到此处却有声
   const tailPad = max > 8 ? 0.4 : 0.15
   if (max > 0.25) return Math.min(Math.max(0, t), Math.max(0, max - tailPad))
@@ -8784,17 +8946,34 @@ function seekTargetHasBuffer(el, target, slack = 0.4) {
   return false
 }
 
+function seekTargetIsSeekable(el, target) {
+  if (!el) return false
+  try {
+    const ranges = el.seekable
+    for (let i = 0; ranges && i < ranges.length; i++) {
+      if (target >= ranges.start(i) - 0.05 && target <= ranges.end(i) + 0.05) return true
+    }
+  } catch {}
+  return false
+}
+
 /**
  * 贴尾 / 未缓冲 seek：退到已缓冲末尾内侧，避免「进度空跑、没有声音」。
  */
 function adjustSeekTargetForBuffer(el, wanted) {
   let t = clampSeekTime(wanted)
   if (!el) return t
-  const media = Number(el.duration)
-  const max = (Number.isFinite(media) && media > 0) ? media : (Number(duration.value) || 0)
+  const trackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
+  if (verifiedAudioDuration.trackKey === trackKey && verifiedAudioDuration.seconds > 0) {
+    // Local streams support byte ranges; the current buffer may not include a
+    // valid target yet. Keep the requested position and let the browser range-seek.
+    return t
+  }
+  const max = getPlaybackDurationSec(el)
   const nearTail = max > 3 && t >= max - 3.5
   if (!nearTail) return t
   if (seekTargetHasBuffer(el, t, 0.35)) return t
+  if (seekTargetIsSeekable(el, t)) return t
   const bufEnd = readBufferedEndSec(el)
   if (bufEnd > 1.5 && bufEnd < t + 0.1) {
     return clampSeekTime(Math.max(0, bufEnd - 0.4))
@@ -8889,6 +9068,16 @@ async function recoverSeekPlayback(resumeTime, token) {
   beginPlaybackBuffer()
 
   const source = playing.source || 'local'
+  if (
+    isLocalTrack(playing, source)
+    && await tryAutoSmoothRetryLocal(idx, playing, source, resumeTime)
+  ) {
+    if (token === seekRecoverToken) {
+      clearPlaybackError()
+      playerError.value = ''
+    }
+    return
+  }
   const quality = getPlayQuality()
   const trackKey = getTrackKey(playing, source)
   recoverPlaybackPipeline(trackKey, playing, source, quality)
@@ -8911,6 +9100,8 @@ async function recoverSeekPlayback(resumeTime, token) {
 export async function commitSeek(time) {
   uiScrubbing = false
   if (isLiveRadioPlaying()) return
+  lastUserSeekAt = Date.now()
+  lastUserSeekTarget = Number(time) || 0
   if (!audio || !hasMediaSrc) {
     const t0 = clampSeekTime(time)
     currentTime.value = t0
@@ -8937,13 +9128,56 @@ export async function commitSeek(time) {
     return
   }
 
-  const settle = await waitForSeekSettle(audio, t)
+  const mobileSeek = isTouchMobileDevice() || isMobileAudioClient()
+  let settle = await waitForSeekSettle(audio, t, mobileSeek ? 7000 : 1400)
   if (token !== seekRecoverToken) return
 
   if (settle === 'error' || audio?.error) {
     seekInProgress = false
     await recoverSeekPlayback(t, token)
     return
+  }
+
+  let settledTime = Number(audio?.currentTime) || 0
+  let seekDelta = Math.abs(settledTime - t)
+  if (seekDelta > 1.25 && mobileSeek && !audio?.error) {
+    // iOS Safari can report seeked late for an uncached byte range. Retry the
+    // same element once instead of rebuilding it and losing playback authority.
+    try { audio.currentTime = t } catch {}
+    settle = await waitForSeekSettle(audio, t, 7000)
+    if (token !== seekRecoverToken) return
+    if (settle === 'error' || audio?.error) {
+      seekInProgress = false
+      await recoverSeekPlayback(t, token)
+      return
+    }
+    settledTime = Number(audio?.currentTime) || 0
+    seekDelta = Math.abs(settledTime - t)
+  }
+  if (seekDelta > 1.25) {
+    logPlayerIssue('warn', 'seek did not reach requested position', {
+      event: 'seek.position-mismatch',
+      targetSec: t,
+      actualSec: settledTime,
+      mediaDurationSec: Number(audio?.duration) || 0,
+      displayDurationSec: Number(duration.value) || 0,
+      seekableEndSec: readSeekableEndSec(audio),
+      readyState: Number(audio?.readyState) || 0,
+    })
+    seekInProgress = false
+    currentTime.value = settledTime
+    updateActiveLyric(settledTime)
+    endPlaybackBuffer()
+    if (wantPlay && audio && !audio.paused && !audio.error) isPaused.value = false
+    else if (wantPlay && audio?.paused) {
+      isPaused.value = true
+      showPlayerNotice('手机浏览器未完成跳转，已保留当前播放位置', 4500)
+    }
+    return
+  }
+  if (seekDelta <= 1.25) {
+    currentTime.value = settledTime
+    updateActiveLyric(settledTime)
   }
 
   // seeked ≠ 已有可播样本；贴尾空跑无声多半卡在这里
@@ -8958,8 +9192,7 @@ export async function commitSeek(time) {
 
   // 贴尾仍无足够未来数据：再往前退 1.5s 轻量重试（比整曲重建轻）
   {
-    const media = Number(audio.duration)
-    const max = (Number.isFinite(media) && media > 0) ? media : (Number(duration.value) || 0)
+    const max = getPlaybackDurationSec(audio)
     if (wantPlay && max > 5 && t >= max - 3.2 && audio.readyState < 3) {
       const retryAt = clampSeekTime(Math.max(0, t - 1.5))
       if (retryAt + 0.25 < t) {
@@ -9320,14 +9553,11 @@ function normalizeLyricSearchName(name) {
 function updateActiveLyric(time) {
   const lines = displayLyricLines.value
   if (!lines.length) return
-  if (lines.every((line) => line.time === 0)) {
+  const idx = findActiveLyricIndex(lines, time)
+  if (idx < 0) {
     if (activeLyricIdx.value !== -1) activeLyricIdx.value = -1
     if (activeWordIdx.value !== -1) activeWordIdx.value = -1
     return
-  }
-  let idx = -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (time >= lines[i].time) { idx = i; break }
   }
   if (idx !== activeLyricIdx.value) activeLyricIdx.value = idx
 

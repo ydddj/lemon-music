@@ -262,6 +262,119 @@ function getTaskForUser(user, taskId) {
   return row
 }
 
+const RECONCILE_THROTTLE_MS = 30_000
+let lastReconcileAt = 0
+const PREVIEW_FAIL_RE = /试听时长|试听片段|仅支持试听|PREVIEW_CLIP|时长不完整/i
+const PENDING_PROMPT_STATUSES = ['await_confirm', 'await_source', 'await_exist']
+
+function parseTaskMetaRaw(raw) {
+  if (raw && typeof raw === 'object') return raw
+  try {
+    return JSON.parse(raw || '{}') || {}
+  } catch {
+    return {}
+  }
+}
+
+function slimTaskMeta(meta, status) {
+  if (!meta || typeof meta !== 'object') return {}
+  const out = {}
+  const keepKeys = [
+    'songId', 'songmid', 'hash', 'copyrightId', 'strMediaMid', 'albumAudioId',
+    'albumId', 'albumMid', 'albummid', 'img', 'picUrl', 'source', 'album',
+    'requestedQuality', 'preferredQuality', 'listName', 'deferExistAsk',
+    'downloadArtifacts',
+  ]
+  for (const key of keepKeys) {
+    if (meta[key] !== undefined && meta[key] !== '' && meta[key] !== null) {
+      out[key] = meta[key]
+    }
+  }
+  if (status === 'await_confirm' && meta.downgradeOffer) {
+    out.downgradeOffer = meta.downgradeOffer
+  } else if (status === 'error' && meta.downgradeOffer?.reason) {
+    out.downgradeOffer = { reason: meta.downgradeOffer.reason }
+  }
+  if (status === 'await_source' && meta.sourceFallbackOffer) {
+    out.sourceFallbackOffer = meta.sourceFallbackOffer
+  } else if (status === 'error' && meta.sourceFallbackOffer?.reason) {
+    out.sourceFallbackOffer = { reason: meta.sourceFallbackOffer.reason }
+  }
+  if (status === 'await_exist' && meta.existFileOffer) {
+    out.existFileOffer = meta.existFileOffer
+  }
+  return out
+}
+
+function isPreviewErrorRow(row, parsedMeta = null) {
+  if (!row || row.status !== 'error') return false
+  const msg = String(row.error || '')
+  if (PREVIEW_FAIL_RE.test(msg)) return true
+  const meta = parsedMeta || parseTaskMetaRaw(row.meta)
+  return PREVIEW_FAIL_RE.test(String(meta?.downgradeOffer?.reason || ''))
+}
+
+function formatTaskRow(row, { slim = false } = {}) {
+  const meta = parseTaskMetaRaw(row.meta)
+  return {
+    ...row,
+    meta: slim ? slimTaskMeta(meta, row.status) : meta,
+  }
+}
+
+function buildDownloadUserScope(user) {
+  if (isAdmin(user)) return { clause: '', params: [] }
+  return { clause: 'user_id = ?', params: [user.id] }
+}
+
+function queryDownloadStatusCounts(user) {
+  const db = getDB()
+  const scope = buildDownloadUserScope(user)
+  const where = scope.clause ? `WHERE ${scope.clause}` : ''
+  const rows = db.prepare(`
+    SELECT status, COUNT(*) AS c
+    FROM download_tasks
+    ${where}
+    GROUP BY status
+  `).all(...scope.params)
+
+  const counts = {
+    all: 0,
+    completed: 0,
+    downloading: 0,
+    waiting: 0,
+    paused: 0,
+    error: 0,
+    preview: 0,
+    await_confirm: 0,
+    await_source: 0,
+    await_exist: 0,
+    await: 0,
+  }
+  for (const r of rows) {
+    const c = Number(r?.c) || 0
+    counts.all += c
+    if (r?.status && Object.prototype.hasOwnProperty.call(counts, r.status)) {
+      counts[r.status] = c
+    }
+  }
+  counts.await = counts.await_confirm + counts.await_source + counts.await_exist
+
+  if (counts.error > 0) {
+    const errWhere = scope.clause ? `WHERE ${scope.clause} AND status = 'error'` : "WHERE status = 'error'"
+    const errRows = db.prepare(`
+      SELECT status, error, meta FROM download_tasks ${errWhere}
+    `).all(...scope.params)
+    let previewCount = 0
+    for (const r of errRows) {
+      if (isPreviewErrorRow(r)) previewCount += 1
+    }
+    counts.preview = previewCount
+  }
+
+  return counts
+}
+
 function listTasksQuery(user) {
   if (isAdmin(user)) {
     return getDB().prepare('SELECT * FROM download_tasks ORDER BY created_at DESC').all()
@@ -282,10 +395,145 @@ function dlBroadcast(type, data, explicitUserId = undefined) {
   broadcast(type, data, userId)
 }
 
+const DOWNLOAD_SUMMARY_LIST_LIMIT = 200
+
+downloadRouter.get('/summary', (req, res) => {
+  try {
+    reconcileStaleDownloads()
+    const db = getDB()
+    const scope = buildDownloadUserScope(req.user)
+    const counts = queryDownloadStatusCounts(req.user)
+    const activeCount = (Number(counts.waiting) || 0) + (Number(counts.downloading) || 0)
+
+    const activeWhere = scope.clause
+      ? `WHERE ${scope.clause} AND status IN ('waiting', 'downloading')`
+      : "WHERE status IN ('waiting', 'downloading')"
+    const activeTasks = db.prepare(`
+      SELECT id, status FROM download_tasks ${activeWhere} ORDER BY created_at DESC LIMIT ?
+    `).all(...scope.params, DOWNLOAD_SUMMARY_LIST_LIMIT)
+
+    const pendingWhere = scope.clause
+      ? `WHERE ${scope.clause} AND status IN ('await_confirm', 'await_source', 'await_exist')`
+      : "WHERE status IN ('await_confirm', 'await_source', 'await_exist')"
+    const pendingRows = db.prepare(`
+      SELECT * FROM download_tasks ${pendingWhere} ORDER BY created_at DESC LIMIT ?
+    `).all(...scope.params, DOWNLOAD_SUMMARY_LIST_LIMIT)
+
+    const pending = { downgrade: [], source: [], exist: [] }
+    for (const row of pendingRows) {
+      const task = formatTaskRow(row, { slim: true })
+      if (task.status === 'await_confirm') pending.downgrade.push(task)
+      else if (task.status === 'await_source') pending.source.push(task)
+      else if (task.status === 'await_exist') pending.exist.push(task)
+    }
+
+    res.json({
+      ok: true,
+      counts,
+      activeCount,
+      hasActive: activeCount > 0,
+      activeTasks,
+      activeTasksTruncated: activeCount > activeTasks.length,
+      pending,
+      pendingTruncated: (Number(counts.await) || 0) > pendingRows.length,
+    })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
 downloadRouter.get('/list', (req, res) => {
-  reconcileStaleDownloads()
-  const rows = listTasksQuery(req.user)
-  res.json(rows.map(r => ({ ...r, meta: JSON.parse(r.meta) })))
+  try {
+    reconcileStaleDownloads()
+    const hasQueryControls = req.query.page !== undefined
+      || req.query.limit !== undefined
+      || req.query.status !== undefined
+      || req.query.slim !== undefined
+
+    if (!hasQueryControls) {
+      const rows = listTasksQuery(req.user)
+      return res.json(rows.map((r) => formatTaskRow(r, { slim: false })))
+    }
+
+    const db = getDB()
+    const scope = buildDownloadUserScope(req.user)
+    const slim = String(req.query.slim || '') === '1' || String(req.query.slim || '').toLowerCase() === 'true'
+    const pageRaw = Number.parseInt(req.query.page, 10)
+    const limitRaw = Number.parseInt(req.query.limit, 10)
+    const page = Number.isFinite(pageRaw) && pageRaw > 0 ? pageRaw : 1
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, limitRaw) : 50
+    const offset = (page - 1) * limit
+    const status = String(req.query.status || 'all').trim()
+
+    const counts = queryDownloadStatusCounts(req.user)
+
+    if (status === 'preview') {
+      const errWhere = scope.clause ? `WHERE ${scope.clause} AND status = 'error'` : "WHERE status = 'error'"
+      const errRows = db.prepare(`
+        SELECT * FROM download_tasks ${errWhere} ORDER BY created_at DESC, rowid DESC
+      `).all(...scope.params)
+      const matched = []
+      for (const row of errRows) {
+        const parsedMeta = parseTaskMetaRaw(row.meta)
+        if (isPreviewErrorRow(row, parsedMeta)) {
+          matched.push({
+            ...row,
+            meta: slim ? slimTaskMeta(parsedMeta, row.status) : parsedMeta,
+          })
+        }
+      }
+      const total = matched.length
+      const items = matched.slice(offset, offset + limit)
+      return res.json({
+        items,
+        total,
+        page,
+        limit,
+        hasMore: offset + items.length < total,
+        counts,
+      })
+    }
+
+    const clauses = []
+    const params = []
+    if (scope.clause) {
+      clauses.push(scope.clause)
+      params.push(...scope.params)
+    }
+
+    let total = counts.all
+    if (status && status !== 'all') {
+      if (status === 'await') {
+        clauses.push(`status IN (${PENDING_PROMPT_STATUSES.map(() => '?').join(',')})`)
+        params.push(...PENDING_PROMPT_STATUSES)
+        total = counts.await
+      } else {
+        clauses.push('status = ?')
+        params.push(status)
+        total = Object.prototype.hasOwnProperty.call(counts, status) ? counts[status] : 0
+      }
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = db.prepare(`
+      SELECT * FROM download_tasks
+      ${where}
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset)
+
+    const items = rows.map((r) => formatTaskRow(r, { slim }))
+    return res.json({
+      items,
+      total,
+      page,
+      limit,
+      hasMore: offset + items.length < total,
+      counts,
+    })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
 })
 
 function getNoActiveSourcePayload() {
@@ -828,7 +1076,12 @@ function removeDownloadTask(id, { deleteFile = false } = {}) {
   return true
 }
 
-function reconcileStaleDownloads() {
+function reconcileStaleDownloads({ force = false } = {}) {
+  const now = Date.now()
+  if (!force && lastReconcileAt > 0 && now - lastReconcileAt < RECONCILE_THROTTLE_MS) {
+    return
+  }
+  lastReconcileAt = now
   // 进程重启后 activeDownloads 为空，库里仍标 downloading 会永远卡住
   const rows = getDB().prepare("SELECT * FROM download_tasks WHERE status = 'downloading'").all()
   for (const row of rows) {
@@ -1053,7 +1306,7 @@ function resumeTasks(ids = null) {
 
 export function initDownloadQueue({ deferPump = false, bootTimeoutMs } = {}) {
   downloadQueueShuttingDown = false
-  reconcileStaleDownloads()
+  reconcileStaleDownloads({ force: true })
   if (deferPump) {
     armDownloadBootGate(bootTimeoutMs)
     return

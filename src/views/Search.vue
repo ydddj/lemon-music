@@ -852,6 +852,7 @@ onUnmounted(() => {
   cancelArtistOpen()
   cancelPlaylistSearch()
   cancelPlaylistOpen()
+  cancelMatchOnline()
 })
 
 function isSelected(item, i) {
@@ -1140,6 +1141,36 @@ let playlistSearchAbort = null
 let playlistOpenAbort = null
 let matchOnlineSeq = 0
 let matchOnlineAbort = null
+let matchOnlineTimer = null
+let lastMatchedBatchSig = ''
+let lastMatchedMap = null
+const MATCH_ONLINE_DEBOUNCE_MS = 140
+
+function cancelMatchOnline() {
+  if (matchOnlineTimer) {
+    clearTimeout(matchOnlineTimer)
+    matchOnlineTimer = null
+  }
+  matchOnlineAbort?.abort()
+  matchOnlineAbort = null
+}
+
+function applyLibraryMatchResults(list, matches) {
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
+    const key = trackSelectKey(item, i)
+    const hit = matches[key]
+    if (hit?.path) {
+      item._inLibrary = true
+      item._libraryPath = hit.path
+      item._libraryPaths = Array.isArray(hit.paths) ? hit.paths : [hit.path]
+    } else {
+      item._inLibrary = false
+      item._libraryPath = ''
+      item._libraryPaths = []
+    }
+  }
+}
 
 function singerTextForMatch(item) {
   const raw = item?.singer ?? item?.artist ?? ''
@@ -1150,50 +1181,57 @@ function singerTextForMatch(item) {
   return formatArtists(raw)
 }
 
-/** 搜索/详情结果出来后，用库索引标「已在库」与本地路径（不扫盘） */
-async function enrichResultsLibraryMatch(list) {
-  matchOnlineAbort?.abort()
-  const controller = new AbortController()
-  matchOnlineAbort = controller
-  const seq = ++matchOnlineSeq
+/** 搜索/详情结果出来后，防抖+同批次去重，用库索引标「已在库」与本地路径（不扫盘） */
+async function runEnrichResultsLibraryMatch(list, seq) {
+  if (seq !== matchOnlineSeq || searchState.results !== list) return
   if (!Array.isArray(list) || !list.length) return
 
   const payload = []
+  const seenKeys = new Set()
+  const sigParts = []
   for (let i = 0; i < Math.min(list.length, 120); i++) {
     const item = list[i]
     const name = cleanText(item?.name || item?.title || '')
     if (!name) continue
-    payload.push({
-      key: trackSelectKey(item, i),
-      name,
-      singer: singerTextForMatch(item),
-    })
+    const key = trackSelectKey(item, i)
+    const singer = singerTextForMatch(item)
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    payload.push({ key, name, singer })
+    sigParts.push(`${key}\x1f${name}\x1f${singer}`)
   }
   if (!payload.length) return
 
+  const batchSig = sigParts.join('\x1e')
+  if (batchSig === lastMatchedBatchSig && lastMatchedMap) {
+    applyLibraryMatchResults(list, lastMatchedMap)
+    return
+  }
+
+  const controller = new AbortController()
+  matchOnlineAbort = controller
   try {
     const res = await api.library.matchOnline(payload, { signal: controller.signal })
     if (seq !== matchOnlineSeq || searchState.results !== list) return
     const matches = res?.matches || {}
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i]
-      const key = trackSelectKey(item, i)
-      const hit = matches[key]
-      if (hit?.path) {
-        item._inLibrary = true
-        item._libraryPath = hit.path
-        item._libraryPaths = Array.isArray(hit.paths) ? hit.paths : [hit.path]
-      } else {
-        item._inLibrary = false
-        item._libraryPath = ''
-        item._libraryPaths = []
-      }
-    }
+    lastMatchedBatchSig = batchSig
+    lastMatchedMap = matches
+    applyLibraryMatchResults(list, matches)
   } catch (e) {
     if (isAbortedError(e)) return
   } finally {
     if (matchOnlineAbort === controller) matchOnlineAbort = null
   }
+}
+
+function enrichResultsLibraryMatch(list) {
+  cancelMatchOnline()
+  const seq = ++matchOnlineSeq
+  if (!Array.isArray(list) || !list.length) return
+  matchOnlineTimer = setTimeout(() => {
+    matchOnlineTimer = null
+    runEnrichResultsLibraryMatch(list, seq)
+  }, MATCH_ONLINE_DEBOUNCE_MS)
 }
 
 watch(

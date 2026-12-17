@@ -422,7 +422,17 @@ export const api = {
       request(`/discover/regions?source=${encodeURIComponent(source)}&kind=${encodeURIComponent(kind)}`, options),
   },
   download: {
-    list: () => request('/download/list'),
+    list: (params = null) => {
+      if (!params || typeof params !== 'object') return request('/download/list')
+      const q = new URLSearchParams()
+      for (const [k, v] of Object.entries(params)) {
+        if (v == null || v === '') continue
+        q.set(k, String(v))
+      }
+      const qs = q.toString()
+      return request(`/download/list${qs ? `?${qs}` : ''}`)
+    },
+    summary: () => request('/download/summary'),
     add: (tasks) => request('/download/add', { method: 'POST', body: { tasks } }),
     createPlaylistJob: (payload) => request('/download/playlist-job', { method: 'POST', body: payload }),
     listPlaylistJobs: (status) => {
@@ -534,7 +544,7 @@ export const api = {
         ? payload
         : { songId: payload, source: options.source, name: options.name, singer: options.singer, quality: options.quality, localPath: options.localPath }
       const { source, name, singer, quality, localPath, ...reqOptions } = options
-      return request('/play/url', { method: 'POST', body, ...reqOptions })
+      return request('/play/url', { method: 'POST', body, retries: 2, ...reqOptions })
     },
     getLyric: (songIdOrPayload, source, lyric) =>
       request('/play/lyric', {
@@ -872,12 +882,22 @@ export const api = {
       add: (dirPath) => request('/tag/dirs', { method: 'POST', body: { dirPath } }),
       remove: (dirPath) => request('/tag/dirs', { method: 'DELETE', body: { dirPath } }),
     },
-    scan: (dirPath, { recursive = true } = {}) => request('/tag/scan', {
+    scan: (dirPath, { recursive = true, page, limit, forceDisk = false } = {}) => request('/tag/scan', {
       method: 'POST',
-      body: { dirPath, recursive },
+      body: {
+        dirPath,
+        recursive,
+        ...(page != null ? { page } : {}),
+        ...(limit != null ? { limit } : {}),
+        ...(forceDisk ? { forceDisk: true } : {}),
+      },
       timeout: 120000,
     }),
-    listDir: (dirPath) => request('/tag/list-dir', { method: 'POST', body: { dirPath }, timeout: 60000 }),
+    listDir: (dirPath, { dirsOnly = false } = {}) => request('/tag/list-dir', {
+      method: 'POST',
+      body: { dirPath, ...(dirsOnly ? { dirsOnly: true } : {}) },
+      timeout: 60000,
+    }),
     read: (filePath) => request('/tag/read', { method: 'POST', body: { filePath }, timeout: 60000 }),
     readBatch: (filePaths, lite = true) => request('/tag/read-batch', {
       method: 'POST',
@@ -933,9 +953,15 @@ export const api = {
   plugins: {
     list: () => request('/plugins'),
     bootstrap: () => request('/plugins/bootstrap'),
-    online: (opts = {}) => request(`/plugins/online${opts.refresh ? '?refresh=1' : ''}`, {
-      timeout: 45000,
-    }),
+    online: (opts = {}) => {
+      const qs = new URLSearchParams()
+      if (opts.refresh) qs.set('refresh', '1')
+      if (opts.storeId) qs.set('storeId', String(opts.storeId))
+      const q = qs.toString()
+      return request(`/plugins/online${q ? `?${q}` : ''}`, {
+        timeout: 45000,
+      })
+    },
     storeCatalog: () => request('/plugins/store-catalog'),
     addStoreCatalog: (payload) => request('/plugins/store-catalog', {
       method: 'POST',

@@ -923,6 +923,8 @@ import {
   activeDownloadBadgeText,
   initDownloadBadge,
   disposeDownloadBadge,
+  syncDownloadBadgeFromSummary,
+  resetDownloadBadge,
 } from './stores/downloadBadge.js'
 import { APP_ICON_URL } from './utils/appIcon.js'
 import { withBase } from './utils/appBase.js'
@@ -1255,20 +1257,17 @@ async function rejectDownloadSourcePrompt() {
   }
 }
 
-async function loadPendingDownloadSourcePrompts() {
-  try {
-    const list = await api.download.list()
-    for (const task of list || []) {
-      if (task.status === 'await_source' && task.meta?.sourceFallbackOffer?.alternatives?.length) {
-        enqueueDownloadSourcePrompt({
-          id: task.id,
-          name: task.name,
-          singer: task.singer,
-          sourceFallbackOffer: task.meta.sourceFallbackOffer,
-        })
-      }
+function applyPendingDownloadSourcePrompts(tasks = []) {
+  for (const task of tasks || []) {
+    if (task.status === 'await_source' && task.meta?.sourceFallbackOffer?.alternatives?.length) {
+      enqueueDownloadSourcePrompt({
+        id: task.id,
+        name: task.name,
+        singer: task.singer,
+        sourceFallbackOffer: task.meta.sourceFallbackOffer,
+      })
     }
-  } catch {}
+  }
 }
 
 function enqueueExistFilePrompt(payload) {
@@ -1313,10 +1312,10 @@ function dismissExistSummary() {
 async function skipAllExistFromSummary() {
   const firstId = existSummaryPrompt.value?.items?.[0]?.id
   if (!firstId) {
-    // 无列表时从接口取
+    // 无列表时从轻量 summary 接口取
     try {
-      const list = await api.download.list()
-      const pending = (list || []).filter(t => t.status === 'await_exist' && t.meta?.existFileOffer?.filePath)
+      const summary = await api.download.summary()
+      const pending = (summary?.pending?.exist || []).filter(t => t.meta?.existFileOffer?.filePath)
       if (!pending.length) {
         existSummaryPrompt.value = null
         return
@@ -1349,8 +1348,8 @@ async function overwriteAllExistFromSummary() {
   try {
     let id = firstId
     if (!id) {
-      const list = await api.download.list()
-      id = (list || []).find(t => t.status === 'await_exist' && t.meta?.existFileOffer?.filePath)?.id
+      const summary = await api.download.summary()
+      id = (summary?.pending?.exist || []).find(t => t.meta?.existFileOffer?.filePath)?.id
     }
     if (!id) {
       existSummaryPrompt.value = null
@@ -1369,8 +1368,8 @@ async function overwriteAllExistFromSummary() {
 async function startExistHandlingFromSummary() {
   existSummaryBusy.value = 'overwrite'
   try {
-    const list = await api.download.list()
-    const pending = (list || []).filter(t => t.status === 'await_exist' && t.meta?.existFileOffer?.filePath)
+    const summary = await api.download.summary()
+    const pending = (summary?.pending?.exist || []).filter(t => t.meta?.existFileOffer?.filePath)
     existSummaryPrompt.value = null
     existFileQueue.length = 0
     for (const task of pending) {
@@ -1432,37 +1431,33 @@ async function confirmExistFilePrompt() {
   }
 }
 
-async function loadPendingExistFilePrompts() {
-  try {
-    const list = await api.download.list()
-    const pending = (list || []).filter(t => t.status === 'await_exist' && t.meta?.existFileOffer?.filePath)
-    if (!pending.length) return
-    const active = (list || []).some(t => t.status === 'waiting' || t.status === 'downloading')
-    const immediate = pending.filter(t => !t.meta?.deferExistAsk)
-    const deferred = pending.filter(t => t.meta?.deferExistAsk)
-    for (const task of immediate) {
-      enqueueExistFilePrompt({
-        id: task.id,
-        name: task.name,
-        singer: task.singer,
-        existFileOffer: task.meta.existFileOffer,
-      })
-    }
-    if (!active && deferred.length && !existFilePrompt.value) {
-      showExistSummary({
-        count: deferred.length,
-        items: deferred.map(t => ({
-          id: t.id,
-          name: t.name,
-          singer: t.singer,
-          quality: t.quality,
-          localLabel: t.meta.existFileOffer?.localLabel || '未知音质',
-          requestedLabel: t.meta.existFileOffer?.requestedLabel || t.quality,
-          fileName: t.meta.existFileOffer?.fileName || '',
-        })),
-      })
-    }
-  } catch {}
+function applyPendingExistFilePrompts(existTasks = [], hasActive = false) {
+  const pending = (existTasks || []).filter(t => t.status === 'await_exist' && t.meta?.existFileOffer?.filePath)
+  if (!pending.length) return
+  const immediate = pending.filter(t => !t.meta?.deferExistAsk)
+  const deferred = pending.filter(t => t.meta?.deferExistAsk)
+  for (const task of immediate) {
+    enqueueExistFilePrompt({
+      id: task.id,
+      name: task.name,
+      singer: task.singer,
+      existFileOffer: task.meta.existFileOffer,
+    })
+  }
+  if (!hasActive && deferred.length && !existFilePrompt.value) {
+    showExistSummary({
+      count: deferred.length,
+      items: deferred.map(t => ({
+        id: t.id,
+        name: t.name,
+        singer: t.singer,
+        quality: t.quality,
+        localLabel: t.meta.existFileOffer?.localLabel || '未知音质',
+        requestedLabel: t.meta.existFileOffer?.requestedLabel || t.quality,
+        fileName: t.meta.existFileOffer?.fileName || '',
+      })),
+    })
+  }
 }
 
 function enqueueDowngradePrompt(payload) {
@@ -1554,19 +1549,29 @@ async function rejectDowngradePrompt() {
   }
 }
 
-async function loadPendingDowngradePrompts() {
-  try {
-    const list = await api.download.list()
-    for (const task of list || []) {
-      if (task.status === 'await_confirm' && task.meta?.downgradeOffer?.toQuality) {
-        enqueueDowngradePrompt({
-          id: task.id,
-          name: task.name,
-          singer: task.singer,
-          downgradeOffer: task.meta.downgradeOffer,
-        })
-      }
+function applyPendingDowngradePrompts(tasks = []) {
+  for (const task of tasks || []) {
+    if (task.status === 'await_confirm' && task.meta?.downgradeOffer?.toQuality) {
+      enqueueDowngradePrompt({
+        id: task.id,
+        name: task.name,
+        singer: task.singer,
+        downgradeOffer: task.meta.downgradeOffer,
+      })
     }
+  }
+}
+
+let downloadBootstrapSeq = 0
+async function loadDownloadBootstrapSummary() {
+  const seq = ++downloadBootstrapSeq
+  try {
+    const summary = await api.download.summary()
+    if (seq !== downloadBootstrapSeq || !getToken() || !isSessionValid.value) return
+    syncDownloadBadgeFromSummary(summary)
+    applyPendingDowngradePrompts(summary?.pending?.downgrade)
+    applyPendingDownloadSourcePrompts(summary?.pending?.source)
+    applyPendingExistFilePrompts(summary?.pending?.exist, Boolean(summary?.hasActive))
   } catch {}
 }
 
@@ -1628,10 +1633,12 @@ function toggleTheme() {
 }
 
 function resetSessionScopedAppState() {
+  downloadBootstrapSeq += 1
   try { resetPluginBootstrap() } catch {}
   try { cancelSourceFallback() } catch {}
   try { resetPlaybackForAuthChange() } catch {}
   try { resetPluginUiState() } catch {}
+  try { resetDownloadBadge() } catch {}
   downgradePrompt.value = null
   downgradeQueue.splice(0, downgradeQueue.length)
   downloadSourcePrompt.value = null
@@ -1645,9 +1652,7 @@ function initSessionScopedAppState() {
   if (!getToken() || !isSessionValid.value) return
   loadPluginUi({ force: true }).catch(() => {})
   checkPluginStoreUpdates().catch(() => {})
-  loadPendingDowngradePrompts()
-  loadPendingDownloadSourcePrompts()
-  loadPendingExistFilePrompts()
+  loadDownloadBootstrapSummary()
   api.paths.list().then((res) => {
     const needs = Boolean(res.setup?.needsPathConfig)
     setupBannerIsContainer.value = Boolean(res.setup?.isContainer)
@@ -1744,7 +1749,7 @@ onMounted(() => {
     refreshPluginBootstrap()
   }
   offLibraryHotReload = initLibraryHotReload(api, { onWS })
-  initDownloadBadge()
+  initDownloadBadge({ skipInitialFetch: true })
   checkForUpdate()
   if (getToken() && isSessionValid.value) {
     checkPluginStoreUpdates().catch(() => {})

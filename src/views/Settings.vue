@@ -1570,7 +1570,7 @@
             <div>
               <h4 class="account-zone-title">试听</h4>
               <p class="account-zone-desc">
-                按当前网络自动选用音质（原格式 / FLAC / MP3 320K / MP3 128K）。当前：{{ playNetworkProfileLabel }}
+                在线试听统一使用下方音质（原格式 / FLAC / MP3 320K / MP3 128K）
               </p>
             </div>
           </header>
@@ -1578,29 +1578,14 @@
             <div class="account-block-title">试听音质</div>
             <div class="setting-item">
               <div class="setting-item-info">
-                <div class="setting-item-label">WiFi 网络</div>
-                <div class="setting-item-desc">WiFi / 有线时的在线试听格式</div>
+                <div class="setting-item-label">试听格式</div>
               </div>
               <div class="setting-item-action">
                 <AppSelect
-                  v-model="settings[PLAY_QUALITY_WIFI_KEY]"
+                  v-model="settings[PLAY_QUALITY_KEY]"
                   :options="playQualityOptions"
                   min-width="140px"
-                  @change="savePlayQualityWifi"
-                />
-              </div>
-            </div>
-            <div class="setting-item">
-              <div class="setting-item-info">
-                <div class="setting-item-label">移动流量</div>
-                <div class="setting-item-desc">蜂窝网络时的在线试听格式</div>
-              </div>
-              <div class="setting-item-action">
-                <AppSelect
-                  v-model="settings[PLAY_QUALITY_MOBILE_KEY]"
-                  :options="playQualityOptions"
-                  min-width="140px"
-                  @change="savePlayQualityMobile"
+                  @change="savePlayQuality"
                 />
               </div>
             </div>
@@ -1621,8 +1606,8 @@
             </div>
             <div class="setting-item">
               <div class="setting-item-info">
-                <div class="setting-item-label">本地转码</div>
-                <div class="setting-item-desc">公网本地高码率直出易卡顿时转约 128k AAC；局域网多直出原文件。APE / DSD 始终转码</div>
+                <div class="setting-item-label">弱网自动转码</div>
+                <div class="setting-item-desc">弱网下本地高码率转约 128k AAC；网络良好时多直出原文件。APE / DSD 始终转码</div>
               </div>
               <div class="setting-item-action">
                 <label class="toggle">
@@ -2121,7 +2106,7 @@ import {
   AUDIO_CACHE_MAX_MB_OPTIONS,
   PLAY_QUALITY_OPTIONS,
   normalizeListenQuality,
-  playNetworkProfile,
+  setPlayQuality,
   getAudioCacheStats,
   clearAudioCache,
   formatCacheBytes,
@@ -2263,11 +2248,6 @@ const playlistIntervalOptions = [
 ]
 const playQualityOptions = PLAY_QUALITY_OPTIONS
 const PLAY_QUALITY_KEY = PLAYER_PLAY_QUALITY_KEY
-const PLAY_QUALITY_WIFI_KEY = PLAYER_PLAY_QUALITY_WIFI_KEY
-const PLAY_QUALITY_MOBILE_KEY = PLAYER_PLAY_QUALITY_MOBILE_KEY
-const playNetworkProfileLabel = computed(() => (
-  playNetworkProfile.value === 'mobile' ? '移动流量' : 'WiFi / 有线'
-))
 const AUDIO_CACHE_ENABLED_KEY = PLAYER_AUDIO_CACHE_ENABLED_KEY
 const AUDIO_CACHE_MAX_MB_KEY = PLAYER_AUDIO_CACHE_MAX_MB_KEY
 const audioCacheMaxMbOptions = AUDIO_CACHE_MAX_MB_OPTIONS
@@ -4509,25 +4489,22 @@ onMounted(async () => {
       settings[AUDIO_CACHE_MAX_MB_KEY] = '512'
     }
     {
-      const legacy = normalizeListenQuality(settings[PLAY_QUALITY_KEY])
-      const hasWifi = settings[PLAY_QUALITY_WIFI_KEY] != null && String(settings[PLAY_QUALITY_WIFI_KEY]).trim() !== ''
-      const hasMobile = settings[PLAY_QUALITY_MOBILE_KEY] != null && String(settings[PLAY_QUALITY_MOBILE_KEY]).trim() !== ''
-      settings[PLAY_QUALITY_WIFI_KEY] = hasWifi
-        ? normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
-        : legacy
-      settings[PLAY_QUALITY_MOBILE_KEY] = hasMobile
-        ? normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
-        : (hasWifi ? '128k' : legacy)
-      // 兼容旧单键：同步为当前网络档，供 Subsonic 等仍读 player.playQuality 的路径
-      settings[PLAY_QUALITY_KEY] = playNetworkProfile.value === 'mobile'
-        ? settings[PLAY_QUALITY_MOBILE_KEY]
-        : settings[PLAY_QUALITY_WIFI_KEY]
-      if (!hasWifi || !hasMobile) {
-        api.settings.update({
-          [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
-          [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
-          [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
-        }).catch(() => {})
+      const rawPrimary = settings[PLAY_QUALITY_KEY]
+      const wifi = settings[PLAYER_PLAY_QUALITY_WIFI_KEY]
+      const mobile = settings[PLAYER_PLAY_QUALITY_MOBILE_KEY]
+      let next
+      if (rawPrimary != null && String(rawPrimary).trim() !== '') {
+        next = normalizeListenQuality(rawPrimary)
+      } else if (wifi != null && String(wifi).trim() !== '') {
+        next = normalizeListenQuality(wifi)
+      } else if (mobile != null && String(mobile).trim() !== '') {
+        next = normalizeListenQuality(mobile)
+      } else {
+        next = 'source'
+      }
+      settings[PLAY_QUALITY_KEY] = next
+      if (String(rawPrimary ?? '') !== next) {
+        api.settings.update({ [PLAY_QUALITY_KEY]: next }).catch(() => {})
       }
     }
     refreshAudioCacheStats()
@@ -5218,13 +5195,7 @@ async function saveSetting(key) {
     await api.settings.update({ [key]: settings[key] })
     if (key === 'player.coverStyle') loadCoverStyle()
     if (key === PLAYER_SMOOTH_STREAM_KEY) loadPlayerSettings()
-    if (
-      key === PLAY_QUALITY_KEY
-      || key === PLAY_QUALITY_WIFI_KEY
-      || key === PLAY_QUALITY_MOBILE_KEY
-    ) {
-      loadPlayerSettings()
-    }
+    if (key === PLAY_QUALITY_KEY) loadPlayerSettings()
     if (key === AUDIO_CACHE_ENABLED_KEY || key === AUDIO_CACHE_MAX_MB_KEY) loadPlayerSettings()
     if (key === 'download.isUseOtherSource') loadPlayerSettings()
     if (key === THEME_KEY) {
@@ -5239,32 +5210,10 @@ async function saveSetting(key) {
   } catch (e) { showToast(e.message, 'error') }
 }
 
-async function savePlayQualityWifi() {
-  settings[PLAY_QUALITY_WIFI_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_WIFI_KEY])
-  if (playNetworkProfile.value !== 'mobile') {
-    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_WIFI_KEY]
-  }
+async function savePlayQuality() {
+  settings[PLAY_QUALITY_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_KEY])
   try {
-    await api.settings.update({
-      [PLAY_QUALITY_WIFI_KEY]: settings[PLAY_QUALITY_WIFI_KEY],
-      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
-    })
-    loadPlayerSettings()
-  } catch (e) {
-    showToast(e.message, 'error')
-  }
-}
-
-async function savePlayQualityMobile() {
-  settings[PLAY_QUALITY_MOBILE_KEY] = normalizeListenQuality(settings[PLAY_QUALITY_MOBILE_KEY])
-  if (playNetworkProfile.value === 'mobile') {
-    settings[PLAY_QUALITY_KEY] = settings[PLAY_QUALITY_MOBILE_KEY]
-  }
-  try {
-    await api.settings.update({
-      [PLAY_QUALITY_MOBILE_KEY]: settings[PLAY_QUALITY_MOBILE_KEY],
-      [PLAY_QUALITY_KEY]: settings[PLAY_QUALITY_KEY],
-    })
+    await setPlayQuality(settings[PLAY_QUALITY_KEY])
     loadPlayerSettings()
   } catch (e) {
     showToast(e.message, 'error')
@@ -5430,8 +5379,8 @@ async function toggleSmoothStreamSetting() {
     await loadPlayerSettings()
     showToast(
       turningOn
-        ? '已开启本地转码：弱网下转 128k AAC'
-        : '已关闭本地转码：始终直出原文件；播不动会提示并可跳下一曲',
+        ? '已开启弱网自动转码：弱网下转 128k AAC'
+        : '已关闭弱网自动转码：始终直出原文件；播不动会提示并可跳下一曲',
       'success',
     )
   } catch (e) {

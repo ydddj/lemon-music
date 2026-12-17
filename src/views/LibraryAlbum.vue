@@ -2,7 +2,7 @@
   <div class="library-album-page">
     <div class="page-header-row">
       <button class="btn-ghost btn-sm" @click="$router.back()">← 返回</button>
-      <div class="page-title">专辑</div>
+      <div class="page-title">{{ pageTitle }}</div>
     </div>
 
     <div v-if="loading && !album" class="loading card">正在加载音乐库…</div>
@@ -19,7 +19,7 @@
           <h1 class="album-title">{{ album.name }}</h1>
           <p class="album-artist">{{ album.artist }}</p>
           <p v-if="albumTags" class="album-tags">{{ albumTags }}</p>
-          <p class="detail-meta">{{ albumTrackTotal }} 首<span v-if="networkLoading"> · 正在拉取完整曲目…</span></p>
+          <p class="detail-meta">{{ albumTrackTotal }} 首<span v-if="preferOnlineAlbum && networkLoading"> · 正在拉取完整曲目…</span></p>
           <div class="detail-actions">
             <button class="btn-primary btn-sm" :disabled="!displayTracks.length" @click="playAll">播放全部</button>
             <button class="btn-ghost btn-sm" :disabled="!displayTracks.length" @click="queueAll">加入试听列表</button>
@@ -59,8 +59,8 @@
         @toast="({ text, type }) => showToast(text, type)"
       />
 
-      <div v-if="!displayTracks.length && !networkLoading" class="detail-empty">暂无歌曲</div>
-      <div v-else-if="!displayTracks.length && networkLoading" class="detail-empty">正在拉取专辑歌曲…</div>
+      <div v-if="!displayTracks.length && !(preferOnlineAlbum && networkLoading)" class="detail-empty">暂无歌曲</div>
+      <div v-else-if="!displayTracks.length && preferOnlineAlbum && networkLoading" class="detail-empty">正在拉取专辑歌曲…</div>
       <template v-else-if="displayTracks.length">
         <div class="track-toolbar">
           <label class="track-select-all">
@@ -309,6 +309,9 @@ function albumShell(artist, name, extras = {}) {
   }
 }
 
+/** 带 source 为网络入口：拉完整网络曲目；本地曲库进入则只显示本地曲 */
+const preferOnlineAlbum = computed(() => Boolean(String(route.query.source || '').trim()))
+const pageTitle = computed(() => (preferOnlineAlbum.value ? '网络专辑' : '本地专辑'))
 const albumTags = computed(() => (album.value ? formatAlbumTags(album.value) : ''))
 const albumFavorited = computed(() => (album.value ? isFavoriteAlbum(album.value) : false))
 
@@ -318,15 +321,13 @@ function onToggleAlbumFavorite() {
   showToast(added ? '已收藏专辑' : '已取消收藏专辑', added ? 'success' : 'info')
 }
 const displayTracks = computed(() => {
-  if (networkTracks.value.length) return networkTracks.value
+  if (preferOnlineAlbum.value && networkTracks.value.length) return networkTracks.value
   return (album.value?.tracks || []).map((t) => ({ ...t, isLocal: true, source: 'local' }))
 })
-const albumTrackTotal = computed(() => (
-  networkTracks.value.length
-    || Number(album.value?.trackCount)
-    || displayTracks.value.length
-    || 0
-))
+const albumTrackTotal = computed(() => {
+  if (preferOnlineAlbum.value && networkTracks.value.length) return networkTracks.value.length
+  return Number(album.value?.trackCount) || displayTracks.value.length || 0
+})
 const listStart = computed(() => (page.value - 1) * pageSize.value)
 const pagedTracks = computed(() => {
   const tracks = displayTracks.value
@@ -508,6 +509,10 @@ async function loadAlbum() {
   }
   loading.value = true
   networkTracks.value = []
+  if (!preferOnlineAlbum.value) {
+    networkSeq += 1
+    networkLoading.value = false
+  }
   try {
     let items = []
     let total = 0
@@ -569,12 +574,12 @@ async function loadAlbum() {
       ),
       tracks: items.map((t) => ({ ...t, isLocal: true, source: 'local' })),
     })
-    // 收藏/缺曲时补全网络曲目；有本地也拉完整列表并标本地
-    void loadNetworkAlbumTracks(artist, name)
+    // 仅网络入口才拉完整网络曲目；本地曲库进入只显示本库歌曲
+    if (preferOnlineAlbum.value) void loadNetworkAlbumTracks(artist, name)
   } catch {
     if (seq !== loadSeq) return
     album.value = albumShell(artist, name)
-    void loadNetworkAlbumTracks(artist, name)
+    if (preferOnlineAlbum.value) void loadNetworkAlbumTracks(artist, name)
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -699,7 +704,7 @@ async function onTrackCoverClick(song, index = 0) {
 }
 
 async function loadAllAlbumTracks() {
-  if (networkTracks.value.length) return [...networkTracks.value]
+  if (preferOnlineAlbum.value && networkTracks.value.length) return [...networkTracks.value]
   const { artist, name } = parseAlbumId(albumId.value)
   if (!name) return []
   let list = await fetchAllLibraryTracks(api, {

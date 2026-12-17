@@ -198,6 +198,26 @@ export function lyricHasTiming(lines) {
   return Array.isArray(lines) && lines.some((l) => Number(l?.time) > 0 && String(l?.text || '').trim())
 }
 
+/** Return the last timed lyric line at or before time in O(log n). */
+export function findActiveLyricIndex(lines, time) {
+  if (!Array.isArray(lines) || !lines.length) return -1
+  const firstTime = Number(lines[0]?.time) || 0
+  const lastTime = Number(lines[lines.length - 1]?.time) || 0
+  if (firstTime === 0 && lastTime === 0) return -1
+
+  const target = Number(time)
+  if (!Number.isFinite(target)) return -1
+  let low = 0
+  let high = lines.length
+  while (low < high) {
+    const mid = low + ((high - low) >> 1)
+    const lineTime = Number(lines[mid]?.time) || 0
+    if (lineTime <= target) low = mid + 1
+    else high = mid
+  }
+  return low - 1
+}
+
 /**
  * 当前行逐字占用的结束时间：
  * - 跳过同戳/近戳（翻译行）
@@ -208,16 +228,16 @@ export function getLyricLineEndTime(lines, idx) {
   const start = Number(line?.time) || 0
   const textLen = Math.max(1, Array.from(String(line?.text || '')).length)
   const fallbackDur = Math.max(2.2, textLen * 0.32)
-  let nextDistinct = 0
-  if (Array.isArray(lines)) {
-    for (let j = idx + 1; j < lines.length; j++) {
-      const t = Number(lines[j]?.time) || 0
-      if (t > start + 0.18) {
-        nextDistinct = t
-        break
-      }
-    }
+  let low = Math.max(0, idx + 1)
+  let high = Array.isArray(lines) ? lines.length : 0
+  const threshold = start + 0.18
+  while (low < high) {
+    const mid = low + ((high - low) >> 1)
+    const lineTime = Number(lines[mid]?.time) || 0
+    if (lineTime > threshold) high = mid
+    else low = mid + 1
   }
+  const nextDistinct = low < (lines?.length || 0) ? Number(lines[low]?.time) || 0 : 0
   const rawDur = nextDistinct > start ? (nextDistinct - start) : fallbackDur
   const cap = Math.max(2.6, Math.min(6.5, textLen * 0.45))
   return start + Math.min(Math.max(0.35, rawDur), cap)

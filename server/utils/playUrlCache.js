@@ -59,8 +59,9 @@ function cloneEntry(entry) {
   }
 }
 
-export function buildPlayUrlCacheKey(source, songId, quality = '128k') {
-  return `${source || ''}:${songId || ''}:${quality || '128k'}`
+export function buildPlayUrlCacheKey(source, songId, quality = '128k', sourceApiId = '') {
+  const provider = String(sourceApiId || '').trim()
+  return `${source || ''}:${songId || ''}:${quality || '128k'}${provider ? `@${encodeURIComponent(provider)}` : ''}`
 }
 
 /** QQ/酷狗等 vkey 更短命，缩短缓存降低「死链复播」 */

@@ -3,6 +3,7 @@
   "name": "外网扫码点歌中转（LMPlayer 适配插件）",
   "version": "1.0.2",
   "description": "为 TV / 车机播放器提供公网扫码点歌中转通道：纯内存房间、双路长轮询、状态快照直出与封面微缓存，不接触账号密码与音频直链。",
+  "homepage": "https://github.com/zyhub/LMPlayer-tvcar",
   "engines": {
     "lemonPlugin": 1
   },

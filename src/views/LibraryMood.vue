@@ -257,7 +257,7 @@
 
 <script setup>
 defineOptions({ name: 'LibraryMood' })
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { onWS } from '../ws.js'
 import { localCoverUrl, recentPlays } from '../stores/library.js'
@@ -474,6 +474,7 @@ let offComplete = null
 let resizeObs = null
 let statusTimer = null
 let rafId = 0
+let viewActive = true
 let animStartedAt = 0
 let preferReducedMotion = false
 let lastDrawSize = { w: 0, h: 0 }
@@ -637,6 +638,7 @@ function drawCoverThumb(ctx, img, cx, cy, r, alpha) {
 }
 
 function needsAnimLoop() {
+  if (!viewActive) return false
   if (preferReducedMotion) return false
   // 背景涟漪持续外扩
   if (points.value.length) return true
@@ -840,11 +842,13 @@ function isPointVisible(x, y, marginRatio = 0.08) {
 }
 
 function draw() {
+  if (!viewActive) return
   if (needsAnimLoop()) startAnimLoop()
   else drawFrame()
 }
 
 function drawFrame() {
+  if (!viewActive) return
   const canvas = canvasEl.value
   if (!canvas) return
   const parent = canvas.parentElement
@@ -1538,6 +1542,16 @@ onMounted(async () => {
   }
   document.addEventListener('pointerdown', onDocPointer)
   onUnmounted(() => document.removeEventListener('pointerdown', onDocPointer))
+})
+
+onActivated(() => {
+  viewActive = true
+  nextTick(() => draw())
+})
+
+onDeactivated(() => {
+  viewActive = false
+  stopAnimLoop()
 })
 
 onUnmounted(() => {

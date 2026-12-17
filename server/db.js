@@ -180,6 +180,9 @@ function migrateSchema(db) {
     db.exec("ALTER TABLE download_tasks ADD COLUMN user_id TEXT DEFAULT ''")
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_download_tasks_user ON download_tasks(user_id)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_download_tasks_user_created ON download_tasks(user_id, created_at DESC)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_download_tasks_created ON download_tasks(created_at DESC)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_download_tasks_status ON download_tasks(status)')
 
   const userCols = db.prepare('PRAGMA table_info(users)').all()
   if (!userCols.some(c => c.name === 'email')) {

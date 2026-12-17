@@ -9,12 +9,13 @@ const cache = new Map()
 /** 直连失败时回退代理：key → { proxyUrl, directUrl, mode } */
 const companions = new Map()
 
-export function playUrlCacheKey(item, source, quality = '128k') {
+export function playUrlCacheKey(item, source, quality = '128k', sourceApiId = '') {
   const filePath = getTrackFilePath(item)
   if (filePath) return `local:${filePath}:${quality}`
   const songId = item?.songId || item?.songmid || item?.hash || item?.copyrightId || item?.musicId || item?.id || ''
   const src = item?.source || source || ''
-  return `${src}:${songId}:${quality}`
+  const provider = String(sourceApiId || '').trim()
+  return `${src}:${songId}:${quality}${provider ? `:api:${encodeURIComponent(provider)}` : ''}`
 }
 
 export function playUrlTtlForSource(source = '') {
@@ -30,6 +31,7 @@ export function setPlayUrlCompanion(key, info) {
     proxyUrl: String(info.proxyUrl || '').trim(),
     directUrl: String(info.directUrl || '').trim(),
     mode: String(info.mode || '').trim(),
+    sourceApiId: String(info.sourceApiId || '').trim(),
   })
   if (companions.size > MAX_ENTRIES) {
     const oldest = companions.keys().next().value
@@ -45,8 +47,8 @@ export function clearPlayUrlCompanion(key) {
   if (key) companions.delete(key)
 }
 
-export function getCachedPlayUrl(item, source, quality = '128k') {
-  const key = playUrlCacheKey(item, source, quality)
+export function getCachedPlayUrl(item, source, quality = '128k', sourceApiId = '') {
+  const key = playUrlCacheKey(item, source, quality, sourceApiId)
   const entry = cache.get(key)
   if (!entry) return ''
   if (Date.now() > entry.expiresAt) {
@@ -56,9 +58,9 @@ export function getCachedPlayUrl(item, source, quality = '128k') {
   return entry.url
 }
 
-export function setCachedPlayUrl(item, source, quality, url) {
+export function setCachedPlayUrl(item, source, quality, url, sourceApiId = '') {
   if (!url) return
-  const key = playUrlCacheKey(item, source, quality)
+  const key = playUrlCacheKey(item, source, quality, sourceApiId)
   const src = item?.source || source || ''
   cache.set(key, {
     url: stripStreamAuth(url),
@@ -70,12 +72,12 @@ export function setCachedPlayUrl(item, source, quality, url) {
   }
 }
 
-export function rememberLoadedPlayUrl(item, source, url, quality = '128k') {
-  if (url) setCachedPlayUrl(item, source, quality, url)
+export function rememberLoadedPlayUrl(item, source, url, quality = '128k', sourceApiId = '') {
+  if (url) setCachedPlayUrl(item, source, quality, url, sourceApiId)
 }
 
-export function clearCachedPlayUrl(item, source, quality = '128k') {
-  const key = playUrlCacheKey(item, source, quality)
+export function clearCachedPlayUrl(item, source, quality = '128k', sourceApiId = '') {
+  const key = playUrlCacheKey(item, source, quality, sourceApiId)
   cache.delete(key)
   clearPlayUrlCompanion(key)
 }

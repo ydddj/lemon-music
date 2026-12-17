@@ -9,6 +9,8 @@ import { fetchTrackLyric, fetchTrackCover } from '../utils/trackMeta.js'
 import { resolveCoverUrl } from '../utils/cover.js'
 import { detectImageMime, fetchPicBuffer, isImageBuffer } from '../utils/fetchPic.js'
 import { parseByteRange } from '../utils/range.js'
+import { probeFileDurationSeconds } from '../utils/audioDuration.js'
+import { probeRemoteAudioDurationSeconds } from '../utils/audioDuration.js'
 import {
   buildRemoteCoverCacheKey,
   getCachedCover,
@@ -166,13 +168,39 @@ export function canPreferDirectPlay(rawUrl, source = '') {
 }
 
 /** @returns {{ rel: string, extra: object }} */
-function buildOnlinePlayDelivery(rawUrl, source, cacheKey = '', extra = {}) {
+const remoteAudioDurationCache = new Map()
+
+async function getRemoteAudioDuration(rawUrl, source, quality) {
+  const key = String(rawUrl || '').trim()
+  if (!key) return 0
+  const cached = remoteAudioDurationCache.get(key)
+  if (cached) return cached
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 3000)
+  const probe = probeRemoteAudioDurationSeconds(key, {
+    timeoutMs: 2500,
+    maxBytes: 1024 * 1024,
+    source,
+    quality,
+    signal: controller.signal,
+  }).catch(() => 0).finally(() => clearTimeout(timer))
+  remoteAudioDurationCache.set(key, probe)
+  if (remoteAudioDurationCache.size > 512) {
+    remoteAudioDurationCache.delete(remoteAudioDurationCache.keys().next().value)
+  }
+  return probe
+}
+
+async function buildOnlinePlayDelivery(rawUrl, source, cacheKey = '', extra = {}, quality = '') {
   const proxyRel = wrapPlayUrl(rawUrl, source, cacheKey)
   const preferDirect = canPreferDirectPlay(rawUrl, source)
+  const actualDurationSec = await getRemoteAudioDuration(rawUrl, source, quality)
   return {
     rel: preferDirect ? rawUrl : proxyRel,
     extra: {
       ...extra,
+      ...(actualDurationSec > 0 ? { actualDurationSec } : {}),
       directUrl: rawUrl,
       proxyUrl: proxyRel,
       playMode: preferDirect ? 'direct' : 'proxy',
@@ -391,8 +419,8 @@ export async function resolvePlayStreamRel(req) {
 
   const type = quality || body.quality || 'original'
   const musicInfo = buildMusicInfo({ ...body, source, quality: type })
-  const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type)
   const requestedSourceId = String(sourceApiId || '').trim()
+  const cacheKey = buildPlayUrlCacheKey(source, musicInfo.songId, type, requestedSourceId)
   // 指定 sourceApiId 与缓存一致（或未指定）时保留取链缓存；若显式切源且缓存归属为其它音源，视为未命中并重取
   let bypassCache = Boolean(refresh)
     || (Array.isArray(skipSourceIds) && skipSourceIds.length > 0)
@@ -406,10 +434,10 @@ export async function resolvePlayStreamRel(req) {
     const cachedSourceInfo = cached.sourceInfo || (cached.sourceId
       ? { id: cached.sourceId, name: cached.sourceId, switched: false, fromId: null, fromName: null }
       : null)
-    return buildOnlinePlayDelivery(cached.url, source, cacheKey, {
+    return await buildOnlinePlayDelivery(cached.url, source, cacheKey, {
       cached: true,
       ...(cachedSourceInfo ? { sourceInfo: cachedSourceInfo } : {}),
-    })
+    }, type)
   }
 
   const allowedSourceIds = getStoredActiveSourceIds(req.user?.id)
@@ -445,10 +473,10 @@ export async function resolvePlayStreamRel(req) {
 
   if (!fetched?.url) throw new Error('获取播放链接失败')
 
-  return buildOnlinePlayDelivery(fetched.url, source, cacheKey, {
+  return await buildOnlinePlayDelivery(fetched.url, source, cacheKey, {
     ...(fetched.cached ? { cached: true } : {}),
     ...(fetched.sourceInfo ? { sourceInfo: fetched.sourceInfo } : {}),
-  })
+  }, type)
 }
 
 const LIBRARY_TRACK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -728,14 +756,34 @@ function wantsDlnaHeaders(req) {
   return /DLNA|UPnP|Intel Micro|Portable SDK|Linux\/.*UPnP| Lavf|ffmpeg|MiTV|hyperDLNA|AirKan/i.test(ua)
 }
 
-function applyRangeOrFull(res, req, filePath, mime) {
+const localAudioDurationCache = new Map()
+
+async function getLocalAudioDuration(filePath, stat) {
+  const cacheKey = path.resolve(filePath)
+  const signature = `${stat.size}:${stat.mtimeMs}`
+  const cached = localAudioDurationCache.get(cacheKey)
+  if (cached?.signature === signature) return cached.promise
+
+  const promise = probeFileDurationSeconds(filePath).catch(() => 0)
+  localAudioDurationCache.set(cacheKey, { signature, promise })
+  while (localAudioDurationCache.size > 2000) {
+    localAudioDurationCache.delete(localAudioDurationCache.keys().next().value)
+  }
+  return promise
+}
+
+async function applyRangeOrFull(res, req, filePath, mime) {
   const stat = fs.statSync(filePath)
   const total = stat.size
   const range = req.headers.range
+  const durationSec = await getLocalAudioDuration(filePath, stat)
   setLocalStreamHeaders(res, req)
   if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, mime)
   res.setHeader('Accept-Ranges', 'bytes')
   res.setHeader('Content-Type', mime)
+  if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 86400) {
+    res.setHeader('X-Audio-Duration', String(durationSec))
+  }
   if (req.method === 'HEAD') {
     res.setHeader('Content-Length', total)
     return res.status(200).end()
@@ -827,7 +875,7 @@ async function localPlayHandler(req, res) {
       }
       try {
         const aacPath = await ensureSmoothPlayAac(exists)
-        return applyRangeOrFull(res, req, aacPath, 'audio/mp4')
+        return await applyRangeOrFull(res, req, aacPath, 'audio/mp4')
       } catch (e) {
         logPlayError('local', req, e, { status: 415, filePath: exists, ext })
         if (!res.headersSent) {
@@ -856,7 +904,7 @@ async function localPlayHandler(req, res) {
     }
 
     const mime = AUDIO_MIME[ext] || 'application/octet-stream'
-    applyRangeOrFull(res, req, exists, mime)
+    await applyRangeOrFull(res, req, exists, mime)
   } catch (e) {
     logPlayError('local', req, e, { status: 500 })
     if (!res.headersSent) {
@@ -885,7 +933,7 @@ async function localApeHandler(req, res) {
     }
 
     const wavPath = await ensureApePlayWav(exists)
-    applyRangeOrFull(res, req, wavPath, 'audio/wav')
+    await applyRangeOrFull(res, req, wavPath, 'audio/wav')
   } catch (e) {
     logPlayError('local-ape', req, e, { status: 500 })
     if (!res.headersSent) {
@@ -918,7 +966,7 @@ async function localSmoothHandler(req, res) {
     }
 
     const aacPath = await ensureSmoothPlayAac(exists)
-    applyRangeOrFull(res, req, aacPath, 'audio/mp4')
+    await applyRangeOrFull(res, req, aacPath, 'audio/mp4')
   } catch (e) {
     logPlayError('local-smooth', req, e, { status: 500 })
     if (!res.headersSent) {
@@ -954,7 +1002,7 @@ async function localDlnaMp3Handler(req, res) {
     } else {
       mime = 'audio/mpeg'
     }
-    applyRangeOrFull(res, req, out, mime)
+    await applyRangeOrFull(res, req, out, mime)
   } catch (e) {
     logPlayError('dlna-mp3', req, e, { status: 500 })
     if (!res.headersSent) {
@@ -977,7 +1025,7 @@ async function castAudioHandler(req, res) {
     }
 
     if (slot.preparedMp3 && fs.existsSync(slot.preparedMp3)) {
-      return applyRangeOrFull(res, req, slot.preparedMp3, 'audio/mpeg')
+      return await applyRangeOrFull(res, req, slot.preparedMp3, 'audio/mpeg')
     }
     if (slot.localPath) {
       const resolved = path.resolve(mapToContainerPath(slot.localPath) || slot.localPath)
@@ -987,7 +1035,7 @@ async function castAudioHandler(req, res) {
       if (path.extname(exists).toLowerCase() !== '.mp3') {
         out = await ensureDlnaPlayMp3(exists)
       }
-      return applyRangeOrFull(res, req, out, 'audio/mpeg')
+      return await applyRangeOrFull(res, req, out, 'audio/mpeg')
     }
 
     const remoteRaw = resolveCastRemoteUrl(slot)

@@ -20,7 +20,7 @@ import {
   isPathUnderRootEntries,
   mapToContainerPath,
 } from '../utils/filePaths.js'
-import { AUDIO_EXTS, listAudioFiles } from '../utils/audioScan.js'
+import { AUDIO_EXTS, listAudioFiles, listAudioFilesAsync } from '../utils/audioScan.js'
 import {
   getAllCachedTracks,
   syncLibraryIndexAsync,
@@ -39,9 +39,10 @@ import {
   queryMoodMapPoints,
   queryMoodTracksInRegion,
   getTrackById,
-  findIndexedExistingForDownload,
+  matchOnlineSongsInLibrary,
+  getLibraryCacheVersionKey,
 } from '../utils/libraryCache.js'
-import { inspectFakeFlacFile } from '../utils/audioFormat.js'
+import { inspectFakeFlacFileAsync } from '../utils/audioFormat.js'
 import { parseFilename } from '../utils/filenameParse.js'
 import {
   getLibraryScanStatus,
@@ -825,21 +826,24 @@ libraryRouter.post('/scan-small-files', (req, res) => {
     // 下载目录可能尚未入索引：补扫小文件
     try {
       const dl = getDownloadSavePath(req.user?.id)
-      if (dl && fs.existsSync(dl)) {
-        for (const fp of listAudioFiles(dl)) {
-          const resolved = path.resolve(fp)
-          if (byPath.has(resolved)) continue
-          const size = fileSizeOrZero(resolved)
-          if (size <= 0 || size > maxBytes) continue
-          byPath.set(resolved, {
-            filePath: resolved,
-            fileName: path.basename(resolved),
-            title: '',
-            artist: '',
-            album: '',
-            duration: 0,
-            size,
-          })
+      if (dl && fs.existsSync(dl) && fs.statSync(dl).isDirectory()) {
+        const dlRealRoots = resolveRealRootsSync([dl])
+        if (dlRealRoots.length) {
+          for (const fp of listAudioFiles(dl, { allowedRealRoots: dlRealRoots })) {
+            const resolved = path.resolve(fp)
+            if (byPath.has(resolved)) continue
+            const size = fileSizeOrZero(resolved)
+            if (size <= 0 || size > maxBytes) continue
+            byPath.set(resolved, {
+              filePath: resolved,
+              fileName: path.basename(resolved),
+              title: '',
+              artist: '',
+              album: '',
+              duration: 0,
+              size,
+            })
+          }
         }
       }
     } catch {}
@@ -1073,6 +1077,36 @@ libraryRouter.post('/delete-files', (req, res) => {
   }
 })
 
+function resolveRealRootsSync(roots) {
+  const out = []
+  const seen = new Set()
+  for (const root of roots || []) {
+    if (!root || typeof root !== 'string' || !root.trim()) continue
+    let real = ''
+    try {
+      real = fs.realpathSync(path.resolve(root.trim()))
+    } catch {
+      continue
+    }
+    const key = process.platform === 'win32' ? real.toLowerCase() : real
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(real)
+    }
+  }
+  return out
+}
+
+function isRealPathUnderRoots(realTarget, realRoots) {
+  if (!realTarget || !Array.isArray(realRoots) || !realRoots.length) return false
+  const a = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget
+  return realRoots.some((rootReal) => {
+    const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+    const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+    return a === b || a.startsWith(prefix)
+  })
+}
+
 function collectFakeFlacScanRoots(userId = null) {
   const roots = []
   for (const p of (userId ? getMusicPathsForUser(userId) : getMusicPaths()) || []) {
@@ -1093,14 +1127,29 @@ function collectFakeFlacScanRoots(userId = null) {
   return out
 }
 
-/** 扫描音乐库 / 下载目录中扩展名为 .flac、但文件头不符（或过小）的伪无损 */
-libraryRouter.post('/scan-fake-flac', (req, res) => {
+/** 扫描音乐库 / 下载目录中扩展名为 .flac、但文件头不符（或过小）的伪无损（全异步分片，避免阻塞事件循环） */
+libraryRouter.post('/scan-fake-flac', async (req, res) => {
   try {
     const dirRaw = String(req.body?.dirPath || '').trim()
     let roots = collectFakeFlacScanRoots(req.user?.id)
+    const allowedRealRoots = []
+    const seenRealRoots = new Set()
+    for (const root of roots) {
+      try {
+        const real = await fs.promises.realpath(root)
+        const key = process.platform === 'win32' ? real.toLowerCase() : real
+        if (!seenRealRoots.has(key)) {
+          seenRealRoots.add(key)
+          allowedRealRoots.push(real)
+        }
+      } catch {}
+    }
+
     if (dirRaw) {
       const resolved = path.resolve(dirRaw)
-      if (!fs.existsSync(resolved)) {
+      try {
+        await fs.promises.access(resolved)
+      } catch {
         return res.status(400).json({ error: `目录不存在：${dirRaw}` })
       }
       const under = roots.some((root) => {
@@ -1111,34 +1160,65 @@ libraryRouter.post('/scan-fake-flac', (req, res) => {
       if (!under) {
         return res.status(400).json({ error: '目录不在已配置的音乐库/下载路径内' })
       }
+      let dirReal = ''
+      try {
+        dirReal = await fs.promises.realpath(resolved)
+      } catch {
+        return res.status(400).json({ error: `目录不存在：${dirRaw}` })
+      }
+      const realUnder = allowedRealRoots.some((rootReal) => {
+        const a = process.platform === 'win32' ? dirReal.toLowerCase() : dirReal
+        const b = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal
+        const prefix = b.endsWith(path.sep) ? b : `${b}${path.sep}`
+        return a === b || a.startsWith(prefix)
+      })
+      if (!realUnder) {
+        return res.status(403).json({ error: '目录真实路径超出已配置的音乐库/下载路径范围' })
+      }
       roots = [resolved]
     }
     if (!roots.length) {
       return res.status(400).json({ error: '请先在设置中配置音乐库路径' })
     }
 
+    const BATCH_SIZE = 16
+    const MAX_FAKES = 500
+    const yieldLoop = () => new Promise((resolve) => setImmediate(resolve))
     let scanned = 0
     const fakes = []
+
     for (const root of roots) {
-      if (!fs.existsSync(root)) continue
-      const files = listAudioFiles(root)
-      for (const fp of files) {
-        if (path.extname(fp).toLowerCase() !== '.flac') continue
-        scanned += 1
-        const info = inspectFakeFlacFile(fp)
-        if (!info.fake) continue
-        fakes.push({
-          filePath: fp,
-          fileName: path.basename(fp),
-          kind: info.kind,
-          size: info.size,
-          reason: info.reason,
-          suggestedExt: info.suggestedExt,
-          issue: info.issue,
-        })
-        if (fakes.length >= 500) break
+      let exists = false
+      try {
+        await fs.promises.access(root)
+        exists = true
+      } catch {}
+      if (!exists) continue
+      const files = await listAudioFilesAsync(root, { allowedRealRoots })
+      const flacFiles = files.filter((fp) => path.extname(fp).toLowerCase() === '.flac')
+
+      for (let i = 0; i < flacFiles.length && fakes.length < MAX_FAKES; i += BATCH_SIZE) {
+        const batch = flacFiles.slice(i, i + BATCH_SIZE)
+        const inspected = await Promise.all(
+          batch.map(async (fp) => ({ fp, info: await inspectFakeFlacFileAsync(fp) })),
+        )
+        for (const { fp, info } of inspected) {
+          scanned += 1
+          if (!info.fake) continue
+          fakes.push({
+            filePath: fp,
+            fileName: path.basename(fp),
+            kind: info.kind,
+            size: info.size,
+            reason: info.reason,
+            suggestedExt: info.suggestedExt,
+            issue: info.issue,
+          })
+          if (fakes.length >= MAX_FAKES) break
+        }
+        await yieldLoop()
       }
-      if (fakes.length >= 500) break
+      if (fakes.length >= MAX_FAKES) break
     }
 
     res.json({
@@ -1146,7 +1226,7 @@ libraryRouter.post('/scan-fake-flac', (req, res) => {
       data: {
         scanned,
         fakeCount: fakes.length,
-        truncated: fakes.length >= 500,
+        truncated: fakes.length >= MAX_FAKES,
         files: fakes,
       },
     })
@@ -1348,47 +1428,59 @@ libraryRouter.put('/user-data', (req, res) => {
   }
 })
 
+const MATCH_ONLINE_CACHE_TTL_MS = 3000
+const MATCH_ONLINE_CACHE_MAX = 64
+const matchOnlineRespCache = new Map()
+
+function buildMatchOnlineCacheKey(userId, roots, songs) {
+  const versionKey = getLibraryCacheVersionKey()
+  const rootsKey = (roots || []).map((r) => path.resolve(String(r))).sort().join('|')
+  const songsKey = songs.map((s, i) => {
+    const name = String(s?.name || s?.title || '').trim()
+    const singer = String(s?.singer || s?.artist || '').trim()
+    const key = String(s?.key || s?.id || `${name}::${singer}::${i}`)
+    return `${key}\x1f${name}\x1f${singer}`
+  }).join('\x1e')
+  return `${userId || ''}\x1d${versionKey}\x1d${rootsKey}\x1d${songsKey}`
+}
+
 /**
- * 在线搜索结果对照本地库：只读 library_index（不整盘扫）。
+ * 在线搜索结果对照本地库：走 revision-cached 内存索引（不扫盘、无 LIMIT 截断、无全表 LIKE）。
  * body: { songs: [{ key?, id?, name, singer }] }
- * 返回: { matches: { [key]: { paths, path } } }
+ * 返回: { matches: { [key]: { paths, path, count } } }
  */
-libraryRouter.post('/match-online', async (req, res) => {
+libraryRouter.post('/match-online', (req, res) => {
   try {
     const raw = Array.isArray(req.body?.songs) ? req.body.songs : []
     const songs = raw.slice(0, 120)
+    if (!songs.length) {
+      return res.json({ ok: true, matches: {}, checked: 0 })
+    }
     const userId = req.user?.id || null
     const roots = getUserAccessibleRoots(userId)
-    // 单次请求只扫一遍索引，避免每曲 LIMIT 20000
-    let indexRows = null
-    try {
-      const { getDB } = await import('../db.js')
-      indexRows = getDB().prepare(`
-        SELECT file_path, title, artist FROM library_index
-        LIMIT 50000
-      `).all()
-    } catch {
-      indexRows = null
+    if (!Array.isArray(roots) || !roots.length) {
+      return res.json({ ok: true, matches: {}, checked: songs.length })
     }
-    const matches = {}
-    for (let i = 0; i < songs.length; i++) {
-      const song = songs[i] || {}
-      const name = String(song.name || song.title || '').trim()
-      const singer = String(song.singer || song.artist || '').trim()
-      if (!name) continue
-      const key = String(song.key || song.id || `${name}::${singer}::${i}`)
-      const paths = findIndexedExistingForDownload(
-        { name, singer },
-        { userId, roots, indexRows },
-      )
-      if (!paths.length) continue
-      matches[key] = {
-        paths,
-        path: paths[0],
-        count: paths.length,
-      }
+
+    const cacheKey = buildMatchOnlineCacheKey(userId, roots, songs)
+    const now = Date.now()
+    const cached = matchOnlineRespCache.get(cacheKey)
+    if (cached && now - cached.at < MATCH_ONLINE_CACHE_TTL_MS) {
+      return res.json(cached.payload)
     }
-    res.json({ ok: true, matches, checked: songs.length })
+
+    const { matches, checked } = matchOnlineSongsInLibrary(songs, { userId, roots })
+    const payload = { ok: true, matches, checked }
+
+    if (matchOnlineRespCache.has(cacheKey)) matchOnlineRespCache.delete(cacheKey)
+    matchOnlineRespCache.set(cacheKey, { at: now, payload })
+    while (matchOnlineRespCache.size > MATCH_ONLINE_CACHE_MAX) {
+      const oldest = matchOnlineRespCache.keys().next().value
+      if (oldest === undefined) break
+      matchOnlineRespCache.delete(oldest)
+    }
+
+    res.json(payload)
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -1672,13 +1764,28 @@ function resolveOrganizeFiles(body = {}, userId = null) {
   if (mode === 'dir') {
     const dir = String(body.dir || body.dirPath || '').trim()
     if (!dir) throw new Error('请选择要整理的文件夹')
-    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    const resolvedDir = path.resolve(dir)
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
       throw new Error(`文件夹不存在：${dir}`)
     }
-    if (!isPathUnderMusicDirs(dir, userDirs) && !isAllowedMediaPath(dir, { userId, allowMissing: true })) {
+    if (!isPathUnderMusicDirs(resolvedDir, userDirs) && !isAllowedMediaPath(resolvedDir, { userId, allowMissing: true })) {
       throw new Error('该文件夹不在你的音乐库路径内')
     }
-    return listAudioFiles(dir) // 递归列出该目录下全部音频
+    const allowedRealRoots = resolveRealRootsSync(collectFakeFlacScanRoots(userId))
+    let dirReal = ''
+    try {
+      dirReal = fs.realpathSync(resolvedDir)
+    } catch {
+      const err = new Error(`文件夹不存在：${dir}`)
+      err.statusCode = 400
+      throw err
+    }
+    if (!isRealPathUnderRoots(dirReal, allowedRealRoots)) {
+      const err = new Error('该文件夹真实路径超出允许的音乐库或下载目录范围')
+      err.statusCode = 400
+      throw err
+    }
+    return listAudioFiles(resolvedDir, { allowedRealRoots }) // 递归列出该目录下全部音频
   }
 
   // all / 默认：当前用户生效音乐库
@@ -1849,6 +1956,6 @@ libraryRouter.post('/organize', async (req, res) => {
       },
     })
   } catch (e) {
-    res.status(500).json({ error: e.message })
+    res.status(Number(e?.statusCode) || 500).json({ error: e.message })
   }
 })

@@ -716,9 +716,16 @@ export function resolveReportCacheKey(body = {}) {
       if (firstColon > 0 && lastColon > firstColon + 1 && lastColon < rawCacheKey.length - 1) {
         const plat = rawCacheKey.slice(0, firstColon)
         const songId = rawCacheKey.slice(firstColon + 1, lastColon)
-        const quality = rawCacheKey.slice(lastColon + 1)
+        const rawQuality = rawCacheKey.slice(lastColon + 1)
+        const at = rawQuality.lastIndexOf('@')
+        const quality = at < 0 ? rawQuality : rawQuality.slice(0, at)
+        let sourceApiId = ''
+        if (at >= 0) {
+          try { sourceApiId = decodeURIComponent(rawQuality.slice(at + 1)) } catch { return '' }
+          if (!sourceApiId || sourceApiId.length > 120 || REPORT_CONTROL_OR_SPACE_RE.test(sourceApiId)) return ''
+        }
         if (REPORT_PLATFORM_RE.test(plat) && songId.length <= 180 && REPORT_QUALITY_RE.test(quality)) {
-          return buildPlayUrlCacheKey(plat.toLowerCase(), songId, quality)
+          return buildPlayUrlCacheKey(plat.toLowerCase(), songId, quality, sourceApiId)
         }
       }
     }
@@ -737,7 +744,9 @@ export function resolveReportCacheKey(body = {}) {
     ? (REPORT_QUALITY_RE.test(rawQuality) ? rawQuality : '')
     : '128k'
   if (!quality) return ''
-  return buildPlayUrlCacheKey(rawPlat, rawSongId, quality)
+  const sourceApiId = typeof body.sourceId === 'string' ? body.sourceId.trim() : ''
+  if (sourceApiId && (sourceApiId.length > 120 || REPORT_CONTROL_OR_SPACE_RE.test(sourceApiId))) return ''
+  return buildPlayUrlCacheKey(rawPlat, rawSongId, quality, sourceApiId)
 }
 
 const HEALTH_REPORT_RATE_WINDOW_MS = 60 * 1000
