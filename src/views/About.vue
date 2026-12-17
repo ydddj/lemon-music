@@ -155,104 +155,84 @@
       </div>
     </section>
 
-    <div class="about-row">
+    <div class="about-connect">
       <section class="about-card card community-card">
-        <h2 class="section-title">交流反馈</h2>
-        <div class="community-body">
-          <div class="community-info">
-            <p class="community-name">{{ communityName }}</p>
-            <p class="community-desc">加群反馈问题、交流用法，或获取安装与更新帮助。1 群 / 2 群任选其一即可。</p>
+        <div class="tip-head">
+          <h2 class="section-title">交流反馈</h2>
+          <span class="tip-badge">{{ communityName }}</span>
+        </div>
+        <div class="tip-body community-body">
+          <div class="tip-info">
+            <p class="tip-lead">加群反馈问题、交流用法，或获取安装与更新帮助。</p>
+            <p class="tip-desc">扫码或复制群号加入即可，欢迎一起聊聊。</p>
           </div>
-          <div class="community-groups">
-            <div
-              v-for="g in qqGroups"
-              :key="g.id"
-              class="community-group"
-            >
-              <figure class="community-qr">
-                <img :src="g.qrUrl" :alt="`${communityName} ${g.label} 二维码`" class="community-qr-img" />
-                <figcaption>{{ g.label }}</figcaption>
-              </figure>
-              <div class="community-group-meta">
-                <div class="community-id-row">
-                  <span class="community-id-label">群号</span>
-                  <code class="community-id">{{ g.id }}</code>
-                  <button type="button" class="btn-ghost btn-sm" @click="copyGroupId(g.id)">
-                    {{ copiedGroupId === g.id ? '已复制' : '复制' }}
-                  </button>
-                </div>
-                <a
-                  class="btn-primary btn-sm community-join"
-                  :href="qqJoinUrl(g.id)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  打开 QQ 加群
-                </a>
-              </div>
+          <div
+            v-for="g in qqGroups"
+            :key="g.id"
+            class="community-group"
+          >
+            <figure class="community-qr">
+              <img
+                :src="g.qrUrl"
+                :alt="`${communityName} 二维码`"
+                class="community-qr-img"
+                width="220"
+                height="220"
+              />
+              <figcaption>QQ 扫一扫加群</figcaption>
+            </figure>
+            <div class="community-id-row">
+              <span class="community-id-label">群号</span>
+              <code class="community-id">{{ g.id }}</code>
+              <button type="button" class="btn-ghost btn-sm" @click="copyGroupId(g.id)">
+                {{ copiedGroupId === g.id ? '已复制' : '复制' }}
+              </button>
             </div>
+            <a
+              class="btn-primary btn-sm community-join"
+              :href="qqJoinUrl(g.id)"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              打开 QQ 加群
+            </a>
           </div>
         </div>
       </section>
 
       <section class="about-card card tip-card">
-        <h2 class="section-title">支持开发</h2>
+        <div class="tip-head">
+          <h2 class="section-title">支持开发</h2>
+          <span class="tip-badge">自愿 · 无付费门槛</span>
+        </div>
         <div class="tip-body">
           <div class="tip-info">
-            <p class="tip-lead">用爱发电顶不住了，打赏多少都是一份心意。</p>
-            <p class="tip-desc">微信扫一扫即可赞赏，金额随意。</p>
+            <p class="tip-lead">如果柠檬音乐陪你听过好歌，请我喝杯咖啡吧。</p>
+            <p class="tip-desc">功能照旧免费，赞赏纯属心意，微信扫码即可。</p>
           </div>
           <figure class="tip-qr">
-            <img :src="tipQrUrl" alt="微信赞赏码" class="tip-qr-img" width="180" height="225" />
-            <figcaption>微信赞赏</figcaption>
+            <button
+              type="button"
+              class="tip-qr-btn"
+              title="放大查看赞赏码"
+              @click="tipQrOpen = true"
+            >
+              <img :src="tipQrUrl" alt="微信赞赏码" class="tip-qr-img" width="240" height="300" />
+            </button>
+            <figcaption>微信扫一扫 · 点图可放大</figcaption>
           </figure>
+          <p class="tip-foot">谢谢每一位愿意停下来听听歌的朋友。</p>
         </div>
-      </section>
-
-      <section class="about-card card pwa-card">
-        <h2 class="section-title">安装到桌面</h2>
-        <p class="pwa-desc">
-          请用 <strong>HTTPS</strong> 访问。Chrome / Edge 可一键安装；鸿蒙 / Safari 用浏览器菜单添加到主屏幕。
-        </p>
-        <div v-if="pwa.standalone" class="pwa-status ok">当前已在桌面应用模式</div>
-        <template v-else>
-          <button
-            v-if="pwa.canInstall"
-            class="btn-primary btn-sm pwa-install-btn"
-            type="button"
-            :disabled="pwaInstalling"
-            @click="installPwa"
-          >
-            {{ pwaInstalling ? '请在系统弹窗中确认…' : '安装到桌面' }}
-          </button>
-          <ol v-if="pwa.canGuideInstall && !pwa.canInstall" class="pwa-steps">
-            <template v-if="pwa.isHarmonyNext">
-              <li>用手机浏览器打开本站（建议系统自带浏览器或 Chrome）</li>
-              <li>打开右上角「⋮ / 菜单」→「添加到桌面」或「添加到主屏幕」</li>
-              <li>从桌面图标重新打开；若仍显示地址栏，属鸿蒙 NEXT 当前限制</li>
-            </template>
-            <template v-else-if="pwa.isHarmony">
-              <li>打开浏览器菜单「⋮」</li>
-              <li>选择「添加到桌面」或「添加到主屏幕」</li>
-              <li>从桌面图标启动以获得接近独立应用的体验</li>
-            </template>
-            <template v-else-if="pwa.isIosLike">
-              <li>使用 Safari 打开本站</li>
-              <li>点底部分享按钮 →「添加到主屏幕」</li>
-              <li>确认添加后从主屏幕图标打开</li>
-            </template>
-            <template v-else>
-              <li>使用 Chrome / Edge 打开本站</li>
-              <li>点地址栏右侧安装图标，或菜单里的「安装应用」</li>
-            </template>
-          </ol>
-          <p v-if="pwa.installHint" class="pwa-hint">{{ pwa.installHint }}</p>
-        </template>
       </section>
 
       <section class="about-card card ops-card">
         <div class="ops-head">
-          <h2 class="section-title">排查与日志</h2>
+          <div class="ops-head-text">
+            <h2 class="section-title">排查与日志</h2>
+            <p class="log-path-desc">
+              主日志一般为 <code>app.log</code>，依赖安装看 <code>npm-install.log</code>。
+            </p>
+          </div>
           <button
             v-if="isAdminUser"
             class="btn-ghost btn-sm"
@@ -263,32 +243,32 @@
             {{ healthLoading ? '刷新中…' : '刷新状态' }}
           </button>
         </div>
-        <p class="log-path-desc">
-          主日志一般为 <code>app.log</code>，依赖安装看 <code>npm-install.log</code>。
-        </p>
-        <div class="log-path-row">
-          <span class="log-path-label">日志目录</span>
-          <code class="log-path-value" :title="info?.logDir || ''">{{ info?.logDir || (loading ? '检测中…' : '暂不可用') }}</code>
-          <button
-            type="button"
-            class="btn-ghost btn-sm"
-            :disabled="!info?.logDir"
-            @click="copyLogPath('dir')"
-          >
-            {{ logDirCopied ? '已复制' : '复制' }}
-          </button>
-        </div>
-        <div class="log-path-row">
-          <span class="log-path-label">主日志</span>
-          <code class="log-path-value" :title="info?.appLogPath || ''">{{ info?.appLogPath || (loading ? '检测中…' : '暂不可用') }}</code>
-          <button
-            type="button"
-            class="btn-ghost btn-sm"
-            :disabled="!info?.appLogPath"
-            @click="copyLogPath('app')"
-          >
-            {{ appLogCopied ? '已复制' : '复制' }}
-          </button>
+
+        <div class="ops-path-grid">
+          <div class="log-path-row">
+            <span class="log-path-label">日志目录</span>
+            <code class="log-path-value" :title="info?.logDir || ''">{{ info?.logDir || (loading ? '检测中…' : '暂不可用') }}</code>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="!info?.logDir"
+              @click="copyLogPath('dir')"
+            >
+              {{ logDirCopied ? '已复制' : '复制' }}
+            </button>
+          </div>
+          <div class="log-path-row">
+            <span class="log-path-label">主日志</span>
+            <code class="log-path-value" :title="info?.appLogPath || ''">{{ info?.appLogPath || (loading ? '检测中…' : '暂不可用') }}</code>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="!info?.appLogPath"
+              @click="copyLogPath('app')"
+            >
+              {{ appLogCopied ? '已复制' : '复制' }}
+            </button>
+          </div>
         </div>
         <p v-if="info && info.logDirExists === false" class="log-path-hint">
           当前目录尚未创建（本地开发或未写入过日志时常见）。飞牛上启用后一般会出现在 <code>/vol*/@appdata/lemon-music/log</code>。
@@ -296,63 +276,65 @@
 
         <template v-if="isAdminUser">
           <div class="ops-divider" />
-          <p v-if="serverHealth" class="ops-health-line">
-            已运行 {{ formatUptime(serverHealth.uptime) }} ·
-            内存约 {{ serverHealth.memory.rssMB }} MB ·
-            扫描 {{ serverHealth.scan.running ? '进行中' : '空闲' }} ·
-            下载 {{ serverHealth.downloads?.running || 0 }} 进行中 / {{ serverHealth.downloads?.pending || 0 }} 排队
-          </p>
-          <p v-else class="log-path-hint">无法获取服务状态，请确认服务已启动后点击刷新。</p>
-          <details v-if="serverHealth?.memoryGuard" class="memory-details">
-            <summary>
-              内存缓存守护
-              <span
-                class="memory-guard-badge"
-                :class="serverHealth.memoryGuard.nearLimit ? 'warn' : 'ok'"
-              >
-                {{ serverHealth.memoryGuard.nearLimit ? '接近清理阈值' : '正常' }}
-              </span>
-            </summary>
-            <dl class="health-meta-list">
-              <div class="health-meta-row">
-                <dt>RSS / 软限制 / 硬限制</dt>
-                <dd>
-                  {{ serverHealth.memoryGuard.rssMB }} / {{ serverHealth.memoryGuard.rssSoftLimitMB }} / {{ serverHealth.memoryGuard.rssHardLimitMB }} MB
-                </dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>试听链接缓存</dt>
-                <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.playUrl) }}</dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>专辑详情缓存</dt>
-                <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.album) }}</dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>歌单解析缓存</dt>
-                <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.playlist) }}</dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>自动清理次数</dt>
-                <dd>{{ serverHealth.memoryGuard.trimCount || 0 }} 次</dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>上次清理</dt>
-                <dd>{{ formatHealthTime(serverHealth.memoryGuard.lastTrimAt) }}</dd>
-              </div>
-              <div class="health-meta-row">
-                <dt>上次检查</dt>
-                <dd>{{ formatHealthTime(serverHealth.memoryGuard.lastCheckAt) }}</dd>
-              </div>
-              <div v-if="serverHealth.memoryGuard.lastTrimRssMB" class="health-meta-row">
-                <dt>上次清理时 RSS</dt>
-                <dd>约 {{ serverHealth.memoryGuard.lastTrimRssMB }} MB</dd>
-              </div>
-            </dl>
-            <p class="memory-guard-tip">
-              RSS 超过 {{ serverHealth.memoryGuard.rssSoftLimitMB }} MB 时会自动裁剪试听/专辑/歌单缓存；超过 {{ serverHealth.memoryGuard.rssHardLimitMB }} MB 时清空相关缓存。
+          <div class="ops-health-block">
+            <p v-if="serverHealth" class="ops-health-line">
+              已运行 {{ formatUptime(serverHealth.uptime) }} ·
+              内存约 {{ serverHealth.memory.rssMB }} MB ·
+              扫描 {{ serverHealth.scan.running ? '进行中' : '空闲' }} ·
+              下载 {{ serverHealth.downloads?.running || 0 }} 进行中 / {{ serverHealth.downloads?.pending || 0 }} 排队
             </p>
-          </details>
+            <p v-else class="log-path-hint">无法获取服务状态，请确认服务已启动后点击刷新。</p>
+            <details v-if="serverHealth?.memoryGuard" class="memory-details">
+              <summary>
+                内存缓存守护
+                <span
+                  class="memory-guard-badge"
+                  :class="serverHealth.memoryGuard.nearLimit ? 'warn' : 'ok'"
+                >
+                  {{ serverHealth.memoryGuard.nearLimit ? '接近清理阈值' : '正常' }}
+                </span>
+              </summary>
+              <dl class="health-meta-list">
+                <div class="health-meta-row">
+                  <dt>RSS / 软限制 / 硬限制</dt>
+                  <dd>
+                    {{ serverHealth.memoryGuard.rssMB }} / {{ serverHealth.memoryGuard.rssSoftLimitMB }} / {{ serverHealth.memoryGuard.rssHardLimitMB }} MB
+                  </dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>试听链接缓存</dt>
+                  <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.playUrl) }}</dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>专辑详情缓存</dt>
+                  <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.album) }}</dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>歌单解析缓存</dt>
+                  <dd>{{ formatCacheStat(serverHealth.memoryGuard.caches?.playlist) }}</dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>自动清理次数</dt>
+                  <dd>{{ serverHealth.memoryGuard.trimCount || 0 }} 次</dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>上次清理</dt>
+                  <dd>{{ formatHealthTime(serverHealth.memoryGuard.lastTrimAt) }}</dd>
+                </div>
+                <div class="health-meta-row">
+                  <dt>上次检查</dt>
+                  <dd>{{ formatHealthTime(serverHealth.memoryGuard.lastCheckAt) }}</dd>
+                </div>
+                <div v-if="serverHealth.memoryGuard.lastTrimRssMB" class="health-meta-row">
+                  <dt>上次清理时 RSS</dt>
+                  <dd>约 {{ serverHealth.memoryGuard.lastTrimRssMB }} MB</dd>
+                </div>
+              </dl>
+              <p class="memory-guard-tip">
+                RSS 超过 {{ serverHealth.memoryGuard.rssSoftLimitMB }} MB 时会自动裁剪试听/专辑/歌单缓存；超过 {{ serverHealth.memoryGuard.rssHardLimitMB }} MB 时清空相关缓存。
+              </p>
+            </details>
+          </div>
         </template>
       </section>
     </div>
@@ -444,6 +426,26 @@
       </button>
     </div>
     <p class="about-footer">© {{ new Date().getFullYear() }} {{ APP_NAME }}</p>
+  </div>
+
+  <div
+    v-if="tipQrOpen"
+    class="notes-modal-mask tip-qr-mask"
+    @click.self="tipQrOpen = false"
+  >
+    <div
+      class="tip-qr-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="tip-qr-title"
+    >
+      <div class="notes-modal-head">
+        <h3 id="tip-qr-title">微信赞赏码</h3>
+        <button type="button" class="btn-ghost btn-xs" @click="tipQrOpen = false">关闭</button>
+      </div>
+      <img :src="tipQrUrl" alt="微信赞赏码大图" class="tip-qr-dialog-img" />
+      <p class="tip-qr-dialog-hint">打开微信「扫一扫」识别即可，金额随意。</p>
+    </div>
   </div>
 
   <div v-if="notesOpen && info?.updateAvailable" class="notes-modal-mask" @click.self="notesOpen = false">
@@ -581,7 +583,6 @@ import { checkForUpdate, hasUpdate } from '../composables/useUpdateCheck.js'
 import { APP_NAME, APP_DISPLAY_NAME, APP_DESCRIPTION, APP_FEATURES, REPO_URL } from '../constants/app.js'
 import { isAdmin as isAdminUser } from '../utils/auth.js'
 import { copyToClipboard } from '../utils/clipboard.js'
-import { getPwaInstallState, onPwaInstallState, promptPwaInstall } from '../utils/pwa.js'
 import { APP_ICON_URL } from '../utils/appIcon.js'
 import { theme } from '../utils/theme.js'
 import { onWS } from '../ws.js'
@@ -596,9 +597,9 @@ const lemonApiDocsUrl = withBase('/api/docs')
 const openApiSpecUrl = withBase('/api/openapi.json')
 
 /** 群号 / 二维码：服务端每天从 GitHub README 拉取一次，缺省再回落（站内图走 withBase，适配网关前缀） */
+const CLOSED_QQ_GROUP_IDS = new Set(['1126326017'])
 const FALLBACK_QQ_GROUPS = [
-  { label: '1群', id: '1126326017', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
-  { label: '2群', id: '1104393408', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
+  { label: 'QQ群', id: '1104393408', qrUrl: withBase('/qq-group-qr.png'), hasQr: true },
 ]
 const FALLBACK_QQ_GROUP_NAME = '飞牛柠檬🍋muisc'
 const TIP_QR_LIGHT = withBase('/tip-qr-light.png')
@@ -609,22 +610,26 @@ function resolveCommunityQrUrl(raw, groupId) {
   return withBase(String(raw || fallback).trim() || fallback)
 }
 
+function isOpenQqGroupId(id) {
+  const s = String(id || '').trim()
+  return Boolean(s) && !CLOSED_QQ_GROUP_IDS.has(s)
+}
+
 const communityName = computed(() => String(info.value?.community?.groupName || FALLBACK_QQ_GROUP_NAME))
 const qqGroups = computed(() => {
   const list = info.value?.community?.groups
   if (Array.isArray(list) && list.length) {
-    return list
-      .filter((g) => g?.id)
-      .map((g, i) => ({
-        label: String(g.label || `${i + 1}群`),
-        id: String(g.id),
-        qrUrl: resolveCommunityQrUrl(g.qrUrl, g.id),
-        hasQr: Boolean(g.hasQr ?? true),
-      }))
+    const open = list.filter((g) => isOpenQqGroupId(g?.id))
+    return open.map((g, i) => ({
+      label: String(open.length > 1 ? (g.label || `${i + 1}群`) : 'QQ群'),
+      id: String(g.id),
+      qrUrl: resolveCommunityQrUrl(g.qrUrl, g.id),
+      hasQr: Boolean(g.hasQr ?? true),
+    }))
   }
   const legacyId = String(info.value?.community?.groupId || '').trim()
   const legacyQr = String(info.value?.community?.qrUrl || '').trim()
-  if (legacyId) {
+  if (isOpenQqGroupId(legacyId)) {
     return [{
       label: 'QQ群',
       id: legacyId,
@@ -643,14 +648,11 @@ const info = ref(null)
 const loading = ref(false)
 const updateCheckEnabled = computed(() => Boolean(info.value?.updateCheckEnabled))
 const serverHealth = ref(null)
-const pwa = ref(getPwaInstallState())
-const pwaInstalling = ref(false)
 const copiedGroupId = ref('')
 const logDirCopied = ref(false)
 const appLogCopied = ref(false)
 const exportingLogs = ref(false)
 const exportedLogs = ref(false)
-let stopPwaWatch = null
 let groupCopyTimer = null
 let logDirCopyTimer = null
 let appLogCopyTimer = null
@@ -683,6 +685,7 @@ const fpkProgressPct = computed(() => {
 
 const notesOpen = ref(false)
 const accountRecoverOpen = ref(false)
+const tipQrOpen = ref(false)
 const copiedCmdKey = ref('')
 let copiedCmdTimer = null
 
@@ -1118,19 +1121,14 @@ async function copyGroupId(id) {
   groupCopyTimer = setTimeout(() => { copiedGroupId.value = '' }, 2000)
 }
 
-async function installPwa() {
-  pwaInstalling.value = true
-  try {
-    await promptPwaInstall()
-  } finally {
-    pwaInstalling.value = false
-    pwa.value = getPwaInstallState()
-  }
-}
 const healthLoading = ref(false)
 
 function onAboutKeydown(e) {
   if (e.key !== 'Escape') return
+  if (tipQrOpen.value) {
+    tipQrOpen.value = false
+    return
+  }
   if (accountRecoverOpen.value) {
     accountRecoverOpen.value = false
     return
@@ -1141,9 +1139,6 @@ function onAboutKeydown(e) {
 onMounted(() => {
   loadInfo()
   if (isAdminUser.value) loadServerHealth()
-  stopPwaWatch = onPwaInstallState((state) => {
-    pwa.value = state
-  })
   window.addEventListener('keydown', onAboutKeydown)
   fpkWsUnsubs.push(onWS('about:fpk-progress', (job) => applyFpkJob(job, { toastOnTerminal: false })))
   fpkWsUnsubs.push(onWS('about:fpk-done', (job) => applyFpkJob(job)))
@@ -1151,8 +1146,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (typeof stopPwaWatch === 'function') stopPwaWatch()
-  stopPwaWatch = null
   window.removeEventListener('keydown', onAboutKeydown)
   if (groupCopyTimer) clearTimeout(groupCopyTimer)
   if (logDirCopyTimer) clearTimeout(logDirCopyTimer)
@@ -1285,9 +1278,10 @@ function formatDate(iso) {
   box-sizing: border-box;
 }
 
-.about-row {
+/* 交流 + 打赏 + 排查：同一排铺满 */
+.about-connect {
   display: grid;
-  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr) minmax(0, 0.9fr) minmax(0, 1.05fr);
+  grid-template-columns: minmax(0, 1.15fr) minmax(260px, 0.85fr) minmax(0, 1.1fr);
   gap: 14px;
   align-items: stretch;
 }
@@ -1744,54 +1738,9 @@ function formatDate(iso) {
 }
 
 .about-card {
-  padding: 18px 20px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-}
-
-.pwa-card {
-  padding: 14px 18px;
-  gap: 4px;
-}
-
-.pwa-install-btn {
-  align-self: flex-start;
-  width: auto;
-  min-width: 0;
-  max-width: 100%;
-  padding: 8px 16px;
-  font-size: 13px;
-  border-radius: var(--radius-pill, 999px);
-}
-
-.pwa-desc {
-  margin: 0 0 10px;
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--text-secondary);
-}
-
-.pwa-status.ok {
-  font-size: 13px;
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.pwa-hint {
-  margin: 8px 0 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-muted, var(--text-secondary));
-}
-.pwa-steps {
-  margin: 8px 0 0;
-  padding-left: 1.2rem;
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--text-secondary);
-}
-.pwa-steps li + li {
-  margin-top: 4px;
 }
 
 .log-path-card,
@@ -1799,19 +1748,36 @@ function formatDate(iso) {
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .ops-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 14px;
+}
+.ops-head-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 .ops-head .section-title { margin: 0; }
+.ops-path-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
 .ops-divider {
   height: 1px;
   background: var(--border-light);
-  margin: 4px 0;
+  margin: 2px 0;
+}
+.ops-health-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .ops-health-line {
   margin: 0;
@@ -1876,63 +1842,25 @@ function formatDate(iso) {
   color: var(--text-muted);
 }
 
+/* 交流卡与赞赏卡同一套：标题栏 + 居中文案 + 大二维码 */
 .community-card {
-  padding: 16px 18px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .community-body {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 12px;
-  min-width: 0;
-}
-
-.community-info {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.community-groups {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  width: 100%;
 }
 
 .community-group {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 10px 8px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--bg-elevated, var(--bg-input));
-  min-width: 0;
-}
-
-.community-group-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
+  gap: 12px;
   width: 100%;
-}
-
-.community-name {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--text);
-}
-
-.community-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--text-secondary);
+  min-width: 0;
 }
 
 .community-id-row {
@@ -1961,7 +1889,7 @@ function formatDate(iso) {
 }
 
 .community-join {
-  align-self: stretch;
+  width: min(240px, 100%);
   text-align: center;
   text-decoration: none;
 }
@@ -1971,42 +1899,22 @@ function formatDate(iso) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
+  width: 100%;
 }
 
 .community-qr-img {
-  width: 96px;
-  height: 96px;
+  width: min(220px, 100%);
+  min-width: 180px;
+  height: auto;
+  aspect-ratio: 1;
   object-fit: contain;
-  border-radius: 12px;
+  border-radius: 14px;
   background: #fff;
   border: 1px solid var(--border-light);
-  padding: 5px;
+  padding: 10px;
   box-sizing: border-box;
-}
-
-.about-row .ops-card,
-.about-row .pwa-card,
-.about-row .community-card,
-.about-row .tip-card {
-  min-width: 0;
-  height: 100%;
-}
-
-.about-row .log-path-row {
-  flex-wrap: nowrap;
-}
-
-.about-row .log-path-value {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  word-break: normal;
-}
-
-.about-row .ops-health-line {
-  font-size: 12px;
 }
 
 .community-qr figcaption {
@@ -2014,41 +1922,87 @@ function formatDate(iso) {
   color: var(--text-muted);
 }
 
-.tip-card {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
+.about-connect .community-card,
+.about-connect .tip-card,
+.about-connect .ops-card {
+  min-width: 0;
+  height: 100%;
 }
 
-.tip-body {
+/* 三列时排查卡较窄：路径上下排，避免挤成一行看不清 */
+.about-connect .ops-path-grid {
+  grid-template-columns: 1fr;
+}
+
+.about-connect .log-path-row {
+  flex-wrap: wrap;
+}
+
+.about-connect .log-path-value {
+  white-space: normal;
+  word-break: break-all;
+}
+
+.tip-card {
+  padding: 18px 20px;
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tip-head {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tip-head .section-title {
+  margin: 0;
+}
+
+.tip-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill, 999px);
+  color: var(--text-secondary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-light);
+}
+
+/* 文案在上、大图居中：二维码够大可扫，不左右拉开留白 */
+.tip-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
   min-width: 0;
   flex: 1;
 }
 
 .tip-info {
-  flex: 1;
-  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  max-width: 22em;
 }
 
 .tip-lead {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 650;
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--text);
 }
 
 .tip-desc {
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--text-secondary);
 }
@@ -2058,21 +2012,39 @@ function formatDate(iso) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
+  width: 100%;
+}
+
+.tip-qr-btn {
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  cursor: zoom-in;
+  border-radius: 14px;
+  line-height: 0;
+}
+
+.tip-qr-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .tip-qr-img {
-  width: 168px;
-  max-width: 100%;
+  width: min(240px, 100%);
+  min-width: 200px;
   height: auto;
   aspect-ratio: 4 / 5;
   object-fit: cover;
-  border-radius: 12px;
+  border-radius: 14px;
   border: 1px solid var(--border-light);
   box-sizing: border-box;
   background: var(--bg-elevated, var(--bg-card));
   image-rendering: auto;
+  vertical-align: middle;
 }
 
 .tip-qr figcaption {
@@ -2080,11 +2052,51 @@ function formatDate(iso) {
   color: var(--text-muted);
 }
 
+.tip-foot {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  max-width: 22em;
+}
+
+.tip-qr-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: min(92vh, 720px);
+  overflow: auto;
+  padding: 14px 16px 16px;
+  border-radius: 16px;
+  background: var(--bg-card, var(--bg-elevated, #fff));
+  border: 1px solid var(--border-light);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tip-qr-dialog-img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 12px;
+  border: 1px solid var(--border-light);
+  background: #fff;
+}
+
+.tip-qr-dialog-hint {
+  margin: 0;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 .section-title {
-  margin: 0 0 10px;
-  font-size: 14px;
-  font-weight: 600;
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 650;
   color: var(--text);
+  letter-spacing: 0.01em;
 }
 
 .feature-list {
@@ -2552,61 +2564,77 @@ function formatDate(iso) {
   color: var(--text-muted);
 }
 
-@media (max-width: 1280px) {
-  .about-row {
+@media (max-width: 1200px) {
+  .about-connect {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .about-connect .ops-card {
+    grid-column: 1 / -1;
+  }
+
+  .about-connect .ops-path-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
+  .about-connect {
+    grid-template-columns: 1fr;
+  }
+
+  .about-connect .ops-card {
+    grid-column: auto;
+  }
+
+  .about-connect .ops-path-grid,
+  .ops-path-grid {
+    grid-template-columns: 1fr;
+  }
+
   .protocol-grid {
     grid-template-columns: 1fr;
+  }
+
+  .tip-body {
+    flex-direction: column;
+    text-align: center;
+    align-items: center;
+  }
+
+  .tip-info {
+    max-width: 22em;
+    text-align: center;
+  }
+
+  .tip-qr-img {
+    width: min(240px, 72vw);
+    min-width: 200px;
   }
 }
 
 @media (max-width: 768px) {
-  .about-row {
-    grid-template-columns: 1fr;
-  }
-
-  .about-row .ops-card {
-    grid-column: auto;
-  }
-
-  .community-groups {
-    grid-template-columns: 1fr;
-  }
-
-  .community-qr {
-    align-self: center;
+  .about-page {
+    gap: 14px;
   }
 
   .community-qr-img {
-    width: 124px;
-    height: 124px;
-  }
-
-  .about-row .log-path-row {
-    flex-wrap: wrap;
-  }
-
-  .about-row .log-path-value {
-    white-space: normal;
-    word-break: break-all;
-    text-overflow: unset;
-  }
-
-  .tip-body {
-    flex-direction: column-reverse;
-    align-items: stretch;
-  }
-
-  .tip-qr {
-    align-self: center;
+    width: min(220px, 72vw);
+    min-width: 180px;
   }
 
   .tip-qr-img {
-    width: 200px;
+    width: min(240px, 78vw);
+    min-width: 200px;
+  }
+
+  .ops-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ops-head > .btn-ghost {
+    align-self: flex-start;
   }
 
   .about-hero {

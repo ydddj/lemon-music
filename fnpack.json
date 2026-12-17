@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.23": {
-          "changelog": "飞牛上架适配；以包用户运行（不再 root）；桌面入口接入统一网关 `/app/lemon-music`；默认只监听本机 `127.0.0.1`；设置中可开启「局域网端口访问」供 Subsonic / Amcfy 等；其它；Subsonic 元数据深链相关能力与设置页说明完善",
-          "updated_at": "2026-12-05T23:08:08+08:00",
-          "os_min_version": "1.1.3100",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-x86.fpk",
-              "sha256": "6b60b963f8919b73bed951ff7f33819de3df3d289218bb147ec86ab735b3d5ec",
-              "size": 7264925
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-muisc/releases/download/v1.2.23/lemon-music-1.2.23-arm.fpk",
-              "sha256": "91b102541e666e3c5d628c87840a193acf810923da39c4d9e5857851ae38e8aa",
-              "size": 7264975
-            }
-          }
-        },
         "1.2.28": {
           "changelog": "本版重点；安全加固：流媒体 ticket、插件门控、多用户隔离与 CORS 等；初始化管理员账户创建流程（取消默认弱口令体验）；播放：ended 后点播归零、双声叠加、局域网缓冲不出声、公网弱网误提示；默认试听音质改为「原音质」；安装包",
           "updated_at": "2026-12-08T19:38:38+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.38/lemon-music-1.2.38-arm.fpk",
               "sha256": "9eb971ef8ded965787a067d526c3db0c1b36b009c3e6786afbbaf2de46e1657b",
               "size": 7367344
+            }
+          }
+        },
+        "1.2.39": {
+          "changelog": "本版重点；播放卡顿恢复：记住断点进度，服务端重启 / 流被掐断后不再从 0 秒瞎恢复；手机音频焦点：来电、微信语音录制 / 播放时让出焦点，结束后后台自动续播；本地试听缓存：热缓存与持久化更稳，减少刚听过的曲目反复缓冲；关于页重排：交流反馈与赞赏同风格；赞赏码可放大；关闭 QQ 1 群，仅保留现群；去掉「安装到桌面」引导区块；队列持久化避免热更新空列表写回",
+          "updated_at": "2026-12-17T22:53:35+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.39/lemon-music-1.2.39-x86.fpk",
+              "sha256": "0b2b8ae977f5960c3c4ab47e436e8d782f9ce4753a5b190351995799a614c830",
+              "size": 7371993
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.39/lemon-music-1.2.39-arm.fpk",
+              "sha256": "b87420ed26bf4528e03b93bdea8dc8f3307a6c286ebcf2fe7a0ffe3e8f849962",
+              "size": 7371953
             }
           }
         }

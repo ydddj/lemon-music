@@ -15,12 +15,13 @@ const BRANCH = 'main'
 const README_RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/README.md`
 const README_API = `https://api.github.com/repos/${REPO}/contents/README.md?ref=${BRANCH}`
 
+/** 1 群已关闭，仅保留 2 群 */
+const CLOSED_GROUP_IDS = new Set(['1126326017'])
+
 const DEFAULTS = {
-  groupId: '1126326017',
-  groupId2: '1104393408',
+  groupId: '1104393408',
   groupName: '飞牛柠檬🍋muisc',
-  qrRel: 'public/qq-group-qr.png',
-  qrRel2: 'docs/screenshots/QQ2.PNG',
+  qrRel: 'docs/screenshots/QQ2.PNG',
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -157,33 +158,26 @@ function parseReadmeText(text, { source = 'remote' } = {}) {
   const nameMatch = text.match(/QQ\s*互动群\s*[「『"]([^」』"]+)[」』"]/i)
   if (nameMatch?.[1]) groupName = nameMatch[1].trim()
 
-  const g1 = text.match(/1\s*群[：:号]?\s*\*{0,2}\s*(\d{6,12})/)
   const g2 = text.match(/2\s*群[：:号]?\s*\*{0,2}\s*(\d{6,12})/)
   const legacyId = text.match(/(?:群号)\s*\*{0,2}\s*(\d{6,12})\s*\*{0,2}/)?.[1]
 
   // 不要用 (?=$)：在 m 模式下会在 QQ 标题行末就截断，漏掉下方二维码图
   const qqStart = text.search(/QQ\s*互动群/i)
   const block = qqStart >= 0 ? text.slice(qqStart, qqStart + 1200) : text
-  const img1 = block.match(/!\[[^\]]*1\s*群[^\]]*]\(([^)\s]+)\)/i)?.[1]
   const img2 = block.match(/!\[[^\]]*2\s*群[^\]]*]\(([^)\s]+)\)/i)?.[1]
   const allImgs = [...block.matchAll(/!\[[^\]]*群[^\]]*]\(([^)\s]+)\)/gi)].map((m) => m[1])
 
   const fetchedAt = Date.now()
   /** @type {Array<object>} */
   const groups = []
-  if (g1?.[1]) {
-    groups.push(buildGroupEntry('1群', g1[1], img1 || allImgs[0], source, fetchedAt))
+  if (g2?.[1] && !CLOSED_GROUP_IDS.has(String(g2[1]))) {
+    groups.push(buildGroupEntry('QQ群', g2[1], img2 || allImgs[0], source, fetchedAt))
   }
-  if (g2?.[1]) {
-    const fallbackImg = img2 || allImgs[groups.length] || allImgs[1] || allImgs[0]
-    groups.push(buildGroupEntry('2群', g2[1], fallbackImg, source, fetchedAt))
-  }
-  if (!groups.length && legacyId) {
+  if (!groups.length && legacyId && !CLOSED_GROUP_IDS.has(String(legacyId))) {
     groups.push(buildGroupEntry('QQ群', legacyId, allImgs[0], source, fetchedAt))
   }
   if (!groups.length) {
-    groups.push(buildGroupEntry('1群', DEFAULTS.groupId, 'docs/screenshots/QQ1.png', source, fetchedAt))
-    groups.push(buildGroupEntry('2群', DEFAULTS.groupId2, 'docs/screenshots/QQ2.PNG', source, fetchedAt))
+    groups.push(buildGroupEntry('QQ群', DEFAULTS.groupId, DEFAULTS.qrRel, source, fetchedAt))
   }
 
   const primary = groups[0]
@@ -205,8 +199,10 @@ function parseReadmeText(text, { source = 'remote' } = {}) {
 
 function normalizeGroups(data) {
   const fetchedAt = Number(data?.fetchedAt) || 0
-  let groups = Array.isArray(data?.groups) ? data.groups.filter((g) => g?.id) : []
-  if (!groups.length && data?.groupId) {
+  let groups = Array.isArray(data?.groups)
+    ? data.groups.filter((g) => g?.id && !CLOSED_GROUP_IDS.has(String(g.id)))
+    : []
+  if (!groups.length && data?.groupId && !CLOSED_GROUP_IDS.has(String(data.groupId))) {
     groups = [{
       label: 'QQ群',
       id: String(data.groupId),
@@ -280,31 +276,20 @@ function localFallback() {
   }
   const qrAbs = [
     path.join(PROJECT_ROOT, DEFAULTS.qrRel),
+    path.join(PROJECT_ROOT, 'docs', 'screenshots', 'QQ2.PNG'),
     path.join(PROJECT_ROOT, 'public', 'qq-group-qr.png'),
     path.join(PROJECT_ROOT, 'dist', 'public', 'qq-group-qr.png'),
   ].find((p) => {
     try { return fs.existsSync(p) && fs.statSync(p).isFile() } catch { return false }
   }) || ''
   const fetchedAt = Date.now()
-  const qr2 = [
-    path.join(PROJECT_ROOT, DEFAULTS.qrRel2),
-    path.join(PROJECT_ROOT, 'docs', 'screenshots', 'QQ2.PNG'),
-  ].find((p) => {
-    try { return fs.existsSync(p) && fs.statSync(p).isFile() } catch { return false }
-  }) || ''
   const groups = [
-    buildGroupEntry('1群', DEFAULTS.groupId, qrAbs ? DEFAULTS.qrRel : 'docs/screenshots/QQ1.png', 'local', fetchedAt),
-    buildGroupEntry('2群', DEFAULTS.groupId2, qr2 ? DEFAULTS.qrRel2 : 'docs/screenshots/QQ2.PNG', 'local', fetchedAt),
+    buildGroupEntry('QQ群', DEFAULTS.groupId, qrAbs ? DEFAULTS.qrRel : 'docs/screenshots/QQ2.PNG', 'local', fetchedAt),
   ]
   if (qrAbs) {
     groups[0].qrPath = qrAbs
     groups[0].qrOrigin = ''
     groups[0].hasQr = true
-  }
-  if (qr2) {
-    groups[1].qrPath = qr2
-    groups[1].qrOrigin = ''
-    groups[1].hasQr = true
   }
   return normalizeGroups({
     groupId: DEFAULTS.groupId,
@@ -314,7 +299,7 @@ function localFallback() {
     qrUrl: publicQrApi(DEFAULTS.groupId, fetchedAt),
     qrPath: qrAbs || '',
     qrMime: 'image/png',
-    hasQr: Boolean(qrAbs || qr2),
+    hasQr: Boolean(qrAbs),
     source: 'default',
     fetchedAt,
   })
@@ -615,16 +600,18 @@ export function parseCommunityFromReadme() {
 export function getCommunityPublicInfo() {
   const c = normalizeGroups(parseCommunityFromReadme() || localFallback())
   const fetchedAt = Number(c.fetchedAt) || 0
-  const groups = (Array.isArray(c.groups) ? c.groups : []).map((g) => ({
-    label: g.label || 'QQ群',
-    id: String(g.id),
-    hasQr: Boolean(g.hasQr || g.qrOrigin || g.qrPath),
-    qrUrl: g.hasQr || g.qrPath || g.qrOrigin
-      ? publicQrApi(g.id, fetchedAt)
-      : (g.id === DEFAULTS.groupId ? '/qq-group-qr.png' : publicQrApi(g.id, fetchedAt)),
-  }))
+  const groups = (Array.isArray(c.groups) ? c.groups : [])
+    .filter((g) => g?.id && !CLOSED_GROUP_IDS.has(String(g.id)))
+    .map((g) => ({
+      label: g.label || 'QQ群',
+      id: String(g.id),
+      hasQr: Boolean(g.hasQr || g.qrOrigin || g.qrPath),
+      qrUrl: g.hasQr || g.qrPath || g.qrOrigin
+        ? publicQrApi(g.id, fetchedAt)
+        : (g.id === DEFAULTS.groupId ? '/qq-group-qr.png' : publicQrApi(g.id, fetchedAt)),
+    }))
   const primary = groups[0] || {
-    label: '1群',
+    label: 'QQ群',
     id: DEFAULTS.groupId,
     hasQr: true,
     qrUrl: '/qq-group-qr.png',

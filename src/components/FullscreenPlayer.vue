@@ -929,6 +929,7 @@ function seekTimeFromClientX(el, clientX) {
   const rect = el.getBoundingClientRect()
   if (!(rect.width > 0)) return 0
   const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  // 与 store clampSeekTime / displayDuration 同一轴
   const dur = Number(displayDuration.value) || 0
   return ratio * Math.max(0, dur)
 }
@@ -936,18 +937,19 @@ function seekTimeFromClientX(el, clientX) {
 function onSeekInput(e) {
   const t = Number(e.target.value)
   scrubbing.value = true
-  scrubTime.value = t
-  previewSeek(t)
+  scrubTime.value = previewSeek(t) || t
 }
 
 function onSeekCommit(e) {
   if (seekCommitLock) return
   const t = Number(e?.target?.value ?? scrubTime.value)
   if (!scrubbing.value && !Number.isFinite(t)) return
-  scrubbing.value = false
   scrubTime.value = t
+  scrubbing.value = true
   seekCommitLock = true
   Promise.resolve(commitSeek(t)).finally(() => {
+    scrubTime.value = Number(currentTime.value) || scrubTime.value
+    scrubbing.value = false
     seekCommitLock = false
   })
 }
@@ -958,8 +960,7 @@ function onSeekPointerDown(e) {
   e.preventDefault()
   scrubbing.value = true
   const t = seekTimeFromClientX(el, e.clientX)
-  scrubTime.value = t
-  previewSeek(t)
+  scrubTime.value = previewSeek(t) || t
   try {
     el.setPointerCapture(e.pointerId)
   } catch {
@@ -971,16 +972,14 @@ function onSeekPointerMove(e) {
   if (!scrubbing.value) return
   if (e.pointerType === 'mouse' && e.buttons === 0) return
   const t = seekTimeFromClientX(e.currentTarget, e.clientX)
-  scrubTime.value = t
-  previewSeek(t)
+  scrubTime.value = previewSeek(t) || t
 }
 
 function onSeekPointerUp(e) {
   if (!scrubbing.value) return
   const el = e.currentTarget
   const t = seekTimeFromClientX(el, e.clientX)
-  scrubbing.value = false
-  scrubTime.value = t
+  scrubTime.value = previewSeek(t) || t
   if (el.hasPointerCapture?.(e.pointerId)) {
     try {
       el.releasePointerCapture(e.pointerId)
@@ -991,6 +990,8 @@ function onSeekPointerUp(e) {
   if (seekCommitLock) return
   seekCommitLock = true
   Promise.resolve(commitSeek(t)).finally(() => {
+    scrubTime.value = Number(currentTime.value) || scrubTime.value
+    scrubbing.value = false
     seekCommitLock = false
   })
 }

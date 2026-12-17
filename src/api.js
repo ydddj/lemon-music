@@ -930,6 +930,13 @@ export const api = {
   },
   about: {
     get: () => request('/about'),
+    reportPlayerDiagnostic: (payload = {}) => request('/about/player-diagnostic', {
+      method: 'POST',
+      body: payload,
+      keepalive: true,
+      retries: 0,
+      timeout: 5000,
+    }),
     downloadFpk: (payload = {}) => request('/about/download-fpk', {
       method: 'POST',
       body: payload,

@@ -50,9 +50,8 @@
 
 [箭头音乐（Amcfy Music Player）](https://www.amcfy.com/) 是面向 NAS 的全平台播放器，覆盖 **iOS、Android、TV、车机、Windows、macOS、鸿蒙、Linux**。用 **Subsonic / OpenSubsonic** 接入柠檬即可听本机曲库与播客。官网：[amcfy.com](https://www.amcfy.com/) · 仓库：[amcfy-music/amcfy-music](https://github.com/amcfy-music/amcfy-music)。连接信息在设置页复制；自定义歌词 / 封面等填法见 [docs/subsonic.md#media-apis](docs/subsonic.md#media-apis)。
 
-QQ 互动群「飞牛柠檬🍋muisc」（1群：1126326017）（2群号 **1104393408**）  
-![1群](docs/screenshots/QQ1.png)
-![2群](docs/screenshots/QQ2.PNG)
+QQ 互动群「飞牛柠檬🍋muisc」（群号 **1104393408**）  
+![QQ群](docs/screenshots/QQ2.PNG)
 
 ---
 

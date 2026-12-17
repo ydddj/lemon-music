@@ -5391,11 +5391,16 @@ async function toggleSmoothStreamSetting() {
 async function refreshAudioCacheStats() {
   try {
     const s = await getAudioCacheStats()
+    const mem = s?.memoryCount
+      ? ` · 内存热缓存 ${s.memoryCount} 首${s.memoryBytes ? `（${formatCacheBytes(s.memoryBytes)}）` : ''}`
+      : ''
     if (!s?.supported) {
-      audioCacheStatsText.value = '当前环境不支持本地音频缓存（需 HTTPS / 安全上下文）'
+      audioCacheStatsText.value = s?.secureContext === false
+        ? `当前为 HTTP 局域网访问，持久缓存不可用（需 HTTPS）；仍可用内存热缓存覆盖刚播完的歌${mem}`
+        : `当前环境不支持持久音频缓存（需 HTTPS / 安全上下文）${mem}`
       return
     }
-    audioCacheStatsText.value = `已用 ${formatCacheBytes(s.totalBytes)} / ${formatCacheBytes(s.maxBytes)} · ${s.count} 首`
+    audioCacheStatsText.value = `已用 ${formatCacheBytes(s.totalBytes)} / ${formatCacheBytes(s.maxBytes)} · ${s.count} 首${mem}`
   } catch {
     audioCacheStatsText.value = ''
   }

@@ -20,7 +20,7 @@ import {
 import { requireAdmin } from '../middleware/auth.js'
 import { broadcast } from '../ws.js'
 import os from 'os'
-import { formatRuntimeLogLines } from '../utils/runtimeLog.js'
+import { formatRuntimeLogLines, logRuntime } from '../utils/runtimeLog.js'
 import {
   ensureCommunityInfo,
   getCommunityPublicInfo,
@@ -28,6 +28,61 @@ import {
 } from '../utils/communityFromReadme.js'
 
 export const aboutRouter = Router()
+
+const PLAYER_DIAGNOSTIC_EVENTS = new Set([
+  'duration.source-browser-mismatch',
+  'duration.underreported',
+  'track.ended.after-seek',
+  'seek.position-mismatch',
+  'seek.recovery.end-backoff',
+  'audio.midstall.recover',
+  'audio.midstall.at-end',
+  'track.recovery.cancelled',
+  'track.fallback.auto-smooth',
+  'waitForAudioReady',
+  'audio.error',
+])
+const playerDiagnosticBuckets = new Map()
+
+function boundedDiagnosticText(value, max = 120) {
+  return String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max)
+}
+
+function boundedDiagnosticNumber(value, max = 86400) {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 && n <= max ? Math.round(n * 1000) / 1000 : undefined
+}
+
+aboutRouter.post('/player-diagnostic', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {}
+  const event = boundedDiagnosticText(body.event, 80)
+  if (!PLAYER_DIAGNOSTIC_EVENTS.has(event)) return res.status(400).json({ ok: false, code: 'INVALID_DIAGNOSTIC_EVENT' })
+  const trackKey = boundedDiagnosticText(body.trackKey, 180)
+  const bucketKey = `${req.user?.id || 'user'}:${event}:${trackKey}`
+  const now = Date.now()
+  const previous = playerDiagnosticBuckets.get(bucketKey) || 0
+  if (now - previous < 5000) return res.json({ ok: true, throttled: true })
+  playerDiagnosticBuckets.set(bucketKey, now)
+  if (playerDiagnosticBuckets.size > 2000) {
+    for (const [key, at] of playerDiagnosticBuckets) {
+      if (now - at > 10 * 60 * 1000) playerDiagnosticBuckets.delete(key)
+    }
+  }
+  const extra = { event }
+  for (const key of ['title', 'artist', 'source', 'quality', 'mediaName', 'stage', 'recoveryTrackKey', 'currentTrackKey']) {
+    const value = boundedDiagnosticText(body[key])
+    if (value) extra[key] = value
+  }
+  for (const key of ['sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec', 'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec', 'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs', 'readyState', 'networkState', 'bufferedEndSec', 'attempt']) {
+    const value = boundedDiagnosticNumber(body[key], key === 'elapsedMs' ? 3600000 : 86400)
+    if (value !== undefined) extra[key] = value
+  }
+  for (const key of ['paused', 'hidden', 'autoAdvance', 'local', 'smooth']) {
+    if (typeof body[key] === 'boolean') extra[key] = body[key]
+  }
+  logRuntime('warn', 'player-diagnostic', 'client playback diagnostic', extra)
+  return res.json({ ok: true })
+})
 
 const REPO = 'jia070310/lemon-music'
 const REPO_URL = `https://github.com/${REPO}`

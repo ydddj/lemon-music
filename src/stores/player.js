@@ -84,7 +84,7 @@ import { appConfirm } from './appDialog.js'
 function logPlayerIssue(level, message, extra = {}) {
   const { item: extraItem, ...rest } = extra
   const item = extraItem || currentPlaying.value
-  logRuntime(level, 'player', message, snapshotAudioError(audio, {
+  const snapshot = snapshotAudioError(audio, {
     title: item?.name || item?.songname || '',
     artist: item?.singer || item?.artist || '',
     filePath: item ? getTrackFilePath(item) : '',
@@ -92,8 +92,48 @@ function logPlayerIssue(level, message, extra = {}) {
     smooth: smoothStreamEnabled.value,
     local: item ? isLocalTrack(item, rest.source || item?.source || 'local') : undefined,
     ...rest,
-  }))
+  })
+  logRuntime(level, 'player', message, snapshot)
+  const event = String(rest.event || '')
+  if (event && PLAYER_DIAGNOSTIC_EVENTS.has(event)) {
+    const diagnostic = { event, trackKey: item ? getTrackKey(item, rest.source || item?.source || '') : '' }
+    const textKeys = ['title', 'artist', 'source', 'quality', 'mediaName', 'stage', 'recoveryTrackKey', 'currentTrackKey']
+    const numberKeys = [
+      'sourceDurationSec', 'browserDurationSec', 'currentTimeSec', 'displayDurationSec',
+      'trackDurationSec', 'mediaExtentSec', 'seekTargetSec', 'actualSec', 'expectedSec',
+      'verifiedDurationSec', 'resumeAt', 'resumeSec', 'durationSec', 'elapsedMs',
+      'readyState', 'networkState', 'bufferedEndSec', 'attempt',
+    ]
+    for (const key of textKeys) if (snapshot[key]) diagnostic[key] = String(snapshot[key]).slice(0, 160)
+    for (const key of numberKeys) {
+      const n = Number(snapshot[key])
+      if (Number.isFinite(n)) diagnostic[key] = n
+    }
+    for (const key of ['paused', 'hidden', 'autoAdvance', 'local', 'smooth']) {
+      if (typeof snapshot[key] === 'boolean') diagnostic[key] = snapshot[key]
+    }
+    api.about.reportPlayerDiagnostic(diagnostic).catch(() => {})
+  }
 }
+
+const PLAYER_DIAGNOSTIC_EVENTS = new Set([
+  'duration.source-browser-mismatch',
+  'duration.underreported',
+  'track.ended.after-seek',
+  'track.ended.seek-missed-target',
+  'seek.position-mismatch',
+  'seek.collapsed-to-eof',
+  'seek.recovery.end-backoff',
+  'seek.recovery.at-end',
+  'audio.midstall.recover',
+  'audio.midstall.at-end',
+  'audio.midstall.at-end-underreported',
+  'seek.recovery.at-end-underreported',
+  'track.recovery.cancelled',
+  'track.fallback.auto-smooth',
+  'waitForAudioReady',
+  'audio.error',
+])
 
 export const currentPlaying = ref(null)
 export const loadingPlay = ref(null)
@@ -1108,6 +1148,22 @@ let backgroundNativeOverride = false
  * >0 时 pause 事件不要把 isPaused 设为 true，也不要强行 play。
  */
 let suppressAudioFocusPause = 0
+/**
+ * 来电 / 微信语音等抢焦点：先彻底让出，结束后在后台自动续播（不必回到页面）。
+ * 用户主动点暂停会清掉此标记。
+ */
+let pendingFocusResume = false
+let focusResumeToken = 0
+/** @type {ReturnType<typeof setTimeout> | null} */
+let focusResumeTimer = null
+let focusResumeNoticeAt = 0
+/** 续播轮询间隔（争用中指数退避，避免微信录音/播语音中途抢麦） */
+let focusResumeBackoffMs = 4500
+let lastFocusResumeAttemptAt = 0
+const FOCUS_RESUME_MIN_MS = 4500
+const FOCUS_RESUME_MAX_MS = 14000
+/** 续播成功后需稳住多久才算真正拿回焦点 */
+const FOCUS_RESUME_STICK_MS = 900
 /** 上次写入 MediaSession 的曲目 key，避免重复刷 metadata/artwork */
 let lastMediaSessionTrackKey = ''
 /** 歌词行刷新节流（CarPlay/流畅模式加大间隔，减轻主线程） */
@@ -1123,6 +1179,8 @@ let midStallLastMediaTime = -1
 let midStallLastAdvanceAt = 0
 let midStallSoftSeekTried = false
 let midStallRecoverInFlight = false
+/** 最近一次可信播放进度；流被掐断时 audio.currentTime 常塌成 0，恢复要用它 */
+let lastGoodPlaybackSec = 0
 /** @type {ReturnType<typeof setTimeout> | null} */
 let bufferPauseResumeTimer = null
 
@@ -1145,6 +1203,73 @@ let pendingRoamFinishedKey = ''
 let falseEndedRecoverCount = 0
 let verifiedAudioDuration = { trackKey: '', seconds: 0, sourceSeconds: 0 }
 const remoteDurationByTrack = new Map()
+/** 自动连播：新曲接管前暂存上一曲 key，避免掐尾时又丢元素缓存 */
+let pendingStashTrackKey = ''
+
+/**
+ * 把刚听过的曲立刻写入本机缓存（内存热缓存优先；有 Cache API 再落盘）。
+ * 切歌/曲终调用：不再要求「仍在播放」，否则连播时永远存不上。
+ */
+function flushPlayAudioCacheForTrack(item, source = '') {
+  if (!audioCacheEnabled.value || !item) return
+  if (isRadioItem(item, source) || isLiveRadioPlaying()) return
+  try {
+    const srcUrl = String(audio?.src || '').trim()
+    if (!srcUrl || /^(blob:|data:)/i.test(srcUrl)) return
+    const local = isLocalTrack(item, source)
+    const smooth = local && /\/api\/play\/local-smooth(?:\?|$)/.test(srcUrl)
+    const q = String(currentPlayQuality.value || getPlayQuality() || '').replace(/:smooth$/, '')
+    const storeQuality = smooth ? `${q}:smooth` : (local ? q : (currentPlayQuality.value || getPlayQuality()))
+    scheduleStorePlayAudio(item, source || item.source || 'local', storeQuality, srcUrl, {
+      delayMs: 0,
+      persistEvenIfNotPlaying: true,
+    })
+  } catch {}
+}
+
+/**
+ * 远端 probe 只读文件头若干 KB，VBR/流式常把时长估短；若直接锁进进度条，
+ * 会出现「时间先走完、歌还在响，随后 at-end 提前切歌」。
+ * sourceSeconds 保留 probe 原值（试听片段检测用）；展示/seek 用 seconds。
+ */
+function bindVerifiedAudioDuration(trackKey, probeSec, item = null) {
+  const key = String(trackKey || '').trim()
+  const probe = Number(probeSec) || 0
+  if (!key || !(probe > 0 && probe < 86400)) return null
+  const meta = resolveTrackDurationSec(item)
+  const looksPreview = Boolean(meta > 0 && detectPreviewClip(probe, meta))
+  // 占位总时长：非试听取 probe/meta 较大值；浏览器给出真实 duration 后由 syncDurationFromAudio 校正
+  const seconds = looksPreview ? probe : Math.max(probe, meta > 0 && meta < 86400 ? meta : 0)
+  verifiedAudioDuration = {
+    trackKey: key,
+    seconds,
+    sourceSeconds: probe,
+    durationMismatchLogged: false,
+    underreportedLogged: false,
+  }
+  duration.value = seconds
+  return verifiedAudioDuration
+}
+
+/** 曲终判定用：还可能有多长（元数据 / 已抬高的 verified）；试听片段不用完整 meta 拉长 EOF */
+function resolveAuthoritativeDurationSec(el = audio, item = currentPlaying.value) {
+  const trackKey = getTrackKey(item, currentPlayPlatform.value || item?.source || '')
+  const meta = resolveTrackDurationSec(item)
+  const verified = (
+    verifiedAudioDuration.trackKey === trackKey
+    && verifiedAudioDuration.seconds > 0
+  ) ? verifiedAudioDuration.seconds : 0
+  const probe = (
+    verifiedAudioDuration.trackKey === trackKey
+    && verifiedAudioDuration.sourceSeconds > 0
+  ) ? verifiedAudioDuration.sourceSeconds : 0
+  const browserRaw = Number(el?.duration)
+  const browser = (Number.isFinite(browserRaw) && browserRaw > 0 && browserRaw < 86400) ? browserRaw : 0
+  const extent = el ? resolveMediaExtentSec(el) : 0
+  const preview = meta >= 45 && detectPreviewClip(Math.max(probe, browser, extent, 1), meta)
+  if (preview) return Math.max(probe, browser, extent)
+  return Math.max(verified, probe, meta, browser, extent)
+}
 
 function isDocumentHidden() {
   try {
@@ -1243,6 +1368,7 @@ function clearMidStallWatch() {
   midStallRecoverInFlight = false
   midStallLastAdvanceAt = 0
   midStallLastMediaTime = -1
+  // 不在此清 lastGoodPlaybackSec：pause / 同曲重建仍需断点
   if (bufferPauseResumeTimer) {
     clearTimeout(bufferPauseResumeTimer)
     bufferPauseResumeTimer = null
@@ -1256,6 +1382,17 @@ function noteMidStallProgress(mediaTime) {
     midStallLastAdvanceAt = Date.now()
     midStallSoftSeekTried = false
   }
+  // 只抬不降：元素被服务端重启掐流后 currentTime 归零时，保留断点前进度
+  if (t > lastGoodPlaybackSec + 0.04) lastGoodPlaybackSec = t
+}
+
+/** 卡顿恢复用的断点：优先可信历史进度，避免 resumeAt 被塌成 0 */
+function resolveStallResumeSec(audioEl = audio) {
+  const livePos = Math.max(0, Number(audioEl?.currentTime) || 0)
+  const uiPos = Math.max(0, Number(currentTime.value) || 0)
+  const stallPos = midStallLastMediaTime > 0 ? midStallLastMediaTime : 0
+  const goodPos = lastGoodPlaybackSec > 0 ? lastGoodPlaybackSec : 0
+  return Math.max(livePos, uiPos, stallPos, goodPos)
 }
 
 /**
@@ -1266,7 +1403,9 @@ function noteMidStallProgress(mediaTime) {
  */
 function armMidStallWatch({ resetClock = false } = {}) {
   if (resetClock || midStallLastAdvanceAt <= 0) {
-    midStallLastMediaTime = Number(audio?.currentTime) || 0
+    const t = Number(audio?.currentTime) || 0
+    // 重建后元素常停在 0：沿用 lastGood，避免下一轮恢复又从 0 起
+    midStallLastMediaTime = t > 0.25 ? t : (lastGoodPlaybackSec > 0.25 ? lastGoodPlaybackSec : t)
     midStallLastAdvanceAt = Date.now()
     midStallSoftSeekTried = false
   }
@@ -1289,6 +1428,7 @@ function armMidStallWatch({ resetClock = false } = {}) {
       || loadingPlay.value
       || endedHandling
       || midStallRecoverInFlight
+      || pendingFocusResume
     ) {
       midStallTimer = setTimeout(tick, 900)
       return
@@ -1332,6 +1472,116 @@ function armMidStallWatch({ resetClock = false } = {}) {
 
     beginPlaybackBuffer()
 
+    // iOS may reach media end without `ended`. EOF 以 audio.duration 为准；
+    // seekable/meta 常比 Safari 可播范围略长，不能再用 Math.max 把终点拉远。
+    const browserDurRaw = Number(audio.duration)
+    const browserDur = (Number.isFinite(browserDurRaw) && browserDurRaw > 0 && browserDurRaw < 86400)
+      ? browserDurRaw
+      : 0
+    const verifiedDur = getPlaybackDurationSec(audio)
+    const extentAtStall = resolveMediaExtentSec(audio)
+    const metaDur = resolveTrackDurationSec(currentPlaying.value)
+    const bufEndAtStall = readBufferedEndSec(audio)
+    const endRef = browserDur > 8
+      ? browserDur
+      : Math.max(extentAtStall, verifiedDur > 0 ? verifiedDur : 0)
+    const atReportedEnd = endRef > 8
+      && t >= endRef - 0.45
+      && audio.readyState >= 3
+    if (atReportedEnd) {
+      const looksPreview = Boolean(metaDur > 0 && detectPreviewClip(endRef, metaDur))
+      const bufferSaysMore = bufEndAtStall > endRef + 1.25
+      const metaSaysMore = !looksPreview && metaDur > endRef + 2.5
+      const recentSeekMs = lastUserSeekAt ? Date.now() - lastUserSeekAt : 1e12
+      const seekTarget = Number(lastUserSeekTarget) || 0
+      // 拖动后 Range 塌到 EOF：iOS 常不发 ended，只卡在末尾；应回到拖动目标而不是切歌
+      const seekCollapsedToEof = recentSeekMs < 30000
+        && endRef > 8
+        && seekTarget > 1.5
+        && seekTarget < endRef - 2.5
+        && t >= endRef - 1.25
+        && Math.abs(t - seekTarget) > 2
+      if (seekCollapsedToEof && falseEndedRecoverCount < 2) {
+        falseEndedRecoverCount += 1
+        logPlayerIssue('warn', 'mid-stall EOF after seek missed target; recovering', {
+          event: 'track.ended.seek-missed-target',
+          seekTargetSec: seekTarget,
+          currentTimeSec: t,
+          durationSec: endRef,
+          stuckMs,
+        })
+        endPlaybackBuffer()
+        await recoverSeekPlayback(seekTarget, ++seekRecoverToken)
+        midStallSoftSeekTried = false
+        midStallLastAdvanceAt = Date.now()
+        midStallTimer = setTimeout(tick, 1500)
+        return
+      }
+      // 只有缓冲证明还有尾巴才续播；单靠 meta 偏长（差几秒）会拖动错位并假续播
+      if (metaSaysMore && bufferSaysMore && recentSeekMs >= 30000 && falseEndedRecoverCount < 2) {
+        falseEndedRecoverCount += 1
+        const raised = Math.max(metaDur, bufEndAtStall, endRef + 3)
+        const trackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
+        if (verifiedAudioDuration.trackKey === trackKey) {
+          verifiedAudioDuration.seconds = Math.max(verifiedAudioDuration.seconds, raised)
+        } else {
+          verifiedAudioDuration = {
+            trackKey,
+            seconds: raised,
+            sourceSeconds: verifiedAudioDuration.sourceSeconds || endRef,
+          }
+        }
+        duration.value = Math.max(Number(duration.value) || 0, raised)
+        logPlayerIssue('warn', 'reported end looks underreported; extending duration', {
+          event: 'audio.midstall.at-end-underreported',
+          currentTimeSec: t,
+          durationSec: endRef,
+          trackDurationSec: metaDur,
+          raisedDurationSec: raised,
+          stuckMs,
+        })
+        try {
+          seekInProgress = true
+          const nudge = Math.max(0, t - 0.2)
+          audio.currentTime = nudge
+          await waitForSeekSettle(audio, nudge, 900)
+          if (audio.paused && !isPaused.value) {
+            suppressAudioFocusPause += 1
+            try { await audio.play() } finally {
+              suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+            }
+          }
+        } catch {
+          // 下一步走完整恢复
+        } finally {
+          seekInProgress = false
+        }
+        midStallSoftSeekTried = false
+        midStallLastAdvanceAt = Date.now()
+        midStallTimer = setTimeout(tick, 1200)
+        return
+      }
+      if (browserDur > 8 && verifiedAudioDuration.trackKey === getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')) {
+        verifiedAudioDuration.seconds = Math.min(verifiedAudioDuration.seconds, browserDur)
+        duration.value = Math.min(Number(duration.value) || browserDur, browserDur)
+      }
+      logPlayerIssue('warn', 'media reached reported end without ended event', {
+        event: 'audio.midstall.at-end',
+        currentTimeSec: t,
+        durationSec: endRef,
+        browserDurationSec: browserDur,
+        verifiedDurationSec: verifiedDur,
+        trackDurationSec: metaDur,
+        mediaExtentSec: extentAtStall,
+        stuckMs,
+      })
+      try { audio.pause() } catch {}
+      endPlaybackBuffer()
+      await onTrackEnded()
+      midStallTimer = setTimeout(tick, 1500)
+      return
+    }
+
     // UI 认为在播，但元素已被 pause（弱网 waiting 后的假暂停）
     if (audio.paused) {
       try {
@@ -1356,7 +1606,8 @@ function armMidStallWatch({ resetClock = false } = {}) {
       midStallSoftSeekTried = true
       try {
         seekInProgress = true
-        const nudge = Math.max(0, t)
+        // currentTime 已塌成 0 时，轻 seek 到断点前进度，而不是在 0 上空转
+        const nudge = resolveStallResumeSec(audio)
         audio.currentTime = nudge
         await waitForSeekSettle(audio, nudge, 900)
         if (audio.paused && !isPaused.value) {
@@ -1375,18 +1626,17 @@ function armMidStallWatch({ resetClock = false } = {}) {
       return
     }
 
-    // 仍卡死：歌曲续播当前位置；直播整链重连（resumeTime=0）
+    // 仍卡死：歌曲续播断点；直播整链重连（resumeTime=0）
     const recoverAfterMs = live ? 10000 : 7000
     if (stuckMs >= recoverAfterMs) {
       midStallRecoverInFlight = true
-      const resumeAt = live
-        ? 0
-        : Math.max(0, Number(audio.currentTime) || Number(currentTime.value) || 0)
+      const resumeAt = live ? 0 : resolveStallResumeSec(audio)
       showPlayerNotice(live ? '电台卡顿，正在重新连接…' : '播放卡顿，正在自动恢复…', 3200)
       logPlayerIssue('warn', live ? 'radio mid-stall reconnect' : 'mid-playback stall recover', {
         event: live ? 'audio.midstall.radio' : 'audio.midstall.recover',
         resumeAt,
         stuckMs,
+        lastGoodSec: lastGoodPlaybackSec,
       })
       try {
         if (live) {
@@ -1403,7 +1653,11 @@ function armMidStallWatch({ resetClock = false } = {}) {
       } catch {} finally {
         midStallRecoverInFlight = false
         midStallSoftSeekTried = false
-        midStallLastMediaTime = Number(audio?.currentTime) || resumeAt
+        // 恢复失败时元素可能仍停在 0：不要用 0 覆盖断点记忆
+        const after = Number(audio?.currentTime) || 0
+        if (after > 0.25) midStallLastMediaTime = after
+        else if (resumeAt > 0) midStallLastMediaTime = resumeAt
+        if (resumeAt > lastGoodPlaybackSec) lastGoodPlaybackSec = resumeAt
         midStallLastAdvanceAt = Date.now()
       }
       midStallTimer = setTimeout(tick, 1500)
@@ -1430,11 +1684,13 @@ function isLikelyBufferUnderrunPause(el = audio) {
 
 /** 缓冲中被浏览器 pause：多次尝试自动 play，避免一次失败就停死 */
 function scheduleBufferPauseAutoResume({ attempts = 4, delayMs = 420 } = {}) {
+  // 微信/来电抢焦点期间禁止缓冲续播，否则会抢麦打断对方
+  if (pendingFocusResume) return
   if (bufferPauseResumeTimer) clearTimeout(bufferPauseResumeTimer)
   let left = Math.max(1, Number(attempts) || 1)
   const tryResume = () => {
     bufferPauseResumeTimer = null
-    if (!audio || !hasMediaSrc || dlnaCastingUdn.value) return
+    if (!audio || !hasMediaSrc || dlnaCastingUdn.value || pendingFocusResume) return
     // 仅在「仍应播放」时续播：用户已点暂停则 isPaused=true 且不在缓冲
     if (isPaused.value && !isBuffering.value) return
     if (!audio.paused) {
@@ -1446,12 +1702,13 @@ function scheduleBufferPauseAutoResume({ attempts = 4, delayMs = 420 } = {}) {
     audio.play()
       .then(() => {
         isPaused.value = false
+        clearPendingFocusResume()
         noteMidStallProgress(audio.currentTime || 0)
         armMidStallWatch()
       })
       .catch(() => {
         left -= 1
-        if (left > 0 && !isPaused.value) {
+        if (left > 0 && !isPaused.value && !pendingFocusResume) {
           bufferPauseResumeTimer = setTimeout(tryResume, delayMs + (4 - left) * 280)
         }
       })
@@ -1460,6 +1717,165 @@ function scheduleBufferPauseAutoResume({ attempts = 4, delayMs = 420 } = {}) {
       })
   }
   bufferPauseResumeTimer = setTimeout(tryResume, delayMs)
+}
+
+function clearPendingFocusResume() {
+  pendingFocusResume = false
+  focusResumeToken += 1
+  focusResumeBackoffMs = FOCUS_RESUME_MIN_MS
+  if (focusResumeTimer) {
+    clearTimeout(focusResumeTimer)
+    focusResumeTimer = null
+  }
+}
+
+function ensurePlaybackAudioSession() {
+  try {
+    // Safari / 部分 WebKit：声明为长时 playback，系统才可在微信/来电时正确抢占并归还
+    if (navigator.audioSession && typeof navigator.audioSession === 'object') {
+      navigator.audioSession.type = 'playback'
+    }
+  } catch {}
+}
+
+/** 彻底让出音频焦点，便于微信录音/播语音、来电 */
+function yieldAudioFocusToInterrupter() {
+  if (bufferPauseResumeTimer) {
+    clearTimeout(bufferPauseResumeTimer)
+    bufferPauseResumeTimer = null
+  }
+  clearMidStallWatch()
+  endPlaybackBuffer()
+  try { audio?.pause() } catch {}
+  try {
+    if (audioCtx && audioCtx.state !== 'closed') audioCtx.suspend()
+  } catch {}
+  try {
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused'
+  } catch {}
+}
+
+function scheduleFocusResumePoll(delayMs) {
+  if (focusResumeTimer) {
+    clearTimeout(focusResumeTimer)
+    focusResumeTimer = null
+  }
+  if (!pendingFocusResume) return
+  const token = focusResumeToken
+  const wait = Math.max(FOCUS_RESUME_MIN_MS, Math.min(FOCUS_RESUME_MAX_MS, Number(delayMs) || FOCUS_RESUME_MIN_MS))
+  focusResumeTimer = setTimeout(() => {
+    focusResumeTimer = null
+    if (token !== focusResumeToken || !pendingFocusResume) return
+    void tryResumeAfterFocusInterrupt({ reason: 'poll' }).finally(() => {
+      if (token !== focusResumeToken || !pendingFocusResume) return
+      scheduleFocusResumePoll(focusResumeBackoffMs)
+    })
+  }, wait)
+}
+
+/**
+ * 系统打断（来电 / 微信语音等）：立刻让出焦点，稍后再在后台轮询续播。
+ * 不要求用户回到页面；争用中会拉长间隔，避免录音未完就抢麦。
+ */
+function markFocusInterrupted() {
+  const now = Date.now()
+  // 刚尝试续播又立刻被 pause → 对方还在用音频，加大间隔
+  if (lastFocusResumeAttemptAt && now - lastFocusResumeAttemptAt < 2200) {
+    focusResumeBackoffMs = Math.min(
+      FOCUS_RESUME_MAX_MS,
+      Math.max(FOCUS_RESUME_MIN_MS * 1.5, focusResumeBackoffMs * 1.55),
+    )
+  }
+  pendingFocusResume = true
+  focusResumeToken += 1
+  yieldAudioFocusToInterrupter()
+  isPaused.value = true
+  syncMediaSessionPlaybackState()
+  syncMediaSessionPosition()
+  scheduleFocusResumePoll(focusResumeBackoffMs)
+  logPlayerIssue('info', 'audio focus yielded to interrupter', {
+    event: 'audio.focus.yield',
+    backoffMs: focusResumeBackoffMs,
+    hidden: isDocumentHidden(),
+  })
+}
+
+/**
+ * 打断结束后续播：可在后台进行（hidden 也试），不必打开页面。
+ * 续播后短确认「稳住」才算成功，否则视为仍被微信/电话占用。
+ */
+async function tryResumeAfterFocusInterrupt({ reason = '' } = {}) {
+  if (!pendingFocusResume) return false
+  if (!audio || !hasMediaSrc || !currentPlaying.value || dlnaCastingUdn.value) return false
+  if (!audio.paused && !isPaused.value) {
+    clearPendingFocusResume()
+    return true
+  }
+
+  lastFocusResumeAttemptAt = Date.now()
+  const token = focusResumeToken
+  beginPlaybackBuffer()
+  suppressAudioFocusPause += 1
+  try {
+    ensurePlaybackAudioSession()
+    try { unlockAudioFromGesture() } catch {}
+    if (!shouldAvoidWebAudio() && !isDocumentHidden()) {
+      try { await ensureAudioContextRunning() } catch {}
+    }
+    applyAudioOutput()
+    await playAudioWithBackgroundRetry(audio)
+    if (token !== focusResumeToken || !pendingFocusResume) return false
+
+    // 等一瞬：若微信/电话仍占焦点，系统会马上再 pause
+    await new Promise((r) => setTimeout(r, FOCUS_RESUME_STICK_MS))
+    if (token !== focusResumeToken || !pendingFocusResume) return false
+    if (!audio || audio.paused || audio.error) {
+      focusResumeBackoffMs = Math.min(FOCUS_RESUME_MAX_MS, focusResumeBackoffMs * 1.35)
+      endPlaybackBuffer()
+      return false
+    }
+
+    clearPendingFocusResume()
+    isPaused.value = false
+    endPlaybackBuffer()
+    clearPlaybackError()
+    playerError.value = ''
+    allowMediaSessionAfterUserPlay()
+    noteMidStallProgress(audio.currentTime || 0)
+    armMidStallWatch({ resetClock: true })
+    if (!shouldAvoidWebAudio() && !isDocumentHidden()) {
+      try {
+        await ensurePlaybackGraph()
+        scheduleAudioAnalyserRefresh()
+      } catch {}
+    }
+    updateMediaSession()
+    syncMediaSessionPlaybackState()
+    syncMediaSessionPosition()
+    saveQueueState()
+    logPlayerIssue('info', 'resumed after audio focus interrupt', {
+      event: 'audio.focus.resume',
+      reason: String(reason || ''),
+      hidden: isDocumentHidden(),
+    })
+    return true
+  } catch (e) {
+    endPlaybackBuffer()
+    focusResumeBackoffMs = Math.min(FOCUS_RESUME_MAX_MS, focusResumeBackoffMs * 1.25)
+    syncMediaSessionPlaybackState()
+    // 仅页面可见且策略拦截时提示；后台轮询失败保持静默
+    if (
+      !isDocumentHidden()
+      && isAutoplayBlockedError(e)
+      && Date.now() - focusResumeNoticeAt > 25000
+    ) {
+      focusResumeNoticeAt = Date.now()
+      showPlayerNotice('系统打断已结束，请点播放继续', 4500)
+    }
+    return false
+  } finally {
+    suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+  }
 }
 
 function isStandalonePwa() {
@@ -2521,7 +2937,8 @@ function bindAudioElementEvents(el) {
     if (audio !== el) return
     if (isSilentUnlockPlayback(el)) return
     tickPlayStatSession()
-    if (uiScrubbing) return
+    // 拖动 / 跳转未落地前勿用旧 currentTime 盖掉预览进度（iOS FLAC 可卡数秒）
+    if (uiScrubbing || seekInProgress) return
     if (dlnaCastingUdn.value) return
     if (!audio.paused && isPaused.value) isPaused.value = false
     currentTime.value = audio.currentTime
@@ -2623,19 +3040,22 @@ function bindAudioElementEvents(el) {
       }
       return
     }
-    // 其它视频/音频 App 抢占焦点、或系统打断：同步为暂停。
-    // 旧逻辑在 hidden 时强制 play()，会和别的软件声音叠在一起。
-    isPaused.value = true
-    endPlaybackBuffer()
-    clearMidStallWatch()
-    syncMediaSessionPlaybackState()
-    syncMediaSessionPosition()
+    // 微信语音 / 来电 / 其它 App 抢焦点：彻底让出，结束后后台自动续播（不必回到页面）
+    if (isMobileAudioClient() || isTouchMobileDevice() || isBackgroundPlayActive()) {
+      markFocusInterrupted()
+    } else {
+      isPaused.value = true
+      endPlaybackBuffer()
+      clearMidStallWatch()
+      syncMediaSessionPlaybackState()
+      syncMediaSessionPosition()
+    }
   })
   el.addEventListener('ended', () => {
     if (audio !== el || dlnaCastingUdn.value) return
     // 静音解锁片结束绝不能切歌 / 重播
     if (isSilentUnlockPlayback(el)) return
-    // 假 ended：标称时长偏短但缓冲/元数据明显还有尾巴 → 续播，勿当成曲终
+    // 假 ended / 拖动后 Range 落点失败处理
     try {
       const endedTrackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || 'local')
       const t = Number(el.currentTime) || 0
@@ -2644,29 +3064,79 @@ function bindAudioElementEvents(el) {
       const matchingDuration = verifiedAudioDuration.trackKey === endedTrackKey
         ? verifiedAudioDuration
         : null
-      const verifiedDuration = matchingDuration?.sourceSeconds || matchingDuration?.seconds || 0
-      const more = verifiedDuration || Math.max(extent, meta)
-      if (lastUserSeekAt && Date.now() - lastUserSeekAt < 120000) {
+      const verifiedDuration = Math.max(
+        Number(matchingDuration?.seconds) || 0,
+        Number(matchingDuration?.sourceSeconds) || 0,
+      )
+      const browserDur = Number(el.duration)
+      const browserOk = Number.isFinite(browserDur) && browserDur > 0 && browserDur < 86400
+      const bufEnd = readBufferedEndSec(el)
+      // 只信 buffered 是否真有更长尾巴；seekable 常比 duration 虚高几秒，不能拿来假续播
+      const atBrowserEof = browserOk && t >= browserDur - 0.5
+      const bufferSaysMore = bufEnd > (browserOk ? browserDur : t) + 1.25
+      const looksPreview = Boolean(meta > 0 && detectPreviewClip(Math.max(t, browserOk ? browserDur : 0), meta))
+      const recentSeekMs = lastUserSeekAt ? Date.now() - lastUserSeekAt : 1e12
+      const seekTarget = Number(lastUserSeekTarget) || 0
+
+      if (recentSeekMs < 120000) {
         logPlayerIssue('warn', 'track ended shortly after seeking', {
           event: 'track.ended.after-seek',
-          seekTargetSec: lastUserSeekTarget,
+          seekTargetSec: seekTarget,
           currentTimeSec: t,
-          browserDurationSec: Number(el.duration) || 0,
+          browserDurationSec: browserOk ? browserDur : 0,
           verifiedDurationSec: verifiedDuration,
           trackDurationSec: meta,
           mediaExtentSec: extent,
           source: currentPlayPlatform.value,
         })
       }
+
+      // 手机拖动到中后段，Range 失败时 Safari 会直接跳到 EOF 并 ended；
+      // 若此时按「假 ended」在贴尾再 seek，会出现「时间仍在末尾、却突然播出中间一段」。
+      const seekCollapsedToEof = recentSeekMs < 30000
+        && browserOk
+        && seekTarget > 1.5
+        && seekTarget < browserDur - 2.5
+        && t >= browserDur - 1.25
+        && Math.abs(t - seekTarget) > 2
       if (
-        more > t + 1.25
+        seekCollapsedToEof
+        && !endedHandling
+        && !loadingPlay.value
+        && falseEndedRecoverCount < 2
+      ) {
+        falseEndedRecoverCount += 1
+        logPlayerIssue('warn', 'seek collapsed to EOF; recovering to target', {
+          event: 'track.ended.seek-missed-target',
+          seekTargetSec: seekTarget,
+          currentTimeSec: t,
+          browserDurationSec: browserDur,
+          mediaExtentSec: extent,
+          source: currentPlayPlatform.value,
+        })
+        void recoverSeekPlayback(seekTarget, ++seekRecoverToken)
+        return
+      }
+
+      if (atBrowserEof && matchingDuration && matchingDuration.seconds > browserDur + 0.35) {
+        matchingDuration.seconds = browserDur
+        duration.value = browserDur
+      }
+
+      // 最近刚拖过进度：禁止贴尾假续播（避免时间不跳却播出错段）
+      if (recentSeekMs < 30000) {
+        // fall through → onTrackEnded（若上面已判定 seek 塌缩会先 recover）
+      } else if (
+        !looksPreview
+        && !atBrowserEof
+        && Math.max(verifiedDuration, bufEnd, meta) > t + 1.25
         && !endedHandling
         && !loadingPlay.value
         && falseEndedRecoverCount < 2
       ) {
         falseEndedRecoverCount += 1
         const resumeAt = Math.max(0, t - 0.05)
-        duration.value = Math.max(Number(duration.value) || 0, more, t + 2)
+        duration.value = Math.max(Number(duration.value) || 0, verifiedDuration, bufEnd, meta, t + 2)
         suppressAudioFocusPause += 1
         try {
           el.currentTime = resumeAt
@@ -2682,6 +3152,37 @@ function bindAudioElementEvents(el) {
           return
         } catch {
           // 续播失败再走正常切歌
+        } finally {
+          suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
+        }
+      } else if (
+        !looksPreview
+        && atBrowserEof
+        && bufferSaysMore
+        && recentSeekMs >= 30000
+        && !endedHandling
+        && !loadingPlay.value
+        && falseEndedRecoverCount < 2
+      ) {
+        falseEndedRecoverCount += 1
+        const resumeAt = Math.max(0, t - 0.05)
+        const raised = Math.max(bufEnd, t + 2)
+        if (matchingDuration) matchingDuration.seconds = Math.max(matchingDuration.seconds, raised)
+        duration.value = Math.max(Number(duration.value) || 0, raised)
+        suppressAudioFocusPause += 1
+        try {
+          el.currentTime = resumeAt
+          const p = el.play()
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              isPaused.value = false
+              endPlaybackBuffer()
+            }).catch(() => {})
+          } else {
+            isPaused.value = false
+          }
+          return
+        } catch {
         } finally {
           suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
         }
@@ -2954,6 +3455,11 @@ async function resumeAudioPlayback() {
       if (audioCtx?.state === 'suspended') await audioCtx.resume()
     } catch {}
   }
+  // 来电/抢焦点打断后：isPaused 已被标 true，仍要尝试续播
+  if (pendingFocusResume && audio && hasMediaSrc) {
+    await tryResumeAfterFocusInterrupt({ reason: 'window-focus' })
+    if (!pendingFocusResume) return
+  }
   if (!audio || isPaused.value || !hasMediaSrc) return
   if (isBackgroundPlayActive() && !audio.paused) {
     syncMediaSessionPlaybackState()
@@ -3172,8 +3678,26 @@ function initMediaSession() {
   if (mediaSessionInited || !('mediaSession' in navigator)) return
   mediaSessionInited = true
   try {
-    navigator.mediaSession.setActionHandler('play', () => { togglePause().catch(() => {}) })
-    navigator.mediaSession.setActionHandler('pause', () => { togglePause().catch(() => {}) })
+    navigator.mediaSession.setActionHandler('play', () => {
+      // 系统归还音频焦点时（微信语音结束/挂断）常走这里，后台即可续播
+      if (pendingFocusResume) {
+        void tryResumeAfterFocusInterrupt({ reason: 'mediasession-play' })
+        return
+      }
+      togglePause().catch(() => {})
+    })
+    navigator.mediaSession.setActionHandler('pause', () => {
+      // 系统/锁屏暂停：视为用户意图，取消打断后续播
+      clearPendingFocusResume()
+      if (!audio) return
+      try { audio.pause() } catch {}
+      isPaused.value = true
+      endPlaybackBuffer()
+      clearMidStallWatch()
+      syncMediaSessionPlaybackState()
+      syncMediaSessionPosition()
+      saveQueueState()
+    })
     navigator.mediaSession.setActionHandler('previoustrack', () => { playPrev().catch(() => {}) })
     navigator.mediaSession.setActionHandler('nexttrack', () => { playNext().catch(() => {}) })
     navigator.mediaSession.setActionHandler('seekto', (details) => {
@@ -3283,7 +3807,7 @@ async function applyBackgroundPlayMode() {
 }
 
 async function prepareNativeOutputForBackground() {
-  if (!audio || isPaused.value || !hasMediaSrc) return
+  if (!audio || isPaused.value || !hasMediaSrc || pendingFocusResume) return
   suppressAudioFocusPause += 1
   try {
     // 切后台 / CarPlay：必须改走原生 <audio>，并 close AudioContext，
@@ -3295,11 +3819,12 @@ async function prepareNativeOutputForBackground() {
       shutdownAudioContext()
     }
     detachCachedMediaSources()
+    ensurePlaybackAudioSession()
     updateMediaSession()
     syncMediaSessionPlaybackState()
     syncMediaSessionPosition()
     // 仅「切后台保活续播」时主动 play；被其它 App 打断后 isPaused 已为 true，不会走到这里
-    if (audio.paused && !isPaused.value) {
+    if (audio.paused && !isPaused.value && !pendingFocusResume) {
       try { await audio.play() } catch {}
     }
   } finally {
@@ -3381,8 +3906,11 @@ function pickItemFields(item, queueKey = '') {
 }
 
 let saveQueueTimer = null
+/** 未从 localStorage 恢复前禁止写回，避免 HMR/首屏竞态用空队列覆盖 */
+let queueStateHydrated = false
 
 function persistQueueState() {
+  if (!queueStateHydrated) return
   try {
     localStorage.setItem(queueStorageKey(), JSON.stringify({
       queue: playQueue.value.map(e => ({
@@ -3474,6 +4002,12 @@ function restoreSessionState() {
     syncCurrentPlayingFromQueue(true)
     suppressMediaSessionUntilPlay = true
     clearMediaSession()
+  } else if (playQueue.value.length && !currentPlaying.value) {
+    // 历史 stop 曾把 index 写成 -1：仍有队列时恢复第一首信息，避免栏/列表空白
+    currentQueueIndex.value = 0
+    syncCurrentPlayingFromQueue(true)
+    suppressMediaSessionUntilPlay = true
+    clearMediaSession()
   }
 }
 
@@ -3508,6 +4042,9 @@ function loadQueueState() {
     }
     activeDynamicList.value = data.activeDynamicList === ROAM_PLAYLIST_ID ? ROAM_PLAYLIST_ID : null
   } catch {}
+  finally {
+    queueStateHydrated = true
+  }
 }
 
 // 队列恢复放到首帧后，避免 localStorage 大 JSON 解析堵开页样式
@@ -4707,34 +5244,58 @@ function resolveMediaExtentSec(el = audio) {
 }
 
 /**
- * 与 lxserver public/music/app.js timeupdate 一致：
- * 进度总时长 = 有限的 audio.duration；媒体未给出前才保留元数据占位。
+ * 与 lxserver 一致：进度总时长 = 有限的 audio.duration；未就绪时才用元数据占位。
+ * 手机拖动时差的根因是「进度条用 duration.value、seek 用 audio.duration」两套钟；
+ * 这里强制把 duration.value 镜成浏览器时长，供条/换算/clamp 共用。
  */
 function syncDurationFromAudio() {
   if (!audio) return
   const activeTrackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
-  if (verifiedAudioDuration.trackKey === activeTrackKey && verifiedAudioDuration.seconds > 0) {
-    const playingTime = Number(audio.currentTime) || 0
-    if (playingTime > verifiedAudioDuration.seconds + 0.25) {
-      if (!verifiedAudioDuration.underreportedLogged) {
+  const playingTime = Number(audio.currentTime) || 0
+  const browserDuration = Number(audio.duration)
+  const browserOk = Number.isFinite(browserDuration) && browserDuration > 0 && browserDuration < 86400
+  const hasVerified = verifiedAudioDuration.trackKey === activeTrackKey && verifiedAudioDuration.seconds > 0
+
+  if (hasVerified) {
+    if (
+      !verifiedAudioDuration.durationMismatchLogged
+      && browserOk
+      && Math.abs(browserDuration - verifiedAudioDuration.sourceSeconds) >= 1.5
+    ) {
+      logPlayerIssue('warn', 'source and browser durations differ', {
+        event: 'duration.source-browser-mismatch',
+        sourceDurationSec: verifiedAudioDuration.sourceSeconds,
+        browserDurationSec: browserDuration,
+        currentTimeSec: playingTime,
+        source: currentPlayPlatform.value,
+      })
+      verifiedAudioDuration.durationMismatchLogged = true
+    }
+    if (browserOk) {
+      // 浏览器一旦给出有限时长：scrub 时钟只能跟它走（可随 VBR 上修，不跟偏长 meta）
+      let next = browserDuration
+      if (playingTime > next + 0.25) next = playingTime + 0.35
+      if (next > verifiedAudioDuration.seconds + 0.35 && !verifiedAudioDuration.underreportedLogged) {
         logPlayerIssue('warn', 'audio playback exceeded reported duration', {
           event: 'duration.underreported',
-          sourceDurationSec: verifiedAudioDuration.seconds,
-          browserDurationSec: Number(audio.duration) || 0,
+          sourceDurationSec: verifiedAudioDuration.sourceSeconds || verifiedAudioDuration.seconds,
+          browserDurationSec: browserDuration,
           currentTimeSec: playingTime,
           source: currentPlayPlatform.value,
         })
         verifiedAudioDuration.underreportedLogged = true
       }
-      verifiedAudioDuration.sourceSeconds = playingTime
-      verifiedAudioDuration.seconds = playingTime + 1.5
+      verifiedAudioDuration.seconds = next
+      duration.value = next
+      return
     }
+    // 媒体时长未就绪：保留 probe/meta 占位
     duration.value = verifiedAudioDuration.seconds
     return
   }
-  const raw = Number(audio.duration)
-  // Infinity / NaN（直播、部分流式未就绪）：不要覆盖已有占位
-  if (!Number.isFinite(raw) || raw <= 0 || raw >= 86400) return
+
+  // Infinity / NaN：保留占位
+  if (!browserOk) return
 
   // 投屏播客：流式 audio 可能短暂报错时长，优先 RSS 元数据
   if (dlnaCastingUdn.value && getPodcastEpisodeId(currentPlaying.value)) {
@@ -4745,15 +5306,13 @@ function syncDurationFromAudio() {
     }
   }
 
-  // VBR/边下边播：duration 常会变长，允许上修；短暂偏短错报则忽略（已开播且缩水明显）
+  // VBR 中段偶发大幅缩水且未到「新时长」尽头：忽略一次错报
   const prev = Number(duration.value) || 0
-  const t = Number(audio.currentTime) || 0
-  if (prev > 8 && raw + 1.5 < prev && t > 5) {
+  if (prev > 8 && browserDuration + 1.5 < prev && playingTime > 5 && playingTime + 2 < browserDuration) {
     const extent = resolveMediaExtentSec(audio)
-    // 可播范围仍支撑旧值 → 视为错报，不把进度条总时长砍短
     if (extent >= prev - 0.5) return
   }
-  duration.value = raw
+  duration.value = browserDuration
 }
 
 function applyDurationFallback(item, { force = false } = {}) {
@@ -5384,7 +5943,12 @@ export function initPlayer() {
     else if (savedMute === 'false') isMuted.value = false
   } catch {}
   applyAudioOutput()
+  ensurePlaybackAudioSession()
 
+  // 先同步恢复队列，再恢复会话；避免 rAF 延迟期间 beforeunload/visibility 把空队列写回
+  if (!queueStateHydrated) {
+    try { loadQueueState() } catch { queueStateHydrated = true }
+  }
   restoreSessionState()
   ensurePlayerSettingsReady()
 
@@ -5407,6 +5971,10 @@ export function initPlayer() {
       return
     }
     restoreVisualizerAfterBackground().catch(() => {})
+    // 来电挂断 / 从其它 App 回到页面：尝试自动续播
+    if (pendingFocusResume && audio && hasMediaSrc && !dlnaCastingUdn.value) {
+      void tryResumeAfterFocusInterrupt({ reason: 'visibility' })
+    }
     // 黑屏连播曾被拦：回前台立刻续播已就绪的下一曲
     if (pendingBackgroundAutoplayResume && audio && hasMediaSrc && !dlnaCastingUdn.value) {
       pendingBackgroundAutoplayResume = false
@@ -5435,11 +6003,17 @@ export function initPlayer() {
     ) {
       // 桌面：回前台恢复频谱直通
       ensureAudioContextRunning().then(() => ensurePlaybackGraph()).catch(() => {})
-    } else if ((isBackgroundPlayActive() || isMobileAudioClient()) && audio && !isPaused.value && !dlnaCastingUdn.value) {
+    } else if (
+      (isBackgroundPlayActive() || isMobileAudioClient())
+      && audio
+      && !isPaused.value
+      && !pendingFocusResume
+      && !dlnaCastingUdn.value
+    ) {
       if (audio.paused) {
         playAudioWithBackgroundRetry(audio)
           .then(() => {
-            if (!audio || !hasMediaSrc) return
+            if (!audio || !hasMediaSrc || pendingFocusResume) return
             isPaused.value = false
             pendingBackgroundAutoplayResume = false
             playerError.value = ''
@@ -5511,6 +6085,13 @@ let endedHandling = false
 
 async function onTrackEnded() {
   flushPlayStatSession({ fromAudio: true })
+  // 曲终立刻入库，避免 45s 延后任务被下一首 cancel 掉
+  if (currentPlaying.value) {
+    flushPlayAudioCacheForTrack(
+      currentPlaying.value,
+      currentPlayPlatform.value || currentPlaying.value.source || 'local',
+    )
+  }
   // 服务端持有投屏队列时由服务端按 playMode 切歌，避免本机再 push 把会话时钟重置
   if (dlnaCastingUdn.value && dlnaServerOwned) return
   // 直播流结束：尝试同台重连，不切下一首
@@ -6342,6 +6923,13 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     return true
   }
 
+  // 自动连播延迟 stash：新曲真正换源前再收上一曲元素，避免掐尾又丢缓存
+  if (pendingStashTrackKey) {
+    const stashKey = pendingStashTrackKey
+    pendingStashTrackKey = ''
+    try { stashMediaAudio(stashKey) } catch {}
+  }
+
   // 切歌 / 刷新 / HMR 残留：先清掉其它仍在响的 <audio>
   silenceCachedAudioElements()
   silenceOrphanHostAudioElements({ exceptEl: audio })
@@ -6365,12 +6953,11 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
   const authedUrl = withStreamAuth(url)
   const suppliedDuration = Number(actualDurationSec)
   if (!isLocal && suppliedDuration > 0 && suppliedDuration < 86400) {
-    verifiedAudioDuration = {
-      trackKey: getTrackKey(item, source || item?.source || ''),
-      seconds: suppliedDuration,
-      sourceSeconds: suppliedDuration,
-    }
-    duration.value = suppliedDuration
+    bindVerifiedAudioDuration(
+      getTrackKey(item, source || item?.source || ''),
+      suppliedDuration,
+      item,
+    )
   }
   if (isLocal && /\/api\/play\/local(?:-ape|-smooth)?(?:\?|$)/.test(String(authedUrl))) {
     fetch(authedUrl, { method: 'HEAD', credentials: 'include', cache: 'no-store' })
@@ -6380,8 +6967,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
         if (!(seconds > 0 && seconds < 86400)) return
         const key = getTrackKey(item, source || item?.source || 'local')
         if (key !== getTrackKey(currentPlaying.value, currentPlayPlatform.value || 'local')) return
-        verifiedAudioDuration = { trackKey: key, seconds, sourceSeconds: seconds }
-        duration.value = seconds
+        bindVerifiedAudioDuration(key, seconds, item || currentPlaying.value)
       })
       .catch(() => {})
   }
@@ -6513,6 +7099,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     } catch {}
   }
 
+  const readyWaitStartedAt = Date.now()
   await waitForAudioReady(authedUrl, {
     isLocal,
     isLive,
@@ -6524,6 +7111,7 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
   if (stopOwnedIfStale()) return
 
   applyAudioOutput()
+  const mediaTimeAfterReady = Number(audio.currentTime) || 0
   // 直播流不可 seek；带 resumeTime 常导致开播即失败或假暂停
   if (resumeTime > 0 && !isLive) {
     try {
@@ -6531,11 +7119,24 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
       currentTime.value = resumeTime
     } catch {}
   } else if (!isLive) {
-    // 显式归零：复用元素 / 上一曲 ended 后，仅改 Vue 状态不够，必须 seek
-    try {
-      if (audio.ended || (audio.currentTime || 0) > 0.05) audio.currentTime = 0
-    } catch {}
-    currentTime.value = 0
+    // We already reset the element before its early play. Rewinding here restarted
+    // every track after waitForAudioReady, which is especially visible on mobile
+    // lock screens where readiness can take several seconds.
+    currentTime.value = mediaTimeAfterReady
+    if (mediaTimeAfterReady >= 1) {
+      logPlayerIssue('warn', 'preserved media progress accumulated during startup', {
+        event: 'track.startup.early-progress-preserved',
+        source,
+        quality,
+        elapsedMs: Date.now() - readyWaitStartedAt,
+        mediaTimeSec: mediaTimeAfterReady,
+        durationSec: Number(audio.duration) || 0,
+        readyState: Number(audio.readyState) || 0,
+        paused: Boolean(audio.paused),
+        hidden: isDocumentHidden(),
+        autoAdvance: Boolean(autoAdvanceInFlight),
+      })
+    }
   } else {
     currentTime.value = 0
   }
@@ -6633,8 +7234,8 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     const local = Boolean(isLocal || isLocalTrack(item, source))
     const smooth = local && /\/api\/play\/local-smooth(?:\?|$)/.test(String(url || ''))
     const storeQuality = smooth ? `${String(quality || '').replace(/:smooth$/, '')}:smooth` : quality
-    // 二次全量拉取会与边播抢带宽；本地也曾在约 2.5s 触发顿挫，统一延后
-    const storeDelayMs = 90_000
+    // 边播边二次拉取会抢带宽；延后开始，曲终/切歌再强制 flush（见 flushPlayAudioCacheForTrack）
+    const storeDelayMs = local ? 25_000 : 45_000
     scheduleStorePlayAudio(item, source || item.source || 'local', storeQuality, authedUrl, {
       delayMs: storeDelayMs,
       shouldStore: () => {
@@ -7479,9 +8080,9 @@ export function removeFromQueue(index) {
   if (currentQueueIndex.value === index) {
     if (playQueue.value.length) {
       const next = Math.min(index, playQueue.value.length - 1)
-      playTrackAt(next).catch(() => stopPlay())
+      playTrackAt(next).catch(() => stopPlay({ clearCurrent: true }))
     } else {
-      stopPlay()
+      stopPlay({ clearCurrent: true })
     }
   } else if (currentQueueIndex.value > index) {
     currentQueueIndex.value--
@@ -7494,14 +8095,14 @@ export function clearQueue() {
   playHistory = []
   currentQueueIndex.value = -1
   activeDynamicList.value = null
-  stopPlay()
+  stopPlay({ clearCurrent: true })
   // 清空的是当前模式列表；心情模式下不销毁已暂存的主列表
   saveQueueState()
 }
 
 /** 登出 / 切账号：清空内存态并停止播放（不写回上一用户队列） */
 export function resetPlaybackForAuthChange() {
-  try { stopPlay() } catch {
+  try { stopPlay({ clearCurrent: true }) } catch {
     try { pauseLocalPlayback() } catch {}
   }
   pendingBackgroundAutoplayResume = false
@@ -7746,10 +8347,27 @@ export async function playTrackAt(index, {
   }
 
   const { item, source } = playQueue.value[index]
-  // Do not let delayed whole-file cache downloads from previous tracks compete
-  // with the current local stream or accumulate during long listening sessions.
-  cancelScheduledPlayAudioStores()
+  // 先清掉其它未开始的延后入库；勿 abort 已在下载的任务
+  cancelScheduledPlayAudioStores({ abortActive: false })
+  // 再立刻把上一首入库（必须在 cancel 之后，否则 delayMs:0 会被刚清掉）
+  if (prevIndex >= 0 && prevIndex !== index) {
+    const prev = playQueue.value[prevIndex]
+    if (prev?.item) {
+      flushPlayAudioCacheForTrack(prev.item, prev.source || prev.item.source || 'local')
+    }
+  }
+  // A manual track switch invalidates any pending stall recovery for the old
+  // track before the new intent starts loading.
+  clearMidStallWatch()
   const trackKey = getTrackKey(item, source)
+  const prevPlayingKey = currentPlaying.value
+    ? getTrackKey(currentPlaying.value, currentPlayPlatform.value || currentPlaying.value.source || 'local')
+    : ''
+  if (prevPlayingKey && prevPlayingKey !== trackKey) {
+    lastGoodPlaybackSec = Math.max(0, Number(resumeTime) || 0)
+  } else if (resumeTime > lastGoodPlaybackSec) {
+    lastGoodPlaybackSec = Number(resumeTime) || lastGoodPlaybackSec
+  }
   // 尽早作废 pointerdown 静音 WAV 解锁，并标 loading，避免 finishUnlock 清掉真实 src
   const intent = ++playIntentToken
   nextUrlPrefetchKey = ''
@@ -7771,13 +8389,18 @@ export async function playTrackAt(index, {
   }
 
   if (prevIndex >= 0 && prevIndex !== index) {
-    if (!keepPlayingUntilSwap) {
-      const prevEntry = playQueue.value[prevIndex]
-      if (prevEntry?.key) stashMediaAudio(prevEntry.key)
-      else {
-        hardStopAudioElement(audio, { clearSrc: true })
-        silenceCachedAudioElements()
+    // 自动连播也要 stash：否则刚听完的歌元素被丢弃，切回只能重新缓冲
+    const prevEntry = playQueue.value[prevIndex]
+    if (prevEntry?.key) {
+      if (keepPlayingUntilSwap) {
+        // 连播先别 pause 掐尾；等新曲真正接管时再 stash（见 startPlaybackFromUrl 前）
+        pendingStashTrackKey = prevEntry.key
+      } else {
+        stashMediaAudio(prevEntry.key)
       }
+    } else if (!keepPlayingUntilSwap) {
+      hardStopAudioElement(audio, { clearSrc: true })
+      silenceCachedAudioElements()
     }
   } else if (!keepPlayingUntilSwap) {
     // 同曲重进或无上一曲：仍清掉缓存里其它在播元素，防止双声叠加
@@ -7891,7 +8514,17 @@ export async function playTrackAt(index, {
       || getPlayUrlCompanion(playUrlCacheKey(playItem, playSource, cacheQuality, sourceApiId))
     // 缓存若是旧代理链、但仍有直连：先直连（直连排第一）
     let primary = url
-    if (
+    const mobileSeekResume = !local
+      && resumeTime > 1
+      && (isMobileAudioClient() || isTouchMobileDevice())
+    // 手机拖动/续播：优先同源代理。CDN 直连 Range 在 iOS 上常回 200 或错段，
+    // 表现为拖到中后段却立刻 EOF，或时间停在末尾却播出中间一段。
+    if (mobileSeekResume) {
+      const proxyUrl = companion?.proxyUrl
+        || (isPlayProxyUrl(url) ? url : '')
+        || buildClientPlayProxyUrl(companion?.directUrl || url, playSource)
+      if (proxyUrl) primary = proxyUrl
+    } else if (
       !local
       && companion?.directUrl
       && isDirectCdnUrl(companion.directUrl)
@@ -8799,6 +9432,7 @@ export async function togglePause() {
   // 缓冲中再点：已有媒体则按「暂停」处理；尚未就绪才取消整次加载
   if (isBuffering.value) {
     if (hasPlayableAudioSrc()) {
+      clearPendingFocusResume()
       try { audio.pause() } catch {}
       endPlaybackBuffer()
       isPaused.value = true
@@ -8807,6 +9441,7 @@ export async function togglePause() {
       saveQueueState()
       return
     }
+    clearPendingFocusResume()
     cancelPlaybackIntent()
     syncMediaSessionPlaybackState()
     saveQueueState()
@@ -8829,12 +9464,14 @@ export async function togglePause() {
     applyAudioOutput()
     try {
       unlockAudioFromGesture()
+      ensurePlaybackAudioSession()
       // 仅频谱直通需要 AudioContext；流畅/后台原生模式禁止创建，避免 CarPlay 断续
       if (!shouldAvoidWebAudio()) {
         await ensureAudioContextRunning()
       }
       await audio.play()
       clearPlaybackError()
+      clearPendingFocusResume()
       pendingBackgroundAutoplayResume = false
       if (pendingRoamFinishedKey) commitRoamFinishedRemoval(pendingRoamFinishedKey)
       // 勿只等 playing 事件：本地流/代理偶发不触发时 UI 会一直卡在缓冲（显示暂停图标却无声）
@@ -8864,6 +9501,8 @@ export async function togglePause() {
       }
     }
   } else {
+    // 用户主动暂停：取消来电后续播，避免挂断后误开声
+    clearPendingFocusResume()
     audio.pause()
     endPlaybackBuffer()
     isPaused.value = true
@@ -8875,7 +9514,12 @@ export async function togglePause() {
   syncMediaSessionPlaybackState()
 }
 
-export function stopPlay() {
+/**
+ * 停止媒体输出。默认保留 currentPlaying / 队列下标，避免服务端重启、卡顿恢复失败后栏和试听列表被清空。
+ * @param {{ clearCurrent?: boolean }} [opts] clearCurrent=true 时清空当前曲（清空队列 / 登出）
+ */
+export function stopPlay({ clearCurrent = false } = {}) {
+  clearPendingFocusResume()
   cancelPlaybackIntent()
   clearMediaAudioCache()
   stopPlaybackGraph()
@@ -8887,17 +9531,22 @@ export function stopPlay() {
     try { audio.load() } catch {}
   }
   hasMediaSrc = false
-  currentPlaying.value = null
-  currentQueueIndex.value = -1
+  lastGoodPlaybackSec = 0
   isPaused.value = true
   currentTime.value = 0
   duration.value = 0
   currentPlayPlatform.value = ''
   currentPlayQuality.value = ''
-  setCoverUrl('')
-  resetLyricState()
   playerError.value = ''
   clearMediaSession()
+  if (clearCurrent) {
+    currentPlaying.value = null
+    currentQueueIndex.value = -1
+    setCoverUrl('')
+    resetLyricState()
+  } else if (currentPlaying.value) {
+    applyDurationFallback(currentPlaying.value)
+  }
   if (queueSource.value === 'radio') {
     exitRadioQueueMode({ restore: true })
   }
@@ -8909,22 +9558,31 @@ export function seekTo(time) {
   void commitSeek(time)
 }
 
-function getPlaybackDurationSec(el = audio) {
-  const trackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
-  if (
-    verifiedAudioDuration.trackKey === trackKey
-    && verifiedAudioDuration.seconds > 0
-  ) return verifiedAudioDuration.seconds
+/**
+ * 拖动唯一时长轴：必须与进度条 displayDuration / clampSeekTime 同源。
+ * 有 duration.value（已由 syncDurationFromAudio 镜成 audio.duration）时只用它，
+ * 禁止再读一份 raw audio.duration 造成「指哪打哪」错位。
+ */
+export function getScrubDurationSec(el = audio) {
+  const mirrored = Number(duration.value)
+  if (Number.isFinite(mirrored) && mirrored > 0 && mirrored < 86400) return mirrored
   const media = Number(el?.duration)
   if (Number.isFinite(media) && media > 0 && media < 86400) return media
-  return Number(duration.value) || 0
+  const trackKey = getTrackKey(currentPlaying.value, currentPlayPlatform.value || '')
+  if (verifiedAudioDuration.trackKey === trackKey && verifiedAudioDuration.seconds > 0) {
+    return verifiedAudioDuration.seconds
+  }
+  return resolveTrackDurationSec(currentPlaying.value) || 0
+}
+
+function getPlaybackDurationSec(el = audio) {
+  return getScrubDurationSec(el)
 }
 
 function clampSeekTime(time) {
   const t = Number(time)
   if (!Number.isFinite(t) || t < 0) return 0
-  // 优先元素真实时长，与进度条总时长源一致
-  const max = getPlaybackDurationSec()
+  const max = getScrubDurationSec()
   // 贴尾 0.05s 极易落到「有进度无样本」的静音区；自然连播到此处却有声
   const tailPad = max > 8 ? 0.4 : 0.15
   if (max > 0.25) return Math.min(Math.max(0, t), Math.max(0, max - tailPad))
@@ -8984,11 +9642,14 @@ function adjustSeekTargetForBuffer(el, wanted) {
 
 /** 拖动预览：只更新进度/歌词 UI，不改 audio（避免手机拖条狂发 Range 导致解码失败） */
 export function previewSeek(time) {
-  if (isLiveRadioPlaying()) return
+  if (isLiveRadioPlaying()) return 0
   uiScrubbing = true
+  // 拖动中也同步一次时长镜，避免条 max 与 clamp 中途分叉
+  syncDurationFromAudio()
   const t = clampSeekTime(time)
   currentTime.value = t
   updateActiveLyric(t)
+  return t
 }
 
 function waitForSeekSettle(el, target, timeoutMs = 1400) {
@@ -9062,15 +9723,101 @@ async function recoverSeekPlayback(resumeTime, token) {
   if (!playing) return
   const idx = resolveQueueIndexForCurrent()
   if (idx < 0) return
+  const recoveryIntent = playIntentToken
+  const recoveryTrackKey = getTrackKey(playing, playing.source || 'local')
+  let recoveryCancelledLogged = false
+  const stillOwnsRecovery = () => (
+    token === seekRecoverToken
+    && recoveryIntent === playIntentToken
+    && getTrackKey(currentPlaying.value, currentPlayPlatform.value || currentPlaying.value?.source || 'local') === recoveryTrackKey
+  )
+  const ownsOrLogCancellation = () => {
+    const owns = stillOwnsRecovery()
+    if (!owns && !recoveryCancelledLogged) {
+      recoveryCancelledLogged = true
+      logPlayerIssue('info', 'stale playback recovery cancelled after track switch', {
+        event: 'track.recovery.cancelled',
+        recoveryTrackKey,
+        currentTrackKey: getTrackKey(currentPlaying.value, currentPlayPlatform.value || currentPlaying.value?.source || 'local'),
+      })
+    }
+    return owns
+  }
+
+  const requestedResumeTime = Math.max(0, Number(resumeTime) || 0)
+  const mediaDuration = getPlaybackDurationSec(audio)
+  const currentMediaTime = Number(audio?.currentTime) || 0
+  const browserDurRaw = Number(audio?.duration)
+  const browserDur = (Number.isFinite(browserDurRaw) && browserDurRaw > 0 && browserDurRaw < 86400)
+    ? browserDurRaw
+    : 0
+  const mediaEof = Math.max(browserDur, resolveMediaExtentSec(audio))
+  const authDur = resolveAuthoritativeDurationSec(audio, playing)
+  const metaDur = resolveTrackDurationSec(playing)
+  const looksPreview = Boolean(metaDur > 0 && detectPreviewClip(Math.max(mediaEof, currentMediaTime, 1), metaDur))
+  // 元素已停在自身 EOF；若曲目 meta 明显更长则抬高时长并续拉，勿当曲终
+  const alreadyAtMediaEof = mediaEof > 8 && currentMediaTime >= mediaEof - 1.25
+  const metaSaysMore = !looksPreview && authDur > currentMediaTime + 2.5
+  if (alreadyAtMediaEof && metaSaysMore) {
+    duration.value = Math.max(Number(duration.value) || 0, authDur)
+    if (verifiedAudioDuration.trackKey === recoveryTrackKey) {
+      verifiedAudioDuration.seconds = Math.max(verifiedAudioDuration.seconds, authDur)
+    }
+    logPlayerIssue('warn', 'seek recovery EOF looks underreported; continuing', {
+      event: 'seek.recovery.at-end-underreported',
+      requestedResumeSec: requestedResumeTime,
+      currentTimeSec: currentMediaTime,
+      mediaEofSec: mediaEof,
+      trackDurationSec: metaDur,
+      raisedDurationSec: authDur,
+      source: currentPlayPlatform.value,
+    })
+  } else if (alreadyAtMediaEof) {
+    // iOS stall at real EOF without `ended` — finish instead of end-backoff replay
+    logPlayerIssue('warn', 'seek recovery treated as natural end at EOF', {
+      event: 'seek.recovery.at-end',
+      requestedResumeSec: requestedResumeTime,
+      currentTimeSec: currentMediaTime,
+      durationSec: mediaEof || mediaDuration,
+      readyState: Number(audio?.readyState) || 0,
+      networkState: Number(audio?.networkState) || 0,
+      source: currentPlayPlatform.value,
+    })
+    endPlaybackBuffer()
+    clearPlaybackError()
+    playerError.value = ''
+    await onTrackEnded()
+    return
+  }
+  // User sought into the tail (element not already at EOF): nudge slightly earlier
+  // so the browser can reacquire a decodable frame.
+  const resumeAtEnd = mediaDuration > 8 && requestedResumeTime >= mediaDuration - 1.25
+  const safeResumeTime = (alreadyAtMediaEof && metaSaysMore)
+    ? Math.max(0, currentMediaTime - 0.35)
+    : resumeAtEnd
+      ? Math.max(0, mediaDuration - 3.25)
+      : requestedResumeTime
+  if (resumeAtEnd && !(alreadyAtMediaEof && metaSaysMore)) {
+    logPlayerIssue('warn', 'seek recovery backed off from reported media end', {
+      event: 'seek.recovery.end-backoff',
+      requestedResumeSec: requestedResumeTime,
+      resumeSec: safeResumeTime,
+      durationSec: mediaDuration,
+      readyState: Number(audio?.readyState) || 0,
+      networkState: Number(audio?.networkState) || 0,
+      source: currentPlayPlatform.value,
+    })
+  }
 
   clearPlaybackError()
   playerError.value = ''
   beginPlaybackBuffer()
 
   const source = playing.source || 'local'
+  if (!ownsOrLogCancellation()) return
   if (
     isLocalTrack(playing, source)
-    && await tryAutoSmoothRetryLocal(idx, playing, source, resumeTime)
+    && await tryAutoSmoothRetryLocal(idx, playing, source, safeResumeTime)
   ) {
     if (token === seekRecoverToken) {
       clearPlaybackError()
@@ -9078,12 +9825,13 @@ async function recoverSeekPlayback(resumeTime, token) {
     }
     return
   }
+  if (!ownsOrLogCancellation()) return
   const quality = getPlayQuality()
   const trackKey = getTrackKey(playing, source)
   recoverPlaybackPipeline(trackKey, playing, source, quality)
 
   try {
-    await playTrackAt(idx, { resumeTime, fromHistory: true })
+    await playTrackAt(idx, { resumeTime: safeResumeTime, fromHistory: true })
     if (token === seekRecoverToken) {
       clearPlaybackError()
       playerError.value = ''
@@ -9098,151 +9846,191 @@ async function recoverSeekPlayback(resumeTime, token) {
 
 /** 松手提交跳转：只触发一次真正的 seek；失败则按目标进度重建播放 */
 export async function commitSeek(time) {
-  uiScrubbing = false
-  if (isLiveRadioPlaying()) return
-  lastUserSeekAt = Date.now()
-  lastUserSeekTarget = Number(time) || 0
-  if (!audio || !hasMediaSrc) {
-    const t0 = clampSeekTime(time)
-    currentTime.value = t0
-    updateActiveLyric(t0)
+  if (isLiveRadioPlaying()) {
+    uiScrubbing = false
     return
   }
-
-  // 贴尾且未缓冲：先退到有数据的位置，避免「时间走完却没声音」
-  let t = adjustSeekTargetForBuffer(audio, time)
-  currentTime.value = t
-  updateActiveLyric(t)
-
+  // 先锁 seek，再清 uiScrubbing：避免 iOS 慢 seek 窗口里 timeupdate 用旧 currentTime 盖掉预览
   const token = ++seekRecoverToken
   seekInProgress = true
-  // UI 仍显示播放时，即使 audio 已因缓冲假暂停，也要在 seek 后续播
-  const wantPlay = !isPaused.value
-  beginPlaybackBuffer()
+  uiScrubbing = true
+  lastUserSeekAt = Date.now()
+  lastUserSeekTarget = Number(time) || 0
+
+  const finishScrubLock = () => {
+    if (token !== seekRecoverToken) return
+    // UI 时钟绑定到元素真实位置，拖动链路结束
+    if (audio && hasMediaSrc) {
+      const actual = Number(audio.currentTime) || 0
+      currentTime.value = actual
+      updateActiveLyric(actual)
+    }
+    uiScrubbing = false
+    seekInProgress = false
+  }
 
   try {
-    audio.currentTime = t
-  } catch {
-    seekInProgress = false
-    await recoverSeekPlayback(t, token)
-    return
-  }
+    // 提交前镜一次时长，保证 clamp 与进度条 max 同一轴
+    syncDurationFromAudio()
 
-  const mobileSeek = isTouchMobileDevice() || isMobileAudioClient()
-  let settle = await waitForSeekSettle(audio, t, mobileSeek ? 7000 : 1400)
-  if (token !== seekRecoverToken) return
+    if (!audio || !hasMediaSrc) {
+      const t0 = clampSeekTime(time)
+      currentTime.value = t0
+      updateActiveLyric(t0)
+      return
+    }
 
-  if (settle === 'error' || audio?.error) {
-    seekInProgress = false
-    await recoverSeekPlayback(t, token)
-    return
-  }
+    // 贴尾且未缓冲：先退到有数据的位置，避免「时间走完却没声音」
+    let t = adjustSeekTargetForBuffer(audio, time)
+    currentTime.value = t
+    updateActiveLyric(t)
 
-  let settledTime = Number(audio?.currentTime) || 0
-  let seekDelta = Math.abs(settledTime - t)
-  if (seekDelta > 1.25 && mobileSeek && !audio?.error) {
-    // iOS Safari can report seeked late for an uncached byte range. Retry the
-    // same element once instead of rebuilding it and losing playback authority.
-    try { audio.currentTime = t } catch {}
-    settle = await waitForSeekSettle(audio, t, 7000)
-    if (token !== seekRecoverToken) return
-    if (settle === 'error' || audio?.error) {
-      seekInProgress = false
+    // UI 仍显示播放时，即使 audio 已因缓冲假暂停，也要在 seek 后续播
+    const wantPlay = !isPaused.value
+    beginPlaybackBuffer()
+
+    try {
+      audio.currentTime = t
+    } catch {
       await recoverSeekPlayback(t, token)
       return
     }
-    settledTime = Number(audio?.currentTime) || 0
-    seekDelta = Math.abs(settledTime - t)
-  }
-  if (seekDelta > 1.25) {
-    logPlayerIssue('warn', 'seek did not reach requested position', {
-      event: 'seek.position-mismatch',
-      targetSec: t,
-      actualSec: settledTime,
-      mediaDurationSec: Number(audio?.duration) || 0,
-      displayDurationSec: Number(duration.value) || 0,
-      seekableEndSec: readSeekableEndSec(audio),
-      readyState: Number(audio?.readyState) || 0,
-    })
-    seekInProgress = false
-    currentTime.value = settledTime
-    updateActiveLyric(settledTime)
-    endPlaybackBuffer()
-    if (wantPlay && audio && !audio.paused && !audio.error) isPaused.value = false
-    else if (wantPlay && audio?.paused) {
-      isPaused.value = true
-      showPlayerNotice('手机浏览器未完成跳转，已保留当前播放位置', 4500)
+
+    const mobileSeek = isTouchMobileDevice() || isMobileAudioClient()
+    let settle = await waitForSeekSettle(audio, t, mobileSeek ? 7000 : 1400)
+    if (token !== seekRecoverToken) return
+
+    if (settle === 'error' || audio?.error) {
+      await recoverSeekPlayback(t, token)
+      return
     }
-    return
-  }
-  if (seekDelta <= 1.25) {
+
+    let settledTime = Number(audio?.currentTime) || 0
+    let seekDelta = Math.abs(settledTime - t)
+    if (seekDelta > 1.25 && mobileSeek && !audio?.error) {
+      // iOS Safari can report seeked late for an uncached byte range. Retry the
+      // same element once instead of rebuilding it and losing playback authority.
+      try { audio.currentTime = t } catch {}
+      settle = await waitForSeekSettle(audio, t, 7000)
+      if (token !== seekRecoverToken) return
+      if (settle === 'error' || audio?.error) {
+        await recoverSeekPlayback(t, token)
+        return
+      }
+      settledTime = Number(audio?.currentTime) || 0
+      seekDelta = Math.abs(settledTime - t)
+    }
+
+    // Range 失败时常见：目标在中后段，落点却塌到 EOF（日志：seek 181 → current 193 ended）
+    const mediaDur = getScrubDurationSec(audio)
+    const collapsedToEof = mediaDur > 8
+      && t < mediaDur - 2.5
+      && settledTime >= mediaDur - 1.25
+      && Math.abs(settledTime - t) > 2
+    if (collapsedToEof) {
+      logPlayerIssue('warn', 'seek collapsed to media EOF', {
+        event: 'seek.collapsed-to-eof',
+        targetSec: t,
+        actualSec: settledTime,
+        mediaDurationSec: mediaDur,
+        displayDurationSec: Number(duration.value) || 0,
+        seekableEndSec: readSeekableEndSec(audio),
+        readyState: Number(audio?.readyState) || 0,
+      })
+      await recoverSeekPlayback(t, token)
+      return
+    }
+
+    if (seekDelta > 1.25) {
+      logPlayerIssue('warn', 'seek did not reach requested position', {
+        event: 'seek.position-mismatch',
+        targetSec: t,
+        actualSec: settledTime,
+        mediaDurationSec: Number(audio?.duration) || 0,
+        displayDurationSec: Number(duration.value) || 0,
+        seekableEndSec: readSeekableEndSec(audio),
+        readyState: Number(audio?.readyState) || 0,
+      })
+      // 手机落点偏差大：重建到目标（走同源代理 / smooth），比停在错误位置更稳
+      if (mobileSeek) {
+        await recoverSeekPlayback(t, token)
+        return
+      }
+      currentTime.value = settledTime
+      updateActiveLyric(settledTime)
+      endPlaybackBuffer()
+      if (wantPlay && audio && !audio.paused && !audio.error) isPaused.value = false
+      else if (wantPlay && audio?.paused) {
+        isPaused.value = true
+        showPlayerNotice('手机浏览器未完成跳转，已保留当前播放位置', 4500)
+      }
+      return
+    }
     currentTime.value = settledTime
     updateActiveLyric(settledTime)
-  }
 
-  // seeked ≠ 已有可播样本；贴尾空跑无声多半卡在这里
-  let audible = await waitForSeekAudible(audio, 1800)
-  if (token !== seekRecoverToken) return
+    // seeked ≠ 已有可播样本；贴尾空跑无声多半卡在这里
+    let audible = await waitForSeekAudible(audio, 1800)
+    if (token !== seekRecoverToken) return
 
-  if (audible === 'error' || audio?.error) {
-    seekInProgress = false
-    await recoverSeekPlayback(t, token)
-    return
-  }
+    if (audible === 'error' || audio?.error) {
+      await recoverSeekPlayback(t, token)
+      return
+    }
 
-  // 贴尾仍无足够未来数据：再往前退 1.5s 轻量重试（比整曲重建轻）
-  {
-    const max = getPlaybackDurationSec(audio)
-    if (wantPlay && max > 5 && t >= max - 3.2 && audio.readyState < 3) {
-      const retryAt = clampSeekTime(Math.max(0, t - 1.5))
-      if (retryAt + 0.25 < t) {
-        t = retryAt
-        currentTime.value = t
-        updateActiveLyric(t)
-        try { audio.currentTime = t } catch {}
-        await waitForSeekSettle(audio, t, 1000)
-        if (token !== seekRecoverToken) return
-        audible = await waitForSeekAudible(audio, 1200)
-        if (token !== seekRecoverToken) return
-        if (audible === 'error' || audio?.error) {
-          seekInProgress = false
-          await recoverSeekPlayback(t, token)
-          return
+    // 贴尾仍无足够未来数据：再往前退 1.5s 轻量重试（比整曲重建轻）
+    {
+      const max = getScrubDurationSec(audio)
+      if (wantPlay && max > 5 && t >= max - 3.2 && audio.readyState < 3) {
+        const retryAt = clampSeekTime(Math.max(0, t - 1.5))
+        if (retryAt + 0.25 < t) {
+          t = retryAt
+          currentTime.value = t
+          updateActiveLyric(t)
+          try { audio.currentTime = t } catch {}
+          await waitForSeekSettle(audio, t, 1000)
+          if (token !== seekRecoverToken) return
+          audible = await waitForSeekAudible(audio, 1200)
+          if (token !== seekRecoverToken) return
+          if (audible === 'error' || audio?.error) {
+            await recoverSeekPlayback(t, token)
+            return
+          }
         }
       }
     }
-  }
 
-  seekInProgress = false
-
-  if (wantPlay && audio && !audio.error && !isPaused.value) {
-    try {
-      if (!shouldAvoidWebAudio()) {
-        await ensureAudioContextRunning().catch(() => {})
+    if (wantPlay && audio && !audio.error && !isPaused.value) {
+      try {
+        if (!shouldAvoidWebAudio()) {
+          await ensureAudioContextRunning().catch(() => {})
+        }
+        if (audio.paused) await audio.play()
+        endPlaybackBuffer()
+        isPaused.value = false
+        noteMidStallProgress(audio.currentTime || t)
+        armMidStallWatch({ resetClock: true })
+      } catch {
+        // play 被拦时保持缓冲态，交 mid-stall / 用户手势
+        beginPlaybackBuffer()
       }
-      if (audio.paused) await audio.play()
+    } else {
       endPlaybackBuffer()
-      isPaused.value = false
-      noteMidStallProgress(audio.currentTime || t)
-      armMidStallWatch({ resetClock: true })
-    } catch {
-      // play 被拦时保持缓冲态，交 mid-stall / 用户手势
-      beginPlaybackBuffer()
     }
-  } else {
-    endPlaybackBuffer()
-  }
 
-  syncMediaSessionPlaybackState()
-  syncMediaSessionPosition()
+    syncMediaSessionPlaybackState()
+    syncMediaSessionPosition()
 
-  const now = Date.now()
-  if (now - lastSeekSaveAt > 600) {
-    lastSeekSaveAt = now
-    saveQueueState()
-  }
-  if (getPodcastEpisodeId(currentPlaying.value)) {
-    flushPodcastProgress({ force: true })
+    const now = Date.now()
+    if (now - lastSeekSaveAt > 600) {
+      lastSeekSaveAt = now
+      saveQueueState()
+    }
+    if (getPodcastEpisodeId(currentPlaying.value)) {
+      flushPodcastProgress({ force: true })
+    }
+  } finally {
+    finishScrubLock()
   }
 }
 

@@ -92,6 +92,41 @@ function logPlayError(route, req, err, extra = {}) {
   })
 }
 
+/**
+ * 把上游音频响应的 Range 语义忠实转给浏览器。
+ * 手机 Safari 拖动进度依赖 206 + Content-Range；若客户端发了 Range 而上游回 200，
+ * 绝不能缺省成「像 206 却没有 Content-Range」——否则 currentTime 停在拖动点，解码却播错段。
+ */
+function applyProxiedAudioRangeHeaders(res, req, statusCode, respHeaders = {}) {
+  const clientRange = String(req.headers.range || '').trim()
+  const contentLength = respHeaders['content-length']
+  const contentRange = respHeaders['content-range']
+  if (contentLength) res.setHeader('Content-Length', contentLength)
+
+  if (statusCode === 206 && contentRange) {
+    res.status(206)
+    res.setHeader('Accept-Ranges', 'bytes')
+    res.setHeader('Content-Range', contentRange)
+    return 'partial'
+  }
+
+  // 上游忽略 Range 回了整文件：必须显式 200，并仍声明 Accept-Ranges（若有）
+  if (clientRange) {
+    res.status(200)
+    res.setHeader('Accept-Ranges', 'bytes')
+    logRuntime('warn', 'play:proxy-range-ignored', 'upstream returned 200 for Range request', {
+      range: clientRange.slice(0, 80),
+      upstreamStatus: statusCode,
+      hasContentRange: Boolean(contentRange),
+    })
+    return 'full-ignored-range'
+  }
+
+  res.status(statusCode >= 200 && statusCode < 400 ? statusCode : 200)
+  res.setHeader('Accept-Ranges', 'bytes')
+  return 'full'
+}
+
 const AUDIO_MIME = {
   '.mp3': 'audio/mpeg',
   '.flac': 'audio/flac',
@@ -1131,16 +1166,10 @@ async function castAudioHandler(req, res) {
         return
       }
       res.setHeader('Content-Type', 'audio/mpeg')
-      res.setHeader('Accept-Ranges', 'bytes')
       res.setHeader('Cache-Control', 'private, no-cache')
       if (wantsDlnaHeaders(req)) applyDlnaStreamHeaders(res, 'audio/mpeg')
-      if (respHeaders['content-length']) res.setHeader('Content-Length', respHeaders['content-length'])
-      if (statusCode === 206 && respHeaders['content-range']) {
-        res.status(206)
-        res.setHeader('Content-Range', respHeaders['content-range'])
-      }
+      applyProxiedAudioRangeHeaders(res, req, statusCode, respHeaders)
       if (req.method === 'HEAD') {
-        if (!res.headersSent) res.status(statusCode >= 200 && statusCode < 400 ? statusCode : 200)
         res.end()
         abortUpstream()
       }
@@ -1507,14 +1536,8 @@ export function createPlayProxyHandler(deps = {}) {
         return
       }
 
-      res.setHeader('Accept-Ranges', 'bytes')
-      if (respHeaders['content-length']) res.setHeader('Content-Length', respHeaders['content-length'])
-      if (statusCode === 206 && respHeaders['content-range']) {
-        res.status(206)
-        res.setHeader('Content-Range', respHeaders['content-range'])
-      }
+      applyProxiedAudioRangeHeaders(res, req, statusCode, respHeaders)
       if (req.method === 'HEAD') {
-        if (!res.headersSent) res.status(statusCode)
         res.end()
         abortUpstream()
       }
