@@ -6,6 +6,7 @@
       "icon": "images/icon_{0}.png",
       "type": "url",
       "protocol": "",
+      "port": "7983",
       "gatewayPrefix": "/app/lemon-music",
       "gatewaySocket": "app.sock",
       "url": "/app/lemon-music",

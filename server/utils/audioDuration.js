@@ -120,8 +120,13 @@ export async function probeFileDurationSeconds(filePath) {
   if (!filePath) return 0
   try {
     const { parseFile } = await import('music-metadata')
-    const metadata = await parseFile(filePath, { duration: true })
-    const d = Number(metadata?.format?.duration) || 0
+    // 先读容器头（FLAC STREAMINFO / WAV 等），避免默认扫整轨；跳过封面减轻 NAS 磁盘抖动
+    const quick = await parseFile(filePath, { duration: false, skipCovers: true })
+    let d = Number(quick?.format?.duration) || 0
+    if (d > 0) return d
+    // 无头时长时（部分 VBR MP3）再估全文件；仅作后台补全，调用方不应阻塞开播
+    const full = await parseFile(filePath, { duration: true, skipCovers: true })
+    d = Number(full?.format?.duration) || 0
     return d > 0 ? d : 0
   } catch {
     return 0

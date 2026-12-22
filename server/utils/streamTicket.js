@@ -20,6 +20,7 @@ const LOCAL_MEDIA_PATHS = new Set([
 const PROXY_MEDIA_PATHS = new Set([
   '/play/proxy',
   '/play/proxy.mp3',
+  '/play/hls',
 ])
 
 const CAST_MEDIA_RE = /^\/play\/cast\/([a-f0-9]{16,})\/(?:audio\.mp3|cover\.jpg)$/i

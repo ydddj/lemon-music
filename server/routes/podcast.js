@@ -24,7 +24,10 @@ import {
   isFavorited,
   refreshAllFeeds,
 } from '../utils/podcastStore.js'
+import { searchPodcastCatalog, getPodcastCatalogStatus } from '../utils/podcastCatalogIndex.js'
+import { getPodcastCatalogSyncStatus } from '../utils/podcastCatalogSync.js'
 import { buildPodcastExportPayload } from '../utils/backupExport.js'
+import { getRemoteFeatureFlags } from '../utils/remoteFeatureFlags.js'
 import { broadcast } from '../ws.js'
 
 export const podcastRouter = Router()
@@ -161,6 +164,52 @@ podcastRouter.post('/refresh-all', async (req, res) => {
     res.json({ ok: true, ...result })
   } catch (e) {
     res.status(500).json({ error: e.message || '刷新失败' })
+  }
+})
+
+/** 公共目录：getpodcast.xyz / 声链 可订阅播客（须放在 /:id 之前） */
+podcastRouter.get('/catalog', (req, res) => {
+  try {
+    if (getRemoteFeatureFlags().podcastPublicCatalog === false) {
+      return res.status(403).json({ error: '播客公共目录已关闭', code: 'PODCAST_PUBLIC_DISABLED' })
+    }
+    const data = searchPodcastCatalog({
+      q: req.query.q || req.query.query || '',
+      source: req.query.source || '',
+      tag: req.query.tag || '',
+      limit: req.query.limit,
+      offset: req.query.offset,
+    })
+    const subscribed = new Set(
+      listFeeds(req.user.id).map((f) => String(f.url || '').trim()).filter(Boolean),
+    )
+    res.json({
+      ok: true,
+      data: data.map((item) => ({
+        ...item,
+        subscribed: subscribed.has(item.rssUrl),
+      })),
+      meta: {
+        ...getPodcastCatalogStatus(),
+        sync: getPodcastCatalogSyncStatus(),
+      },
+    })
+  } catch (e) {
+    res.status(500).json({ error: e.message || '公共目录加载失败' })
+  }
+})
+
+podcastRouter.get('/catalog/status', (req, res) => {
+  try {
+    res.json({
+      ok: true,
+      data: {
+        ...getPodcastCatalogStatus(),
+        sync: getPodcastCatalogSyncStatus(),
+      },
+    })
+  } catch (e) {
+    res.status(500).json({ error: e.message || '读取目录状态失败' })
   }
 })
 

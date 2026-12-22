@@ -8,6 +8,7 @@
 import { onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { openTagEditTrack } from '../utils/tagEdit.js'
+import { toRouterPath } from '../utils/appBase.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,7 +17,7 @@ onMounted(() => {
   const path = String(route.query.path || '').trim()
   if (path) {
     openTagEditTrack(path)
-    router.replace(route.query.redirect ? String(route.query.redirect) : '/search')
+    router.replace(toRouterPath(route.query.redirect, '/search'))
     return
   }
   router.replace('/search')

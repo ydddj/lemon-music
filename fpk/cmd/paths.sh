@@ -187,6 +187,70 @@ paths_ready() {
   [ -n "${wizard_music_path}" ] && [ -n "${wizard_downloads_path}" ]
 }
 
+# 给包用户补飞牛 TrimACL（仅 POSIX setfacl 无效：/vol1 受 TrimACL 管控）。
+# 向导填绝对路径时系统未必自动授权；无 ACE 会导致扫库 index=0。
+# 注意：勿用 bash 只读变量名 UID。
+ensure_pkg_user_acl() {
+  local user="${TRIM_APPNAME:-lemon-music}"
+  local path
+  local pkg_uid=""
+  local parent=""
+  local trimacl_bin=""
+
+  if ! pkg_uid="$(id -u "${user}" 2>/dev/null)"; then
+    log_config "acl skip: user ${user} missing"
+    return 0
+  fi
+  [ -n "${pkg_uid}" ] || return 0
+
+  export PATH="/usr/trim/bin:${PATH:-}"
+  export LD_LIBRARY_PATH="/usr/trim/lib:${LD_LIBRARY_PATH:-}"
+  if command -v trimacl >/dev/null 2>&1; then
+    trimacl_bin="$(command -v trimacl)"
+  elif [ -x /usr/trim/bin/trimacl ]; then
+    trimacl_bin=/usr/trim/bin/trimacl
+  fi
+
+  for path in "$@"; do
+    [ -n "${path}" ] || continue
+    [ -e "${path}" ] || continue
+
+    if [ -n "${trimacl_bin}" ]; then
+      # 与商店其它音乐类应用一致：读写执行 + 文件/目录继承
+      if "${trimacl_bin}" -m "a:u:${pkg_uid}:rwxpdDaAeEc:sfd" "${path}" >/dev/null 2>&1; then
+        log_config "trimacl ok u:${pkg_uid} ${path}"
+      else
+        log_config "trimacl fail u:${pkg_uid} ${path}"
+      fi
+      # 父目录遍历（self）
+      parent="$(dirname "${path}")"
+      while [ -n "${parent}" ] && [ "${parent}" != "/" ]; do
+        case "${parent}" in
+          /vol*|/share*|/mnt*)
+            "${trimacl_bin}" -m "a:u:${pkg_uid}:x:s" "${parent}" >/dev/null 2>&1 || true
+            ;;
+        esac
+        # /vol1 只需 x；更深一层给 rx
+        if [ "${parent}" != "/vol1" ] && [ "${parent}" != "/vol2" ]; then
+          "${trimacl_bin}" -m "a:u:${pkg_uid}:rx:s" "${parent}" >/dev/null 2>&1 || true
+        fi
+        parent="$(dirname "${parent}")"
+        # 最多爬到卷根
+        case "${parent}" in
+          /vol1|/vol2|/share|/mnt) break ;;
+        esac
+      done
+    elif command -v setfacl >/dev/null 2>&1; then
+      setfacl -R -m "u:${user}:rX" "${path}" 2>/dev/null || true
+      setfacl -R -d -m "u:${user}:rX" "${path}" 2>/dev/null || true
+      log_config "setfacl fallback u:${user} ${path}"
+    else
+      log_config "acl skip: no trimacl/setfacl for ${path}"
+    fi
+  done
+  return 0
+}
+
 write_mounts_meta() {
   local music="${1:-}"
   local downloads="${2:-}"
@@ -213,6 +277,7 @@ apply_saved_paths() {
   save_paths "${RESOLVED_MUSIC}" "${RESOLVED_DOWNLOADS}" "${config}"
   mkdir -p "${config}" "${RESOLVED_MUSIC}" "${RESOLVED_DOWNLOADS}" 2>/dev/null || true
   write_mounts_meta "${RESOLVED_MUSIC}" "${RESOLVED_DOWNLOADS}" "${config}"
+  ensure_pkg_user_acl "${RESOLVED_MUSIC}" "${RESOLVED_DOWNLOADS}"
   touch "${config}/.user-paths-configured" 2>/dev/null || true
   log_config "saved music=${RESOLVED_MUSIC} downloads=${RESOLVED_DOWNLOADS} config=${config}"
   return 0

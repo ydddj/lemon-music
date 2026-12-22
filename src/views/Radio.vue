@@ -42,6 +42,7 @@
           @click="viewTab = 'mine'"
         >我的电台</button>
         <button
+          v-if="pluginFlags.radioPublicCatalog"
           type="button"
           class="pill"
           :class="{ active: viewTab === 'directory' }"
@@ -469,7 +470,12 @@
             </div>
           </div>
 
-          <button type="button" class="dir-cta" @click="viewTab = 'directory'">
+          <button
+            v-if="pluginFlags.radioPublicCatalog"
+            type="button"
+            class="dir-cta"
+            @click="viewTab = 'directory'"
+          >
             <div class="dir-cta-rings" aria-hidden="true" />
             <div class="dir-cta-top">
               <p>Public directory</p>
@@ -558,7 +564,12 @@
                 <p class="empty-title">这个抽屉里暂时没有声音</p>
                 <p>去公共目录带回一个新频道，或手动添加流地址。</p>
                 <div class="empty-actions">
-                  <button type="button" class="btn-ghost" @click="viewTab = 'directory'">浏览公共目录</button>
+                  <button
+                    v-if="pluginFlags.radioPublicCatalog"
+                    type="button"
+                    class="btn-ghost"
+                    @click="viewTab = 'directory'"
+                  >浏览公共目录</button>
                   <button type="button" class="btn-accent" @click="openAddModal">添加电台</button>
                 </div>
               </div>
@@ -684,6 +695,13 @@
                 :disabled="searching"
                 @click="loadCatalog('cn')"
               >国内</button>
+              <button
+                type="button"
+                class="filter-chip"
+                :class="{ active: catalogScope === 'fm' }"
+                :disabled="searching"
+                @click="loadCatalog('fm')"
+              >FM广播</button>
             </div>
             <div class="dir-toolbar-right">
               <p class="result-count">
@@ -694,7 +712,7 @@
                 </template>
               </p>
               <button
-                v-if="catalogScope === 'hot' || catalogScope === 'cn'"
+                v-if="catalogScope === 'hot' || catalogScope === 'cn' || catalogScope === 'fm'"
                 type="button"
                 class="filter-chip refresh"
                 :disabled="searching"
@@ -711,7 +729,7 @@
           <div v-if="searching" class="empty-hint">正在搜索电台…</div>
           <div v-else-if="searched && !results.length" class="empty-hint dashed">
             <p class="empty-title">没有找到对应的频道</p>
-            <p>{{ catalogScope === 'cn' ? '暂无可用国内台，稍后再试或改用搜索' : '换个关键词试试' }}</p>
+            <p>{{ catalogEmptyHint }}</p>
           </div>
           <div v-else class="station-grid dir-grid">
             <article
@@ -852,7 +870,7 @@
             <div>
               <p class="eyebrow-sm">New frequency</p>
               <h3>添加电台</h3>
-              <p class="edit-lead">填写流地址，之后它会出现在收藏抽屉里。</p>
+              <p class="edit-lead">支持直链、单台 .m3u8，或分类 .m3u / .pls 批量导入。</p>
             </div>
             <button type="button" class="icon-btn" title="关闭" aria-label="关闭" @click="closeAddModal">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -897,7 +915,7 @@
                 v-model="customUrl"
                 class="edit-input"
                 type="url"
-                placeholder="http(s) 直链 / .m3u / .pls"
+                placeholder="直链 / .m3u8 / 分类 .m3u·.pls"
                 autocomplete="off"
                 required
               />
@@ -995,6 +1013,7 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
+import { pluginFlags } from '../stores/plugins.js'
 import FavoriteIcon from '../components/FavoriteIcon.vue'
 import SearchInput from '../components/SearchInput.vue'
 import { SEARCH_HISTORY_KEYS } from '../composables/useSearchHistory.js'
@@ -1074,15 +1093,22 @@ const localInPage = ref(0)
 const remoteInPage = ref(0)
 /** local | remote | local-fallback | '' */
 const resultFrom = ref('')
-/** 'hot' | 'cn' | 'search' */
+/** 'hot' | 'cn' | 'fm' | 'search' */
 const catalogScope = ref('hot')
 const catalogPage = ref(0)
 const savingUuid = ref('')
 const tuneIndex = ref(0)
 
-const CATALOG_CACHE_BASE = 'lemon-radio-catalog-v1'
-const CATALOG_CACHE_MAX_AGE_MS = 3 * 60 * 60 * 1000
-const catalogPrefetching = { hot: false, cn: false }
+const CATALOG_CACHE_BASE = 'lemon-radio-catalog-v2'
+/** 推荐目录依赖后台连通探测，缓存过久会一直显示未过滤的旧列表 */
+const CATALOG_CACHE_MAX_AGE_MS = 10 * 60 * 1000
+const catalogPrefetching = { hot: false, cn: false, fm: false }
+
+function normalizeCatalogScope(scope) {
+  const s = String(scope || '').toLowerCase()
+  if (s === 'cn' || s === 'fm') return s
+  return 'hot'
+}
 
 const clockText = ref('--:--')
 let toastTimer = 0
@@ -1538,15 +1564,38 @@ const sourceLabel = computed(() => {
   return '电台'
 })
 
+const catalogEmptyHint = computed(() => {
+  if (catalogScope.value === 'fm') return '国内 FM 目录尚未同步完成，稍后再试或改用搜索'
+  if (catalogScope.value === 'cn') return '暂无可用国内台，稍后再试或改用搜索'
+  return '换个关键词试试'
+})
+
+const rankedBy = ref('')
+const liveOnlyResults = ref(false)
+
 const resultSourceHint = computed(() => {
   const total = results.value.length
   const local = localInPage.value
   const remote = remoteInPage.value
   const cached = indexCacheCount.value
+  const latencyRanked = rankedBy.value === 'latency'
+  if (catalogScope.value === 'fm') {
+    if (!total) {
+      return cached > 0
+        ? `服务端本地索引已缓存 ${cached} 个电台，FM 目录后台定时同步 / 连通探测中。`
+        : '国内 FM 目录尚未就绪，后台将定时同步并做连通探测。'
+    }
+    return latencyRanked
+      ? `国内 FM：优先展示已连通、延迟较低的电台（本页 ${total} 条${liveOnlyResults.value ? '，仅可用' : ''}）。`
+      : `国内 FM 广播（iptv.hacks.tools 同源），本页 ${total} 条；索引共缓存 ${cached} 个电台。`
+  }
   if (!total) {
     return cached > 0
-      ? `服务端本地索引已缓存 ${cached} 个电台，后台仍在静默补充。`
+      ? `服务端本地索引已缓存 ${cached} 个电台，后台仍在静默补充与连通探测。`
       : '本地索引尚未就绪，首次搜索可能稍慢并会写入缓存。'
+  }
+  if (latencyRanked) {
+    return `推荐已按连通性与延迟排序（本页 ${total} 条${liveOnlyResults.value ? '，仅可用台' : ''}；索引 ${cached}）。后台持续静默复测。`
   }
   if (resultFrom.value === 'local') {
     return `本页 ${local}/${total} 条均来自本地索引（共缓存 ${cached} 个电台）。`
@@ -1686,6 +1735,18 @@ async function loadStations({ silent = false } = {}) {
   }
 }
 
+function looksLikeStationListUrl(raw) {
+  try {
+    const p = new URL(String(raw || '').trim()).pathname.toLowerCase()
+    if (/\.m3u8$/i.test(p)) return false
+    return /\.m3u$/i.test(p) || /\.pls$/i.test(p)
+  } catch {
+    const p = String(raw || '').split(/[?#]/)[0].toLowerCase()
+    if (/\.m3u8$/i.test(p)) return false
+    return /\.m3u$/i.test(p) || /\.pls$/i.test(p)
+  }
+}
+
 async function onAddCustom() {
   const url = customUrl.value.trim()
   if (!url) {
@@ -1696,17 +1757,49 @@ async function onAddCustom() {
   error.value = ''
   try {
     const cover = customCoverData.value || customCoverUrl.value.trim()
-    await api.radio.addStation({
+    const asList = looksLikeStationListUrl(url)
+    if (asList) {
+      const res = await api.radio.importStations({
+        url,
+        name: customName.value.trim() || undefined,
+        favicon: cover || undefined,
+        source: 'user',
+      })
+      const data = res?.data || {}
+      const added = Number(data.added) || 0
+      const skipped = Number(data.skipped) || 0
+      const total = Number(data.total) || 0
+      customName.value = ''
+      customUrl.value = ''
+      clearAddCover()
+      closeAddModal()
+      const parts = [`已导入 ${added} 个电台`]
+      if (skipped) parts.push(`跳过 ${skipped} 个已存在`)
+      if (data.truncated) parts.push(`列表共 ${total} 条，已截断`)
+      showToast(parts.join('，'))
+      await loadStations()
+      viewTab.value = 'mine'
+      return
+    }
+
+    const res = await api.radio.addStation({
       name: customName.value.trim(),
       url,
       favicon: cover || undefined,
       source: 'user',
     })
+    const imp = res?.import
     customName.value = ''
     customUrl.value = ''
     clearAddCover()
     closeAddModal()
-    showToast('已添加到我的电台')
+    if (imp && (imp.added > 1 || imp.total > 1)) {
+      const parts = [`已导入 ${imp.added || 0} 个电台`]
+      if (imp.skipped) parts.push(`跳过 ${imp.skipped} 个已存在`)
+      showToast(parts.join('，'))
+    } else {
+      showToast('已添加到我的电台')
+    }
     await loadStations()
     viewTab.value = 'mine'
   } catch (e) {
@@ -1831,7 +1924,7 @@ async function onPlay(st) {
 }
 
 function catalogCacheKey(scope) {
-  return buildCacheKey(CATALOG_CACHE_BASE, [scope === 'cn' ? 'cn' : 'hot'])
+  return buildCacheKey(CATALOG_CACHE_BASE, [normalizeCatalogScope(scope)])
 }
 
 function readCatalogCache(scope) {
@@ -1842,8 +1935,9 @@ function readCatalogCache(scope) {
 }
 
 function writeCatalogCache(scope, list, page = 0) {
-  writeScreenCache(catalogCacheKey(scope), {
-    scope: scope === 'cn' ? 'cn' : 'hot',
+  const next = normalizeCatalogScope(scope)
+  writeScreenCache(catalogCacheKey(next), {
+    scope: next,
     page: Math.max(0, Number(page) || 0),
     list: (Array.isArray(list) ? list : []).slice(0, 60),
     meta: {
@@ -1851,13 +1945,15 @@ function writeCatalogCache(scope, list, page = 0) {
       localInPage: localInPage.value,
       remoteInPage: remoteInPage.value,
       from: resultFrom.value || '',
+      rankedBy: rankedBy.value || '',
+      liveOnly: liveOnlyResults.value,
     },
   })
 }
 
 function applyCatalogCache(scope, cached) {
   if (!cached?.list?.length) return false
-  catalogScope.value = scope === 'cn' ? 'cn' : 'hot'
+  catalogScope.value = normalizeCatalogScope(scope)
   catalogPage.value = Math.max(0, Number(cached.page) || 0)
   results.value = cached.list
   // 秒开时恢复上次 meta；无 meta 则清零，等网络刷新
@@ -1866,6 +1962,8 @@ function applyCatalogCache(scope, cached) {
     localInPage.value = 0
     remoteInPage.value = 0
     resultFrom.value = ''
+    rankedBy.value = ''
+    liveOnlyResults.value = false
   }
   searched.value = true
   searching.value = false
@@ -1877,16 +1975,17 @@ function hydrateCatalogFromCache(scope = 'hot') {
 }
 
 function pickCatalogPage(scope, { refresh = false, current = 0 } = {}) {
-  // 在热门票选池里随机起点，避免每次打开都是同一批
-  const maxPage = scope === 'cn' ? 5 : 8
+  // 在票选池里随机起点，避免每次打开都是同一批
+  const next = normalizeCatalogScope(scope)
+  const maxPage = next === 'cn' || next === 'fm' ? 8 : 8
   if (maxPage <= 0) return 0
   if (!refresh) return Math.floor(Math.random() * (maxPage + 1))
-  let next = current
-  for (let i = 0; i < 8 && next === current; i++) {
-    next = Math.floor(Math.random() * (maxPage + 1))
+  let page = current
+  for (let i = 0; i < 8 && page === current; i++) {
+    page = Math.floor(Math.random() * (maxPage + 1))
   }
-  if (next === current) next = (current + 1) % (maxPage + 1)
-  return next
+  if (page === current) page = (current + 1) % (maxPage + 1)
+  return page
 }
 
 function shuffleCatalogList(list) {
@@ -1907,12 +2006,16 @@ function applySearchMeta(res, fallbackCount = 0) {
     localInPage.value = Math.max(0, Number(meta.localInPage) || 0)
     remoteInPage.value = Math.max(0, Number(meta.remoteInPage) || 0)
     resultFrom.value = String(meta.from || '')
+    rankedBy.value = String(meta.rankedBy || '')
+    liveOnlyResults.value = !!meta.liveOnly
     return
   }
   // 旧接口无 meta：无法区分来源
   localInPage.value = 0
   remoteInPage.value = Math.max(0, fallbackCount)
   resultFrom.value = ''
+  rankedBy.value = ''
+  liveOnlyResults.value = false
 }
 
 async function refreshIndexStatus() {
@@ -1926,24 +2029,28 @@ async function refreshIndexStatus() {
 }
 
 async function fetchCatalogPage(scope, page, pageSize) {
+  const next = normalizeCatalogScope(scope)
   const offset = Math.max(0, page) * pageSize
-  const res = scope === 'cn'
-    ? await api.radio.search({ countrycode: 'CN', limit: pageSize, offset })
-    : await api.radio.search({ limit: pageSize, offset })
+  const res = next === 'fm'
+    ? await api.radio.search({ scope: 'fm', limit: pageSize, offset })
+    : next === 'cn'
+      ? await api.radio.search({ countrycode: 'CN', limit: pageSize, offset })
+      : await api.radio.search({ limit: pageSize, offset })
   const list = Array.isArray(res?.data) ? res.data : []
   applySearchMeta(res, list.length)
   return list
 }
 
-async function loadCatalog(scope = 'hot', { refresh = false, silent = false } = {}) {
-  const next = scope === 'cn' ? 'cn' : 'hot'
-  const pageSize = next === 'cn' ? 48 : 24
+async function loadCatalog(scope = 'hot', { refresh = false, silent = false, keepPage = false } = {}) {
+  const next = normalizeCatalogScope(scope)
+  const pageSize = next === 'hot' ? 24 : 48
 
-  // 有缓存时先秒开；换一批 / 强制刷新才走网络
+  // 有缓存时先秒开，再静默拉同页最新（探测进度 / liveOnly 会变；勿换页）
   if (!refresh) {
     const cached = readCatalogCache(next)
     if (cached?.list?.length) {
       applyCatalogCache(next, cached)
+      loadCatalog(next, { refresh: true, silent: true, keepPage: true }).catch(() => {})
       return
     }
     // 后台预载进行中：挂上等待态，等预载回填，避免重复请求
@@ -1956,10 +2063,12 @@ async function loadCatalog(scope = 'hot', { refresh = false, silent = false } = 
     }
   }
 
-  catalogPage.value = pickCatalogPage(next, {
-    refresh,
-    current: catalogScope.value === next ? catalogPage.value : -1,
-  })
+  if (!keepPage) {
+    catalogPage.value = pickCatalogPage(next, {
+      refresh,
+      current: catalogScope.value === next ? catalogPage.value : -1,
+    })
+  }
   catalogScope.value = next
   searched.value = true
   if (!silent) {
@@ -1975,12 +2084,13 @@ async function loadCatalog(scope = 'hot', { refresh = false, silent = false } = 
       page = 0
       catalogPage.value = 0
     }
-    const shuffled = shuffleCatalogList(list)
-    if (shuffled.length) {
-      results.value = shuffled
-      writeCatalogCache(next, shuffled, page)
+    // 连通延迟排序时保留服务端顺序，不再打乱
+    const ordered = rankedBy.value === 'latency' ? list : shuffleCatalogList(list)
+    if (ordered.length) {
+      results.value = ordered
+      writeCatalogCache(next, ordered, page)
       refreshIndexStatus().catch(() => {})
-      if (refresh && !silent) showToast('已换一批')
+      if (refresh && !silent) showToast(rankedBy.value === 'latency' ? '已换一批低延迟台' : '已换一批')
     } else if (!silent && !results.value.length) {
       results.value = []
       applySearchMeta(null, 0)
@@ -1989,7 +2099,8 @@ async function loadCatalog(scope = 'hot', { refresh = false, silent = false } = 
     if (!silent && !results.value.length) {
       results.value = []
       applySearchMeta(null, 0)
-      error.value = e?.message || (next === 'cn' ? '国内目录加载失败' : '热门目录加载失败')
+      const failHint = next === 'fm' ? 'FM 目录加载失败' : next === 'cn' ? '国内目录加载失败' : '热门目录加载失败'
+      error.value = e?.message || failHint
     }
   } finally {
     if (!silent) searching.value = false
@@ -1997,12 +2108,12 @@ async function loadCatalog(scope = 'hot', { refresh = false, silent = false } = 
 }
 
 async function prefetchCatalog(scope = 'hot', { force = false } = {}) {
-  const next = scope === 'cn' ? 'cn' : 'hot'
+  const next = normalizeCatalogScope(scope)
   if (catalogPrefetching[next]) return
   if (!force && readCatalogCache(next)?.list?.length) return
   catalogPrefetching[next] = true
   try {
-    const pageSize = next === 'cn' ? 48 : 24
+    const pageSize = next === 'hot' ? 24 : 48
     const page = pickCatalogPage(next, {
       refresh: true,
       current: catalogScope.value === next ? catalogPage.value : -1,
@@ -2010,18 +2121,18 @@ async function prefetchCatalog(scope = 'hot', { force = false } = {}) {
     let list = await fetchCatalogPage(next, page, pageSize)
     if (!list.length && page !== 0) list = await fetchCatalogPage(next, 0, pageSize)
     if (!list.length) return
-    const shuffled = shuffleCatalogList(list)
-    writeCatalogCache(next, shuffled, list.length ? page : 0)
+    const ordered = rankedBy.value === 'latency' ? list : shuffleCatalogList(list)
+    writeCatalogCache(next, ordered, list.length ? page : 0)
     // 仅当当前正在看这一档、且还在等结果时，直接灌进页面
     if (catalogScope.value === next && (searching.value || !results.value.length)) {
       catalogPage.value = page
-      results.value = shuffled
+      results.value = ordered
       searched.value = true
       searching.value = false
-    } else if (next === 'hot' && !results.value.length && catalogScope.value !== 'cn') {
+    } else if (next === 'hot' && !results.value.length && catalogScope.value === 'hot') {
       catalogScope.value = 'hot'
       catalogPage.value = page
-      results.value = shuffled
+      results.value = ordered
       searched.value = true
       searching.value = false
     }
@@ -2032,7 +2143,7 @@ async function prefetchCatalog(scope = 'hot', { force = false } = {}) {
   }
 }
 
-function prefetchCatalogScopes(scopes = ['hot', 'cn'], { force = false } = {}) {
+function prefetchCatalogScopes(scopes = ['hot', 'cn', 'fm'], { force = false } = {}) {
   return Promise.all(
     (Array.isArray(scopes) ? scopes : [scopes]).map((s) =>
       prefetchCatalog(s, { force }).catch(() => {}),
@@ -2042,14 +2153,14 @@ function prefetchCatalogScopes(scopes = ['hot', 'cn'], { force = false } = {}) {
 
 function refreshCatalog() {
   if (searching.value) return
-  const scope = catalogScope.value === 'cn' ? 'cn' : 'hot'
+  const scope = normalizeCatalogScope(catalogScope.value)
   return loadCatalog(scope, { refresh: true })
 }
 
 async function onSearch() {
   const q = searchQ.value.trim()
   if (!q) {
-    await loadCatalog(catalogScope.value === 'cn' ? 'cn' : 'hot')
+    await loadCatalog(normalizeCatalogScope(catalogScope.value))
     return
   }
   dirSearchRef.value?.remember?.(q)
@@ -2067,6 +2178,8 @@ async function onSearch() {
     localInPage.value = 0
     remoteInPage.value = 0
     resultFrom.value = ''
+    rankedBy.value = ''
+    liveOnlyResults.value = false
     error.value = e?.message || '搜索失败'
   } finally {
     searching.value = false
@@ -2196,19 +2309,30 @@ watch(customCoverUrl, (v) => {
 
 function catalogNeedsNetwork(scope) {
   // 无新鲜缓存才拉网；半 TTL 内不后台刷，避免固定目录每次打开都打 Radio Browser
-  const data = readScreenCache(catalogCacheKey(scope === 'cn' ? 'cn' : 'hot'))
+  const data = readScreenCache(catalogCacheKey(normalizeCatalogScope(scope)))
   if (!Array.isArray(data?.list) || !data.list.length) return true
   return !isCacheFresh(data.savedAt, CATALOG_CACHE_MAX_AGE_MS)
 }
 
+watch(
+  () => pluginFlags.value.radioPublicCatalog,
+  (on) => {
+    if (!on && viewTab.value === 'directory') viewTab.value = 'radio'
+  },
+)
+
 watch(viewTab, (tab) => {
   if (tab !== 'mine' && mineSelectMode.value) exitMineSelectMode()
   if (tab !== 'directory') return
+  if (!pluginFlags.value.radioPublicCatalog) {
+    viewTab.value = 'radio'
+    return
+  }
   refreshIndexStatus().catch(() => {})
-  // 进目录时顺带把国内也温热，点「国内」尽量秒开
-  prefetchCatalogScopes(['hot', 'cn'], { force: false }).catch(() => {})
+  // 进目录时顺带预热国内 / FM，点筛选尽量秒开
+  prefetchCatalogScopes(['hot', 'cn', 'fm'], { force: false }).catch(() => {})
   if (results.value.length && searched.value) return
-  const scope = catalogScope.value === 'cn' ? 'cn' : 'hot'
+  const scope = normalizeCatalogScope(catalogScope.value)
   if (hydrateCatalogFromCache(scope)) {
     if (catalogNeedsNetwork(scope)) {
       prefetchCatalogScopes([scope], { force: true }).catch(() => {})
@@ -2231,7 +2355,7 @@ onMounted(async () => {
   await loadStations({ silent: true })
   refreshIndexStatus().catch(() => {})
   runIdle(() => {
-    prefetchCatalogScopes(['hot', 'cn'], { force: false }).catch(() => {})
+    prefetchCatalogScopes(['hot', 'cn', 'fm'], { force: false }).catch(() => {})
   }, 900)
 })
 
@@ -2239,7 +2363,7 @@ onActivated(() => {
   // keep-alive 回访：有缓存就不挡 UI，后台轻量对齐
   if (!stations.value.length) hydrateStationsFromCache()
   loadStations({ silent: true }).catch(() => {})
-  if (!results.value.length) hydrateCatalogFromCache(catalogScope.value === 'cn' ? 'cn' : 'hot')
+  if (!results.value.length) hydrateCatalogFromCache(normalizeCatalogScope(catalogScope.value))
 })
 
 onDeactivated(() => {

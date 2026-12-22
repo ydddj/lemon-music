@@ -343,6 +343,14 @@ select option {
   color: var(--accent);
   font-weight: 500;
 }
+.app-select-option.is-marked {
+  color: var(--accent);
+}
+.app-select-option.is-marked::after {
+  content: ' · 已启用';
+  font-weight: 500;
+  opacity: 0.85;
+}
 .app-select.size-sm .app-select-trigger {
   height: 30px;
   padding: 0 8px 0 10px;

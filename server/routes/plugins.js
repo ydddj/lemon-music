@@ -1,9 +1,9 @@
 import { Router } from 'express'
 import fs from 'fs'
 import multer from 'multer'
-import os from 'os'
 import path from 'path'
 import { requireAdmin } from '../middleware/auth.js'
+import { getPluginUploadDir } from '../utils/appPaths.js'
 import {
   bootPlugins,
   canUserAccessPlugin,
@@ -34,8 +34,7 @@ import { assertPluginId } from '../plugin/pluginPaths.js'
 import { getPluginDir, getPluginHttpRouter, getPluginPublicHttpRouter } from '../plugin/httpRegistry.js'
 import { formatUserError } from '../utils/userError.js'
 
-const uploadDir = path.join(os.tmpdir(), 'lemon-plugin-upload')
-fs.mkdirSync(uploadDir, { recursive: true })
+const uploadDir = getPluginUploadDir()
 
 const upload = multer({
   dest: uploadDir,

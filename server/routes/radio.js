@@ -10,11 +10,16 @@ import {
   removeStation,
   resolveRadioCoverFile,
   searchRadioBrowserDetailed,
+  listPublicRadioCatalog,
   resolveStreamUrl,
   stationToTrack,
+  importStationsFromPlaylist,
+  isStationListPlaylistUrl,
 } from '../utils/radioStore.js'
-import { getRadioBrowserIndexStatus } from '../utils/radioBrowserIndex.js'
+import { getRadioBrowserIndexStatus, countLiveProbedStations } from '../utils/radioBrowserIndex.js'
 import { getRadioBrowserWarmStatus } from '../utils/radioBrowserWarm.js'
+import { getHacksFmCatalogStatus, HACKS_FM_TAG } from '../utils/hacksFmCatalog.js'
+import { getRadioProbeStatus } from '../utils/radioStreamProbe.js'
 
 export const radioRouter = Router()
 
@@ -47,9 +52,45 @@ radioRouter.post('/stations', async (req, res) => {
       externalId: body.externalId || body.stationuuid,
     })
     scheduleBackupAfterChange()
-    res.json({ ok: true, data: station })
+    const importMeta = station?._import || null
+    if (station && importMeta) delete station._import
+    res.json({
+      ok: true,
+      data: station,
+      ...(importMeta ? { import: importMeta } : {}),
+    })
   } catch (e) {
     res.status(400).json({ error: e.message || '添加失败' })
+  }
+})
+
+/** 从分类 .m3u / .pls 批量导入电台（如 live.hacks.tools 分类列表） */
+radioRouter.post('/stations/import', async (req, res) => {
+  try {
+    const body = req.body || {}
+    const url = String(body.url || body.playlistUrl || '').trim()
+    if (!url) return res.status(400).json({ error: '缺少播放列表地址' })
+    const result = await importStationsFromPlaylist(req.user.id, url, {
+      name: body.name,
+      favicon: body.favicon || body.faviconUrl,
+      tags: body.tags,
+      homepage: body.homepage,
+      limit: body.limit,
+    })
+    scheduleBackupAfterChange()
+    res.json({
+      ok: true,
+      data: {
+        added: result.added,
+        skipped: result.skipped,
+        total: result.total,
+        imported: result.imported,
+        truncated: result.truncated,
+        stations: result.stations,
+      },
+    })
+  } catch (e) {
+    res.status(400).json({ error: e.message || '导入失败' })
   }
 })
 
@@ -118,21 +159,58 @@ radioRouter.get('/stations/:id/cover', (req, res) => {
   }
 })
 
-/** 解析 m3u/pls / 直链为可播放地址（调试与前端预检可用） */
+/** 解析 m3u/pls / 直链为可播放地址（调试与前端预检可用；HLS 原样返回） */
 radioRouter.post('/resolve', async (req, res) => {
   try {
     const url = String(req.body?.url || '').trim()
     if (!url) return res.status(400).json({ error: '缺少 url' })
+    if (isStationListPlaylistUrl(url)) {
+      return res.status(400).json({
+        error: '这是电台列表地址，请使用导入播放列表',
+        code: 'RADIO_PLAYLIST_IMPORT',
+      })
+    }
     const streamUrl = await resolveStreamUrl(url)
-    res.json({ ok: true, data: { streamUrl } })
+    const hls = /\.m3u8(\?|#|$)/i.test(String(streamUrl || '').split('#')[0])
+    res.json({ ok: true, data: { streamUrl, hls } })
   } catch (e) {
     res.status(400).json({ error: e.message || '解析失败' })
   }
 })
 
-/** Radio Browser 公共目录搜索（本地索引优先，外网补全并回写） */
+/** Radio Browser 公共目录搜索（本地索引优先，外网补全并回写）；scope=fm 仅国内 FM */
 radioRouter.get('/search', async (req, res) => {
   try {
+    const { getRemoteFeatureFlags } = await import('../utils/remoteFeatureFlags.js')
+    if (getRemoteFeatureFlags().radioPublicCatalog === false) {
+      return res.status(403).json({ error: '电台公共目录已关闭', code: 'RADIO_PUBLIC_DISABLED' })
+    }
+    const scope = String(req.query.scope || '').trim().toLowerCase()
+    if (scope === 'fm') {
+      const data = await listPublicRadioCatalog({
+        scope: 'fm',
+        limit: req.query.limit,
+        offset: req.query.offset,
+      })
+      const liveCount = countLiveProbedStations({ tag: HACKS_FM_TAG })
+      const liveOnly = liveCount >= Math.min(Number(req.query.limit) || 48, 12)
+      return res.json({
+        ok: true,
+        data,
+        meta: {
+          indexCount: getRadioBrowserIndexStatus().count,
+          resultCount: data.length,
+          localInPage: data.length,
+          remoteInPage: 0,
+          from: 'local',
+          servedFromLocal: true,
+          scope: 'fm',
+          rankedBy: 'latency',
+          liveOnly,
+          liveCount,
+        },
+      })
+    }
     const { data, meta } = await searchRadioBrowserDetailed({
       q: req.query.q || req.query.name || '',
       tag: req.query.tag || '',
@@ -156,6 +234,8 @@ radioRouter.get('/index/status', (req, res) => {
       data: {
         ...getRadioBrowserIndexStatus(),
         warm: getRadioBrowserWarmStatus(),
+        hacksFm: getHacksFmCatalogStatus(),
+        probe: getRadioProbeStatus(),
       },
     })
   } catch (e) {

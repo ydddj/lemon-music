@@ -59,7 +59,13 @@ async function fetchRemotePage({ countrycode = '', offset = 0, limit = PAGE_SIZE
 }
 
 async function refreshStaleBatch() {
-  const uuids = listStaleRadioBrowserUuids(Math.min(20, PAGE_SIZE))
+  // 跳过 htfm-：国内 FM 由 hacksFmCatalog 定时全量同步，不走 Radio Browser
+  let excludePrefix = ''
+  try {
+    const { HACKS_FM_UUID_PREFIX } = await import('./hacksFmCatalog.js')
+    excludePrefix = HACKS_FM_UUID_PREFIX || ''
+  } catch {}
+  const uuids = listStaleRadioBrowserUuids(Math.min(20, PAGE_SIZE), { excludePrefix })
   if (!uuids.length) return 0
   const { getRadioBrowserStationByUuidRemote } = await import('./radioStore.js')
   let n = 0

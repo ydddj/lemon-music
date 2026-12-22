@@ -36,6 +36,14 @@ export const GLOBAL_SETTING_KEYS = new Set([
   'ffmpeg.enabled',
   /** 自动备份：停止相关操作后等待的分钟数 */
   'backup.autoQuietMinutes',
+  /** 情绪地图 · 在线 AI 情绪分析（分析任务读全局设置） */
+  'mood.llm.enabled',
+  'mood.llm.provider',
+  'mood.llm.model',
+  'mood.llm.baseUrl',
+  'mood.llm.key.deepseek',
+  'mood.llm.key.openai',
+  'mood.llm.key.qwen',
 ])
 
 /** 服务端内部保留键（严禁通过对外设置接口读取或修改） */

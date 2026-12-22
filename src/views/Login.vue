@@ -178,6 +178,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { login, setAuthSession } from '../utils/auth.js'
 import { api } from '../api.js'
 import { APP_ICON_URL } from '../utils/appIcon.js'
+import { toRouterPath } from '../utils/appBase.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -232,7 +233,7 @@ async function submitBootstrap() {
     })
     if (res?.token) setAuthSession(res.token, res.user)
     const redirect = String(route.query.redirect || '').trim()
-    router.replace(redirect && redirect.startsWith('/') ? redirect : '/library')
+    router.replace(toRouterPath(redirect))
   } catch (e) {
     error.value = e.message || '创建失败'
   } finally {
@@ -250,7 +251,7 @@ async function submitLogin() {
       router.replace({ name: 'ChangeDefaultAccount', query: redirect ? { redirect } : {} })
       return
     }
-    router.replace(redirect && redirect.startsWith('/') ? redirect : '/library')
+    router.replace(toRouterPath(redirect))
   } catch (e) {
     error.value = e.message || '登录失败'
   } finally {

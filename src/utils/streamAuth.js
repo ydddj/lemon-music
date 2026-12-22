@@ -8,6 +8,14 @@ const STREAM_PREFIXES = [
   '/api/v1/tag/cover',
 ]
 
+/** 是否为本站 HLS 电台代理 / 外链 m3u8（query 里编码的 .m3u8 也算） */
+export function isHlsPlayUrl(url) {
+  const s = String(url || '')
+  if (/\/api\/(?:v1\/)?play\/hls(?:\?|$)/i.test(s)) return true
+  // 允许 ...m3u8、...m3u8?x、...m3u8&source=（代理 URL 常见）
+  return /\.m3u8(?:\?|#|&|$)/i.test(s.split('#')[0])
+}
+
 export function needsStreamAuth(url) {
   if (!url) return false
   const s = String(url)

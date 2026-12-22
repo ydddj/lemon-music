@@ -34,6 +34,7 @@ const routes = [
   { path: '/library/mood', name: 'LibraryMood', component: () => import('./views/LibraryMood.vue') },
   { path: '/podcasts', name: 'Podcasts', component: () => import('./views/Podcasts.vue') },
   { path: '/podcasts/favorites', name: 'PodcastFavorites', component: () => import('./views/PodcastFavorites.vue') },
+  { path: '/podcasts/catalog', name: 'PodcastCatalog', component: () => import('./views/PodcastCatalog.vue') },
   { path: '/podcasts/:id', name: 'PodcastFeed', component: () => import('./views/PodcastFeed.vue') },
   { path: '/radio', name: 'Radio', component: () => import('./views/Radio.vue') },
   { path: '/download', name: 'Download', component: () => import('./views/Download.vue') },
@@ -123,6 +124,10 @@ router.beforeEach(async (to, from) => {
     if ((to.path === '/podcasts' || to.path.startsWith('/podcasts/')) && !flags.hasPodcast) {
       finishRouteLoading()
       return { path: '/plugins', query: { need: 'podcast' } }
+    }
+    if (to.path === '/podcasts/catalog' && !flags.podcastPublicCatalog) {
+      finishRouteLoading()
+      return '/podcasts'
     }
     if ((to.path === '/radio' || to.path.startsWith('/radio/')) && !flags.hasRadio) {
       finishRouteLoading()

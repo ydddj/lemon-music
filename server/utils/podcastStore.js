@@ -304,9 +304,27 @@ export function getEpisodeForUser(userId, episodeId) {
 
 export async function subscribeFeed(userId, url) {
   ensurePodcastTables()
-  const normalized = String(url || '').trim()
-  const parsed = await fetchPodcastFeed(normalized)
-  const existing = getDB().prepare('SELECT id FROM podcast_feeds WHERE user_id = ? AND url = ?').get(userId, normalized)
+  let normalized = String(url || '').trim()
+  let itunesId = ''
+  try {
+    const { isPodwiseRssUrl } = await import('./podcastRss.js')
+    if (isPodwiseRssUrl(normalized)) {
+      const {
+        findPodcastCatalogByRss,
+        findPodcastCatalogByExternal,
+        extractItunesIdFromTags,
+        extractPodwiseExternalId,
+      } = await import('./podcastCatalogIndex.js')
+      const hit = findPodcastCatalogByRss(normalized)
+        || findPodcastCatalogByExternal('getpodcast', extractPodwiseExternalId(normalized))
+      itunesId = extractItunesIdFromTags(hit?.tags)
+      // 目录已改写成可达 RSS 时，直接改用目录地址
+      if (hit?.rssUrl && !isPodwiseRssUrl(hit.rssUrl)) normalized = hit.rssUrl
+    }
+  } catch {}
+  const parsed = await fetchPodcastFeed(normalized, { itunesId })
+  const storeUrl = parsed.resolvedUrl || normalized
+  const existing = getDB().prepare('SELECT id FROM podcast_feeds WHERE user_id = ? AND url = ?').get(userId, storeUrl)
   const id = existing?.id || randomUUID()
   getDB().prepare(`
     INSERT INTO podcast_feeds (id, user_id, url, title, author, description, image_url, site_url, last_error, last_fetched_at)
@@ -322,7 +340,7 @@ export async function subscribeFeed(userId, url) {
   `).run(
     id,
     userId,
-    normalized,
+    storeUrl,
     parsed.meta.title,
     parsed.meta.author,
     parsed.meta.description,

@@ -32,13 +32,16 @@ export function isMoodTagId(id) {
 export function classifyMoodPoint(xRaw, yRaw) {
   const x = Number(xRaw) || 0
   const y = Number(yRaw) || 0
+  const nearCenter = Math.hypot(x, y) < 0.22
+  // 象限边界略收紧：中性点默认偏「治愈」，避免乱贴「旅行」
   const scores = {
-    happy: x * 1.15 + y * 0.35,
-    heal: x * 0.95 - y * 1.05,
-    sad: -x * 1.2 - y * 0.25,
-    fire: y * 1.28 + x * 0.38,
-    night: -y * 1.12 - x * 0.4,
-    travel: 0.22 - Math.abs(x) * 0.15 + y * 0.5,
+    happy: x * 1.22 + y * 0.28 - (x < 0.18 ? 0.22 : 0),
+    heal: x * 0.85 - y * 1.1 + (nearCenter ? 0.28 : 0) - (y > 0.05 ? 0.12 : 0),
+    sad: -x * 1.28 - y * 0.18 - (x > -0.15 ? 0.2 : 0),
+    fire: y * 1.32 + x * 0.32 - (y < 0.28 ? 0.28 : 0),
+    night: -y * 1.18 - x * 0.35 - (y > -0.22 ? 0.22 : 0),
+    // 旅行：略偏正且中等唤醒才成立
+    travel: x * 0.2 + y * 0.35 - Math.abs(x - 0.2) * 0.45 - Math.abs(y - 0.25) * 0.5 - (nearCenter ? 0.35 : 0.08),
   }
   let best = 'heal'
   let bestScore = -Infinity

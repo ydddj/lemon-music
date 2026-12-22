@@ -53,7 +53,7 @@ function nowSec() {
 
 function rowToStation(row) {
   if (!row) return null
-  return {
+  const out = {
     stationuuid: row.stationuuid || '',
     name: row.name || '',
     url: row.url || '',
@@ -69,6 +69,12 @@ function rowToStation(row) {
     source: 'radio-browser',
     updatedAt: Number(row.updated_at) || 0,
   }
+  // 连通探测字段（quality 排序时 JOIN 带出）
+  if (row.probe_ok != null || row.probe_latency_ms != null) {
+    out.probeOk = Number(row.probe_ok) === 1
+    out.probeLatencyMs = Math.max(0, Number(row.probe_latency_ms) || 0)
+  }
+  return out
 }
 
 function normalizeStation(input) {
@@ -196,7 +202,8 @@ function escapeLike(s) {
 }
 
 /**
- * 本地索引搜索。order=random 时在匹配集中随机取。
+ * 本地索引搜索。
+ * order=votes | random | quality（可用且低延迟优先，失败垫底）
  */
 export function searchRadioBrowserIndex({
   q = '',
@@ -206,10 +213,31 @@ export function searchRadioBrowserIndex({
   limit = 40,
   offset = 0,
   order = 'votes',
+  /** quality 模式下是否只要已探测可用（推荐页有足够样本时用） */
+  liveOnly = false,
 } = {}) {
   ensureRadioBrowserIndexTables()
   const db = getDB()
   if (!db) return []
+
+  // 探测表可能尚未创建；quality 排序时惰性建表
+  if (String(order || '').toLowerCase() === 'quality') {
+    try {
+      // 避免顶层循环依赖：仅执行 DDL
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radio_stream_probe (
+          stationuuid TEXT PRIMARY KEY,
+          url TEXT NOT NULL DEFAULT '',
+          ok INTEGER NOT NULL DEFAULT 0,
+          latency_ms INTEGER NOT NULL DEFAULT 0,
+          fail_streak INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT NOT NULL DEFAULT '',
+          probed_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+      `)
+    } catch {}
+  }
 
   const lim = Math.min(100, Math.max(1, Number(limit) || 40))
   const off = Math.max(0, Math.min(20000, Number(offset) || 0))
@@ -219,29 +247,62 @@ export function searchRadioBrowserIndex({
   let codeQ = String(countrycode || '').trim().toUpperCase()
   if (!codeQ && /^[A-Z]{2}$/i.test(countryQ)) codeQ = countryQ.toUpperCase()
 
-  const where = ['url != \'\'', 'name != \'\'']
+  const where = ['s.url != \'\'', 's.name != \'\'']
   const params = {}
 
   if (name) {
-    where.push('(name LIKE @name ESCAPE \'\\\' OR tags LIKE @name ESCAPE \'\\\')')
+    where.push('(s.name LIKE @name ESCAPE \'\\\' OR s.tags LIKE @name ESCAPE \'\\\')')
     params.name = `%${escapeLike(name)}%`
   }
   if (tagQ) {
-    where.push('tags LIKE @tag ESCAPE \'\\\'')
+    where.push('s.tags LIKE @tag ESCAPE \'\\\'')
     params.tag = `%${escapeLike(tagQ)}%`
   }
   if (codeQ) {
-    where.push('countrycode = @cc')
+    where.push('s.countrycode = @cc')
     params.cc = codeQ
   } else if (countryQ) {
-    where.push('country LIKE @country ESCAPE \'\\\'')
+    where.push('s.country LIKE @country ESCAPE \'\\\'')
     params.country = `%${escapeLike(countryQ)}%`
   }
 
-  const orderKey = String(order || 'votes').toLowerCase() === 'random' ? 'random' : 'votes'
-  const orderSql = orderKey === 'random' ? 'RANDOM()' : 'votes DESC, updated_at DESC'
+  const orderRaw = String(order || 'votes').toLowerCase()
+  const orderKey = orderRaw === 'random' || orderRaw === 'quality' ? orderRaw : 'votes'
+
+  if (orderKey === 'quality' && liveOnly) {
+    where.push('COALESCE(p.ok, 0) = 1')
+  }
+
+  let orderSql = 's.votes DESC, s.updated_at DESC'
+  if (orderKey === 'random') orderSql = 'RANDOM()'
+  if (orderKey === 'quality') {
+    // 可用(0) → 未测(1) → 已知失败(2)；同档按延迟、票数
+    orderSql = `
+      CASE
+        WHEN COALESCE(p.ok, 0) = 1 THEN 0
+        WHEN p.probed_at IS NULL OR p.probed_at = 0 THEN 1
+        ELSE 2
+      END ASC,
+      CASE WHEN COALESCE(p.ok, 0) = 1 THEN p.latency_ms ELSE 999999 END ASC,
+      s.votes DESC,
+      s.updated_at DESC
+    `
+  }
+
+  const useProbe = orderKey === 'quality' || liveOnly
+  const joinSql = useProbe
+    ? 'LEFT JOIN radio_stream_probe p ON p.stationuuid = s.stationuuid'
+    : ''
+  const selectSql = useProbe
+    ? `SELECT s.*,
+           COALESCE(p.ok, 0) AS probe_ok,
+           COALESCE(p.latency_ms, 0) AS probe_latency_ms`
+    : 'SELECT s.*'
+
   const sql = `
-    SELECT * FROM radio_browser_index
+    ${selectSql}
+    FROM radio_browser_index s
+    ${joinSql}
     WHERE ${where.join(' AND ')}
     ORDER BY ${orderSql}
     LIMIT @lim OFFSET @off
@@ -250,6 +311,48 @@ export function searchRadioBrowserIndex({
   params.off = off
   const rows = db.prepare(sql).all(params)
   return rows.map(rowToStation).filter((s) => s.url && s.name)
+}
+
+/** 已探测可用条数（可选 scope 过滤） */
+export function countLiveProbedStations({ tag = '', countrycode = '' } = {}) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return 0
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS radio_stream_probe (
+      stationuuid TEXT PRIMARY KEY,
+      url TEXT NOT NULL DEFAULT '',
+      ok INTEGER NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      fail_streak INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      probed_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );`)
+  } catch {}
+  const where = ['s.url != \'\'', 's.name != \'\'', 'COALESCE(p.ok, 0) = 1']
+  const params = {}
+  const tagQ = String(tag || '').trim()
+  const codeQ = String(countrycode || '').trim().toUpperCase()
+  if (tagQ) {
+    where.push('s.tags LIKE @tag ESCAPE \'\\\'')
+    params.tag = `%${escapeLike(tagQ)}%`
+  }
+  if (codeQ) {
+    where.push('s.countrycode = @cc')
+    params.cc = codeQ
+  }
+  try {
+    const row = db.prepare(`
+      SELECT COUNT(*) AS c
+      FROM radio_browser_index s
+      INNER JOIN radio_stream_probe p ON p.stationuuid = s.stationuuid
+      WHERE ${where.join(' AND ')}
+    `).get(params)
+    return Number(row?.c) || 0
+  } catch {
+    return 0
+  }
 }
 
 export function isRadioIndexFreshEnough(stationOrRow) {
@@ -290,18 +393,60 @@ export function getRadioBrowserIndexStatus() {
   }
 }
 
-/** 取出一批过期条目的 uuid，供静默刷新 */
-export function listStaleRadioBrowserUuids(limit = 40) {
+/** 取出一批过期条目的 uuid，供静默刷新（可排除本地自建前缀，如 htfm-） */
+export function listStaleRadioBrowserUuids(limit = 40, { excludePrefix = '' } = {}) {
   ensureRadioBrowserIndexTables()
   const db = getDB()
   if (!db) return []
   const cutoff = nowSec() - Math.floor(RADIO_INDEX_TTL_MS / 1000)
   const lim = Math.min(100, Math.max(1, Number(limit) || 40))
-  const rows = db.prepare(`
-    SELECT stationuuid FROM radio_browser_index
-    WHERE updated_at < ?
-    ORDER BY updated_at ASC
-    LIMIT ?
-  `).all(cutoff, lim)
+  const prefix = String(excludePrefix || '').trim()
+  let rows
+  if (prefix) {
+    rows = db.prepare(`
+      SELECT stationuuid FROM radio_browser_index
+      WHERE updated_at < ?
+        AND stationuuid NOT LIKE ?
+      ORDER BY updated_at ASC
+      LIMIT ?
+    `).all(cutoff, `${prefix}%`, lim)
+  } else {
+    rows = db.prepare(`
+      SELECT stationuuid FROM radio_browser_index
+      WHERE updated_at < ?
+      ORDER BY updated_at ASC
+      LIMIT ?
+    `).all(cutoff, lim)
+  }
   return rows.map((r) => String(r.stationuuid || '').trim()).filter(Boolean)
+}
+
+/**
+ * 按 uuid 前缀清理：删除不在 keepUuids 集合中的条目。
+ * 用于 FM 等自建源全量同步后去掉下线台。
+ */
+export function pruneRadioBrowserStationsByUuidPrefix(prefix, keepUuids = []) {
+  ensureRadioBrowserIndexTables()
+  const db = getDB()
+  if (!db) return 0
+  const p = String(prefix || '').trim()
+  if (!p) return 0
+  const keep = new Set(
+    (Array.isArray(keepUuids) ? keepUuids : [])
+      .map((u) => String(u || '').trim())
+      .filter(Boolean),
+  )
+  const rows = db.prepare(`
+    SELECT stationuuid FROM radio_browser_index WHERE stationuuid LIKE ?
+  `).all(`${p}%`)
+  const toDelete = rows
+    .map((r) => String(r.stationuuid || '').trim())
+    .filter((u) => u && !keep.has(u))
+  if (!toDelete.length) return 0
+  const stmt = db.prepare('DELETE FROM radio_browser_index WHERE stationuuid = ?')
+  const tx = db.transaction((ids) => {
+    for (const id of ids) stmt.run(id)
+  })
+  tx(toDelete)
+  return toDelete.length
 }

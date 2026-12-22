@@ -54,7 +54,8 @@ import {
   pluginFlags,
   radioDisabledMessage,
 } from './plugins.js'
-import { withStreamAuth, stripStreamAuth } from '../utils/streamAuth.js'
+import { withStreamAuth, stripStreamAuth, isHlsPlayUrl } from '../utils/streamAuth.js'
+import Hls from 'hls.js'
 import { toPlayableCoverUrl } from '../utils/coverDisplay.js'
 import { startPlaybackAheadPrefetch, targetBufferedEndSec } from '../utils/playbackAhead.js'
 import {
@@ -416,9 +417,14 @@ function markCurrentPlayComboFailed() {
   failedPlayCombos.add(playComboKey(currentPlaySourceApiId, plat, currentPlayQuality.value || getPlayQuality()))
 }
 
-/** 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。 */
+/**
+ * 开启弱网自动转码后，对真正卡顿的本地曲静默回退到 AAC，一首只尝试一次。
+ * 本机/局域网不走此回退：卡顿多半是解码或 NAS 首包慢，切 AAC 与「原格式」预期冲突。
+ */
 async function tryAutoSmoothRetryLocal(idx, item, source, resumeTime = 0) {
   if (!smoothStreamEnabled.value || !item) return false
+  // 与 shouldTranscodeLocalExt / 弹窗护栏对齐：局域网禁止因 stall 强制转码
+  if (isLocalNetworkAccess()) return false
   const ext = fileExtOf(getTrackFilePath(item))
   if (!LOCAL_REPAIR_EXTS.has(ext) || localTrackNeedsForcedSmooth(item, ext)) return false
   if (String(currentPlayQuality.value || '').toLowerCase() === 'smooth') return false
@@ -2075,8 +2081,93 @@ function trimMediaAudioCache() {
   }
 }
 
+/** @type {import('hls.js').default | null} */
+let radioHls = null
+/** 当前绑定的媒体地址（HLS 时 audio.src 可能是 blob，重建元素需用此值） */
+let activeMediaBindUrl = ''
+
+function destroyRadioHls() {
+  if (!radioHls) return
+  try { radioHls.destroy() } catch {}
+  radioHls = null
+}
+
+/**
+ * 绑定电台/直播媒体源：HLS（m3u8）走 hls.js 或 Safari 原生；其它仍用 audio.src。
+ * @returns {Promise<void>}
+ */
+function bindAudioMediaSource(el, rawUrl, { preferHls = false } = {}) {
+  destroyRadioHls()
+  const authedUrl = withStreamAuth(rawUrl)
+  activeMediaBindUrl = authedUrl
+  const useHls = preferHls || isHlsPlayUrl(authedUrl)
+  if (!useHls) {
+    el.src = authedUrl
+    try { el.load() } catch {}
+    return Promise.resolve()
+  }
+
+  // 优先 hls.js：Chrome/Edge 的 canPlayType(mpegurl) 常误报「可播」但 <audio> 实际播不了
+  if (Hls.isSupported()) {
+    return new Promise((resolve, reject) => {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        xhrSetup: (xhr) => {
+          try { xhr.withCredentials = true } catch {}
+        },
+      })
+      radioHls = hls
+      let settled = false
+      let networkRetries = 0
+      const ok = () => {
+        if (settled) return
+        settled = true
+        resolve()
+      }
+      const fail = (err) => {
+        if (settled) return
+        settled = true
+        destroyRadioHls()
+        reject(err instanceof Error ? err : new Error(String(err || 'HLS 加载失败')))
+      }
+      hls.on(Hls.Events.MANIFEST_PARSED, ok)
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data?.fatal) return
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+          networkRetries += 1
+          try { hls.startLoad() } catch { fail(new Error('电台 HLS 网络错误')) }
+          return
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          try { hls.recoverMediaError() } catch { fail(new Error('电台 HLS 解码错误')) }
+          return
+        }
+        fail(new Error('电台 HLS 播放失败'))
+      })
+      try {
+        hls.loadSource(authedUrl)
+        hls.attachMedia(el)
+      } catch (e) {
+        fail(e)
+      }
+    })
+  }
+
+  // Safari / iOS（无 MSE）：原生 HLS
+  if (el.canPlayType('application/vnd.apple.mpegurl')) {
+    el.src = authedUrl
+    try { el.load() } catch {}
+    return Promise.resolve()
+  }
+
+  return Promise.reject(new Error('当前浏览器不支持 HLS 电台流'))
+}
+
 function hardStopAudioElement(el, { clearSrc = true } = {}) {
   if (!el) return
+  destroyRadioHls()
+  if (clearSrc) activeMediaBindUrl = ''
   try { el.pause() } catch {}
   try { el.muted = true } catch {}
   if (clearSrc) {
@@ -2757,6 +2848,7 @@ function shouldAvoidWebAudio() {
 
 function recreateMainAudioElement() {
   // 重建元素时先拆图；AudioContext 由 restoreNativeAudioOutput 统一 close
+  destroyRadioHls()
   teardownPlaybackGraph({ closeContext: false })
   const old = audio
   audio = createAudioElement()
@@ -3287,11 +3379,14 @@ async function restoreNativeAudioOutput({ releaseContext = true } = {}) {
       applyAudioOutput()
       return
     }
-    applyAudioCrossOrigin(audio, src)
-    audio.src = src
+    const bindUrl = (isHlsPlayUrl(src) || isHlsPlayUrl(activeMediaBindUrl))
+      ? (activeMediaBindUrl || src)
+      : src
+    applyAudioCrossOrigin(audio, bindUrl)
+    await bindAudioMediaSource(audio, bindUrl, { preferHls: isHlsPlayUrl(bindUrl) })
     try {
-      await waitForAudioReady(src, { isLocal: src.includes('/api/play/local') })
-      if (time > 0) {
+      await waitForAudioReady(bindUrl, { isLocal: bindUrl.includes('/api/play/local') })
+      if (time > 0 && !isHlsPlayUrl(bindUrl)) {
         audio.currentTime = time
         currentTime.value = time
       }
@@ -3316,18 +3411,21 @@ async function replaceBurnedAudioElementIfNeeded() {
   const src = audio.src || ''
   const time = audio.currentTime || 0
   const wasPlaying = Boolean(!audio.paused && !isPaused.value)
-  const keepSrc = Boolean(src && hasMediaSrc)
+  const keepSrc = Boolean((src || activeMediaBindUrl) && hasMediaSrc)
   suppressAudioFocusPause += 1
   try {
     recreateMainAudioElement()
     shutdownAudioContext()
     if (!keepSrc || !audio) return false
-    applyAudioCrossOrigin(audio, src)
-    audio.src = src
+    const bindUrl = (isHlsPlayUrl(src) || isHlsPlayUrl(activeMediaBindUrl))
+      ? (activeMediaBindUrl || src)
+      : src
+    applyAudioCrossOrigin(audio, bindUrl)
+    await bindAudioMediaSource(audio, bindUrl, { preferHls: isHlsPlayUrl(bindUrl) })
     hasMediaSrc = true
     try {
-      await waitForAudioReady(src, { isLocal: src.includes('/api/play/local') })
-      if (time > 0.05) {
+      await waitForAudioReady(bindUrl, { isLocal: bindUrl.includes('/api/play/local') })
+      if (time > 0.05 && !isHlsPlayUrl(bindUrl)) {
         audio.currentTime = time
         currentTime.value = time
       }
@@ -6824,9 +6922,12 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     if (resolvedSourceApiId) currentPlaySourceApiId = resolvedSourceApiId
     const proxyUrl = res.proxyUrl || ''
     const directUrl = res.directUrl || ''
+    const isHls = Boolean(res.hls) || isHlsPlayUrl(res.url || '') || isHlsPlayUrl(directUrl)
     // 直连排第一（HTTPS CDN）；无直连再用服务端给的 url / 代理
+    // HLS 电台必须走本站 /play/hls 代理（改写分片），不要用外链 directUrl
     let url = ''
-    if (directUrl && isDirectCdnUrl(directUrl)) url = directUrl
+    if (isHls) url = res.url || proxyUrl || ''
+    else if (directUrl && isDirectCdnUrl(directUrl)) url = directUrl
     else if (isDirectCdnUrl(res.url || '')) url = res.url
     else if (proxyUrl) url = proxyUrl
     else url = res.url || ''
@@ -6834,9 +6935,9 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
     // 记下代理兜底：直连失败（CORS/解码/过期）再切代理，对齐 lxserver
     if (url || fallbackProxy || directUrl) {
       setPlayUrlCompanion(playUrlCacheKey(item, source, quality, resolvedSourceApiId), {
-        proxyUrl: fallbackProxy,
-        directUrl: directUrl || (isDirectCdnUrl(url) ? url : ''),
-        mode: isDirectCdnUrl(url) ? 'direct' : 'proxy',
+        proxyUrl: isHls ? (res.url || fallbackProxy) : fallbackProxy,
+        directUrl: isHls ? '' : (directUrl || (isDirectCdnUrl(url) ? url : '')),
+        mode: isHls ? 'hls' : (isDirectCdnUrl(url) ? 'direct' : 'proxy'),
         sourceApiId: resolvedSourceApiId,
       })
     }
@@ -6844,6 +6945,7 @@ async function resolvePlayUrl(item, source, quality = getPlayQuality(), options 
       url,
       sourceApiId: resolvedSourceApiId,
       actualDurationSec: Number(res.actualDurationSec) || 0,
+      hls: isHls,
     })
     // 仅播放成功后再写入缓存（见 rememberLoadedPlayUrl），避免把失效链留下导致连点仍失败
     if (url && !(options.skipSourceIds?.length)) {
@@ -7005,10 +7107,12 @@ async function startPlaybackFromUrl(url, { resumeTime = 0, item, source, isLocal
     applyAudioCrossOrigin(audio, url)
     try { audio.muted = false } catch {}
     try { audio.loop = false } catch {}
-    audio.src = authedUrl
+    const liveHint = isRadioItem(item, source) || Boolean(item?.isLive)
+    await bindAudioMediaSource(audio, url, {
+      // 电台 HLS：只要地址/元数据像 m3u8 就走 hls.js（勿依赖 liveHint，避免漏判）
+      preferHls: isHlsPlayUrl(url) || Boolean(item?.hls) || (liveHint && isHlsPlayUrl(item?.streamUrl || '')),
+    })
     hasMediaSrc = true
-    // Edge：显式 load，避免只改 src 仍停在旧媒体管道
-    try { audio.load() } catch {}
   } finally {
     suppressAudioFocusPause = Math.max(0, suppressAudioFocusPause - 1)
   }
@@ -7402,15 +7506,16 @@ function watchPlaybackKickstart({ intent, isLocal, url, item, source }) {
       recreated = true
       try {
         if (intent !== playIntentToken || token !== playbackKickToken) return
-        const keepUrl = audio.src || url
+        const keepUrl = (isHlsPlayUrl(url) || isHlsPlayUrl(activeMediaBindUrl))
+          ? (url || activeMediaBindUrl)
+          : (activeMediaBindUrl || audio.src || url)
         suppressAudioFocusPause += 1
         try {
           recreateMainAudioElement()
           teardownPlaybackGraph({ closeContext: true })
           applyAudioCrossOrigin(audio, keepUrl)
-          audio.src = keepUrl
+          await bindAudioMediaSource(audio, keepUrl, { preferHls: isHlsPlayUrl(keepUrl) })
           hasMediaSrc = true
-          try { audio.load() } catch {}
           await waitForAudioReady(keepUrl, {
             isLocal,
             // 公网本地 FLAC：勿强制 canplay，否则再卡数秒
@@ -8261,6 +8366,7 @@ export async function playRadioStation(stationOrTrack) {
         homepage: stationOrTrack.homepage || '',
         streamUrl: stationOrTrack.url || stationOrTrack.streamUrl || '',
         isLive: true,
+        hls: isHlsPlayUrl(stationOrTrack.url || stationOrTrack.streamUrl || ''),
         duration: 0,
       }
     : {
@@ -8277,6 +8383,7 @@ export async function playRadioStation(stationOrTrack) {
         homepage: stationOrTrack.homepage || '',
         streamUrl: stationOrTrack.url || '',
         isLive: true,
+        hls: isHlsPlayUrl(stationOrTrack.url || ''),
         duration: 0,
       }
   await playItem(track, 'radio')
@@ -8693,7 +8800,10 @@ export async function playTrackAt(index, {
     recordRecentPlay(recentSnap)
     beginPlayStatSession(recentSnap)
     setCoverUrl(playItem.picUrl || playItem.img || '')
-    fetchCover(playItem, playSource)
+    // 电台 / 播客不要去音源搜封面（否则会按台名打 QQ 搜索刷屏且拖慢）
+    if (!isRadioItem(playItem, playSource) && !isPodcastItem(playItem, playSource)) {
+      fetchCover(playItem, playSource)
+    }
     ensureLyricsForTrack(playItem, playSource, getTrackKey(playItem, playSource))
     updateActiveLyric(audio?.currentTime || 0)
     saveQueueState()
@@ -9208,7 +9318,14 @@ function waitForAudioReady(expectedUrl = '', {
       : (slowNet ? (mobileClient ? 1.5 : 2) : 0))
   return new Promise((resolve, reject) => {
     if (!audio) { resolve(); return }
-    const matchesExpected = () => !expectedUrl || urlsMatch(audio.src, expectedUrl)
+    // hls.js 绑定时 audio.src 会变成 blob:，不能再和 /api/play/hls 地址做 urlsMatch
+    const hlsBound = Boolean(radioHls) || isHlsPlayUrl(expectedUrl) || isHlsPlayUrl(activeMediaBindUrl)
+    const matchesExpected = () => {
+      if (!expectedUrl) return true
+      if (hlsBound && radioHls) return true
+      if (hlsBound && String(audio.src || '').startsWith('blob:')) return true
+      return urlsMatch(audio.src, expectedUrl)
+    }
     // 早 play 已在出声：不要再为预缓冲空等
     const alreadyAudible = () => (
       matchesExpected()
@@ -9252,7 +9369,11 @@ function waitForAudioReady(expectedUrl = '', {
     let settled = false
     let softTimer = null
     const metaAt = Date.now()
-    const isStale = () => expectedUrl && audio && !urlsMatch(audio.src, expectedUrl)
+    const isStale = () => {
+      if (!expectedUrl || !audio) return false
+      if (hlsBound && (radioHls || String(audio.src || '').startsWith('blob:'))) return false
+      return !urlsMatch(audio.src, expectedUrl)
+    }
     const cleanup = () => {
       if (softTimer) {
         clearTimeout(softTimer)

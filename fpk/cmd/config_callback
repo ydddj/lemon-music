@@ -22,9 +22,11 @@ if [ -n "${wizard_port:-}" ]; then
   listen_port="$(echo "${wizard_port}" | tr -d ' \r')"
   require_service_port_available "${listen_port}" || exit 1
 fi
+listen_host="$(resolve_listen_host)"
 mkdir -p "${music}" "${downloads}" "${config}" "${TRIM_PKGETC}" 2>/dev/null || true
 cat > "${TRIM_PKGETC}/app.env" <<EOF
 PORT=${listen_port}
+LISTEN_HOST=${listen_host}
 LEMON_NATIVE=1
 DOWNLOAD_PATH=${music}
 CONFIG_PATH=${config}
@@ -32,9 +34,14 @@ MUSIC_HOST_PATH=${music}
 DOWNLOADS_HOST_PATH=${downloads}
 EOF
 save_paths "${music}" "${downloads}" "${config}"
+ensure_pkg_user_acl "${music}" "${downloads}"
+# 配置变更后允许再次首次扫库
+if [ -f "${config}/lx-music.db" ] && command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 "${config}/lx-music.db" "INSERT INTO settings(key,value) VALUES('library.scan.initialCompleted','0') ON CONFLICT(key) DO UPDATE SET value='0';" 2>/dev/null || true
+fi
 ensure_desktop_entry || true
-log_config "config_callback saved env music=${music} port=${listen_port}"
+log_config "config_callback saved env music=${music} port=${listen_port} listen=${listen_host}"
 
 # 若正在运行则提示用户停用再启用（避免配置回调里杀进程导致飞牛状态错乱）
-echo "已保存。请停用后再启用，使目录 / 端口生效。" > "${TRIM_TEMP_LOGFILE}"
+echo "已保存。请停用后再启用，使目录 / 端口 / 监听地址生效。" > "${TRIM_TEMP_LOGFILE}"
 exit 0

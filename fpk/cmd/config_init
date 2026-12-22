@@ -1,6 +1,50 @@
 #!/bin/bash
+# 打开「应用设置 → 运行设置」前：把当前服务端口写回向导默认值，避免界面显示「-」
 
 . "$(dirname "$0")/paths.sh"
+. "$(dirname "$0")/runtime.sh"
 
 apply_saved_paths || true
+
+# 同步向导里的服务端口默认值 = 当前实际 PORT（便于用户查看）
+sync_wizard_port_init_value() {
+  local port conf
+  port="$(read_saved_service_port)"
+  is_valid_service_port "${port}" || port="${DEFAULT_LEMON_PORT}"
+  for conf in \
+    "${TRIM_APPDEST}/wizard/config" \
+    "/var/apps/${TRIM_APPNAME:-lemon-music}/wizard/config" \
+    "$(dirname "$0")/../wizard/config"
+  do
+    [ -f "${conf}" ] || continue
+    if command -v python3 >/dev/null 2>&1; then
+      PORT_VAL="${port}" python3 - "${conf}" <<'PY' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+port = str(os.environ.get("PORT_VAL") or "7983").strip() or "7983"
+try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+changed = False
+if isinstance(data, list):
+    for step in data:
+        items = step.get("items") if isinstance(step, dict) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("field") == "wizard_port" and item.get("initValue") != port:
+                item["initValue"] = port
+                changed = True
+if changed:
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+    fi
+  done
+}
+
+sync_wizard_port_init_value || true
 exit 0

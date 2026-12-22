@@ -322,8 +322,8 @@ fix_desktop_db() {
   # 飞牛「谁可以访问」对应 app_service.is_admin（true=仅管理员）。
   # 以前每次启用都写 is_admin=true，会覆盖用户在设置里选的「设备内所有用户」。
   # 对齐 1.2.21：统一网关公网可达；type=url 用系统浏览器打开（非 iframe 窗口化）
-  # port=NULL：入口走网关路径，不直连服务端口
-  run_sql "UPDATE app_service SET no_display = false, type = 'url', port = NULL, updated_at = NOW() WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}');" || true
+  # 入口仍走网关 path；ui/config 的 port 仅用于设置页展示当前服务端口
+  run_sql "UPDATE app_service SET no_display = false, type = 'url', updated_at = NOW() WHERE app_id IN (SELECT id FROM app WHERE app_name = '${appname}');" || true
 }
 
 # 桌面入口协议：空字符串 = 交给飞牛按当前桌面访问方式自适应（http/https）

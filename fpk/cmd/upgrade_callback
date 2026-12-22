@@ -24,6 +24,7 @@ if command -v fuser >/dev/null 2>&1; then
 fi
 
 load_paths
+ensure_pkg_user_acl "${wizard_music_path:-}" "${wizard_downloads_path:-}" || true
 
 APP_ROOT="$(app_root)"
 if [ ! -f "${APP_ROOT}/server/index.js" ]; then
@@ -41,13 +42,31 @@ install_node_modules || fail_install "npm 依赖安装失败：${TRIM_PKGVAR}/lo
 ensure_better_sqlite3_native || true
 
 ensure_desktop_entry || true
-# 升级后合并 DAU 环境并上报 upgrade（不计日活）
-if [ -f "${TRIM_PKGETC}/app.env" ]; then
-  append_dau_env "${TRIM_PKGETC}/app.env" || true
-fi
+
+# 应用向导中的 IPv6 开关（默认关闭）；写入 LISTEN_HOST + 偏好文件
 if declare -F resolve_config_path >/dev/null 2>&1; then
   export CONFIG_PATH="$(resolve_config_path 2>/dev/null || true)"
 fi
+listen_host="$(resolve_listen_host)"
+write_listen_host_preference "${listen_host}" || true
+mkdir -p "${TRIM_PKGETC}" 2>/dev/null || true
+if [ -f "${TRIM_PKGETC}/app.env" ]; then
+  if grep -q '^LISTEN_HOST=' "${TRIM_PKGETC}/app.env" 2>/dev/null; then
+    grep -v '^LISTEN_HOST=' "${TRIM_PKGETC}/app.env" > "${TRIM_PKGETC}/app.env.tmp" 2>/dev/null \
+      && mv "${TRIM_PKGETC}/app.env.tmp" "${TRIM_PKGETC}/app.env"
+  fi
+  echo "LISTEN_HOST=${listen_host}" >> "${TRIM_PKGETC}/app.env"
+  append_dau_env "${TRIM_PKGETC}/app.env" || true
+else
+  listen_port="$(read_saved_service_port)"
+  cat > "${TRIM_PKGETC}/app.env" <<EOF
+PORT=${listen_port}
+LISTEN_HOST=${listen_host}
+LEMON_NATIVE=1
+EOF
+  append_dau_env "${TRIM_PKGETC}/app.env" || true
+fi
+log_line "upgrade listen_host=${listen_host}"
 report_dau_event upgrade || true
 update_install_ui "升级完成，请启用应用"
 log_line "升级完成"

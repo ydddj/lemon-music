@@ -36,10 +36,14 @@
           :key="String(opt.value)"
           type="button"
           class="app-select-option"
-          :class="{ active: opt.value === modelValue }"
+          :class="{
+            active: !opt.action && opt.value === modelValue,
+            'is-action': Boolean(opt.action),
+            'is-marked': Boolean(opt.marked),
+          }"
           role="option"
-          :aria-selected="opt.value === modelValue"
-          @click="pick(opt.value)"
+          :aria-selected="!opt.action && opt.value === modelValue"
+          @click="pick(opt)"
         >
           {{ opt.label }}
         </button>
@@ -68,7 +72,7 @@ const props = defineProps({
   menuZIndex: { type: [Number, String], default: 14000 },
 })
 
-const emit = defineEmits(['update:modelValue', 'change'])
+const emit = defineEmits(['update:modelValue', 'change', 'action'])
 
 const rootRef = ref(null)
 const menuRef = ref(null)
@@ -110,7 +114,16 @@ function toggle() {
   open.value = next
 }
 
-function pick(value) {
+function pick(optOrValue) {
+  const opt = optOrValue && typeof optOrValue === 'object'
+    ? optOrValue
+    : props.options.find((o) => o.value === optOrValue)
+  const value = opt ? opt.value : optOrValue
+  if (opt?.action) {
+    emit('action', value, opt)
+    open.value = false
+    return
+  }
   if (value !== props.modelValue) {
     emit('update:modelValue', value)
     emit('change', value)

@@ -28,6 +28,7 @@ tools/dau-receiver.mjs
 tools/dau-receiver.mjs.*
 tools/_dashboard_snip.js
 config/dau-*.json
+config/remote-feature-flags.json
 tmp-dau-*
 tmp-*-test*
 tmp-task-*

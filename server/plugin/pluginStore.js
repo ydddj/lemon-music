@@ -24,6 +24,7 @@ import {
   unregisterPlugin,
 } from './capabilityRegistry.js'
 import { getPluginUiSnapshot } from './uiRegistry.js'
+import { getRemoteFeatureFlags } from '../utils/remoteFeatureFlags.js'
 import {
   canUserAccessPlugin,
   getEffectivePluginAccess,
@@ -618,6 +619,8 @@ export function getPluginBootstrap(userOrOpts = null, deps = {}) {
   const hasSourceManage = hasVisibleCap('sourceManage')
   const hasOnlineSubsonic = hasVisibleCap('onlineSubsonic')
 
+  const remoteFlags = getRemoteFeatureFlags()
+
   return {
     ...catalog,
     capabilities: visibleCapabilities,
@@ -642,6 +645,10 @@ export function getPluginBootstrap(userOrOpts = null, deps = {}) {
       hasAnyOnline: hasOnlineSearch || hasDiscover || hasPlayUrl || hasOnlineDownload || hasSourceManage || hasOnlineSubsonic,
       sourcePolicy,
       onlineDisabled: sourceDisabled,
+      podcastPublicCatalog: remoteFlags.podcastPublicCatalog !== false,
+      radioPublicCatalog: remoteFlags.radioPublicCatalog !== false,
+      officialStorePluginMv: remoteFlags.officialStorePluginMv !== false,
+      officialStorePluginOnlineSources: remoteFlags.officialStorePluginOnlineSources !== false,
     },
   }
 }

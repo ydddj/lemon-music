@@ -25,9 +25,10 @@
           :options="analyzerOptions"
           title="分析引擎"
           size="sm"
-          min-width="148px"
+          min-width="160px"
           :disabled="analyzing || preparingAi"
           @change="onAnalyzerChange"
+          @action="onAnalyzerAction"
         />
         <button
           v-if="analyzer === 'essentia' && !aiReady"
@@ -48,7 +49,17 @@
           补分析（待 {{ stats.pending }}）
         </button>
         <button
-          v-else-if="analyzing"
+          v-if="!analyzing"
+          class="btn-ghost btn-sm"
+          type="button"
+          :disabled="starting || (analyzer === 'essentia' && !aiReady)"
+          title="用当前引擎的新算法重算已分析曲目（含歌名/风格纠偏）"
+          @click="startReanalyze"
+        >
+          按新算法重分析
+        </button>
+        <button
+          v-if="analyzing"
           class="btn-ghost btn-sm"
           type="button"
           @click="stopAnalyze"
@@ -62,17 +73,65 @@
       横轴悲伤 ↔ 开心，纵轴平静 ↔ 激昂。点击封面可播放或加入列表；心情连播时在底部播放栏用心形 / 破碎心反馈。滚轮或两指缩放，Shift 拖动平移。偏好约 20 分钟衰减。
       新入库文件会自动后台分析，一般无需手动点分析。
       <template v-if="analyzer === 'essentia'">
-        当前为 AI 通道（Essentia + MusiCNN + emoMusic）。
-        <span class="mood-hint-detail">Essentia：音频分析框架；MusiCNN：把片段编成音乐特征向量；emoMusic：由向量预测开心↔悲伤、平静↔激昂。缺依赖点「准备 AI」：优先用飞牛 Python 3.12，没有则后台下载便携 Python（不经过应用中心）。主要再下载约 280MB 引擎；情绪模型已内置。仅 Linux x86_64 / macOS。AI 未就绪时自动回退本地启发式。</span>
+        当前为 AI 通道（Essentia + MusiCNN + emoMusic，v208）。
+        <span class="mood-hint-detail">会与本地启发式、歌名/风格先验融合，减轻华语曲误判。缺依赖点「准备 AI」。仅 Linux x86_64 / macOS。升级算法后请点「按新算法重分析」。</span>
       </template>
       <template v-else>
-        当前为本地启发式（v5）：按本库相对分布铺开。需要更准可切 AI（Linux x86_64 / macOS）。
+        当前为本地启发式（v9）：音频特征 + 歌名/风格纠偏，再按本库相对分布铺开。需要更准可切 AI（Linux x86_64 / macOS），或点「按新算法重分析」。
       </template>
+      <span v-if="llmReady" class="mood-hint-detail">已启用在线 AI 分析（{{ llmProviderLabel }}）。在引擎下拉里点服务商可改设置。</span>
     </p>
 
     <div v-if="aiStatusText" class="mood-ai-status" :class="{ ready: aiReady, bad: analyzer === 'essentia' && !aiReady }">
       {{ aiStatusText }}
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="llmModalOpen"
+        class="mood-llm-overlay"
+        @click.self="closeLlmModal"
+        @keydown.esc.prevent="closeLlmModal"
+      >
+        <div class="mood-llm-modal card" role="dialog" aria-modal="true" aria-labelledby="mood-llm-title">
+          <div class="mood-llm-modal-head">
+            <h3 id="mood-llm-title">{{ llmProviderLabel }} · AI 情绪分析</h3>
+            <button type="button" class="btn-ghost btn-sm" :disabled="llmSaving" @click="closeLlmModal">关闭</button>
+          </div>
+          <p v-if="llmHint" class="mood-llm-hint">{{ llmHint }}</p>
+          <label class="mood-llm-row">
+            <input v-model="llmEnabled" type="checkbox" :disabled="llmSaving" />
+            启用（结合歌名/歌词等做在线情绪判断，并与本地音频分析融合；失败则仅用本地结果）
+          </label>
+          <label class="mood-llm-field">
+            API Key
+            <input
+              v-model="llmKeyDraft"
+              class="mood-llm-input"
+              type="password"
+              autocomplete="off"
+              :placeholder="llmKeyConfigured ? '已配置，留空不改；填新值覆盖' : '粘贴 API Key'"
+              :disabled="llmSaving"
+            />
+          </label>
+          <label class="mood-llm-field">
+            模型（可空=默认 {{ llmDefaultModel }}）
+            <input v-model="llmModel" class="mood-llm-input" type="text" :placeholder="llmDefaultModel" :disabled="llmSaving" />
+          </label>
+          <label class="mood-llm-field">
+            Base URL（可空=默认）
+            <input v-model="llmBaseUrl" class="mood-llm-input" type="text" :placeholder="llmDefaultBaseUrl" :disabled="llmSaving" />
+          </label>
+          <div class="mood-llm-modal-foot">
+            <button type="button" class="btn-ghost btn-sm" :disabled="llmSaving" @click="closeLlmModal">取消</button>
+            <button type="button" class="btn-primary btn-sm" :disabled="llmSaving" @click="saveLlmSettings">
+              {{ llmSaving ? '保存中…' : '保存' }}
+            </button>
+          </div>
+          <p v-if="llmSaveMsg" class="mood-llm-msg">{{ llmSaveMsg }}</p>
+        </div>
+      </div>
+    </Teleport>
 
     <div v-if="progressText" class="mood-progress" role="status">{{ progressText }}</div>
 
@@ -270,9 +329,10 @@ import {
   startMoodRadio,
 } from '../stores/moodRadio.js'
 
-const analyzerOptions = [
-  { value: 'heuristic', label: '本地启发式' },
-  { value: 'essentia', label: 'AI（Essentia）' },
+const LLM_PROVIDER_DEFS = [
+  { value: 'deepseek', label: 'DeepSeek' },
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'qwen', label: '通义千问' },
 ]
 
 const MOOD_VIEW_KEY = 'lemon-mood-view'
@@ -332,6 +392,50 @@ const progressText = ref('')
 const analyzer = ref('heuristic')
 const preparingAi = ref(false)
 const aiReady = ref(false)
+
+const llmModalOpen = ref(false)
+const llmEnabled = ref(false)
+const llmProvider = ref('deepseek')
+const llmKeyDraft = ref('')
+const llmKeyConfigured = ref(false)
+const llmModel = ref('')
+const llmBaseUrl = ref('')
+const llmSaving = ref(false)
+const llmSaveMsg = ref('')
+const llmProvidersMeta = ref([])
+
+const llmReady = computed(() => llmEnabled.value && llmKeyConfigured.value)
+const llmProviderLabel = computed(() => {
+  const p = llmProvidersMeta.value.find((x) => x.id === llmProvider.value)
+  return p?.label || LLM_PROVIDER_DEFS.find((x) => x.value === llmProvider.value)?.label || llmProvider.value
+})
+const llmHint = computed(() => {
+  const p = llmProvidersMeta.value.find((x) => x.id === llmProvider.value)
+  return p?.hint || ''
+})
+const llmDefaultModel = computed(() => {
+  const p = llmProvidersMeta.value.find((x) => x.id === llmProvider.value)
+  return p?.defaultModel || ''
+})
+const llmDefaultBaseUrl = computed(() => {
+  const p = llmProvidersMeta.value.find((x) => x.id === llmProvider.value)
+  return p?.defaultBaseUrl || ''
+})
+
+const analyzerOptions = computed(() => [
+  { value: 'heuristic', label: '本地启发式' },
+  { value: 'essentia', label: 'AI（Essentia）' },
+  ...LLM_PROVIDER_DEFS.map((p) => {
+    const meta = llmProvidersMeta.value.find((x) => x.id === p.value)
+    const marked = Boolean(llmEnabled.value && llmProvider.value === p.value && meta?.key?.configured)
+    return {
+      value: `llm:${p.value}`,
+      label: p.label,
+      action: true,
+      marked,
+    }
+  }),
+])
 
 const moodCounts = computed(() => {
   const counts = Object.fromEntries(MOOD_CAT_DEFS.map(c => [c.id, 0]))
@@ -1318,6 +1422,79 @@ async function loadMap({ animate = false } = {}) {
   }
 }
 
+function applyLlmStatus(llm) {
+  if (!llm || typeof llm !== 'object') return
+  llmEnabled.value = Boolean(llm.enabled)
+  if (llm.provider === 'deepseek' || llm.provider === 'openai' || llm.provider === 'qwen') {
+    llmProvider.value = llm.provider
+  }
+  llmModel.value = llm.model && llm.providers
+    ? (llm.model === llm.providers.find((p) => p.id === llm.provider)?.defaultModel ? '' : (llm.model || ''))
+    : (llm.model || '')
+  llmBaseUrl.value = llm.baseUrl && llm.providers
+    ? (llm.baseUrl === llm.providers.find((p) => p.id === llm.provider)?.defaultBaseUrl ? '' : (llm.baseUrl || ''))
+    : (llm.baseUrl || '')
+  if (Array.isArray(llm.providers)) llmProvidersMeta.value = llm.providers
+  const cur = llm.providers?.find((p) => p.id === llmProvider.value)
+  llmKeyConfigured.value = Boolean(cur?.key?.configured)
+  llmKeyDraft.value = ''
+}
+
+function openLlmModal(providerId) {
+  const id = ['deepseek', 'openai', 'qwen'].includes(providerId) ? providerId : 'deepseek'
+  const prevId = llmProvider.value
+  llmProvider.value = id
+  const meta = llmProvidersMeta.value.find((p) => p.id === id)
+  const prevMeta = llmProvidersMeta.value.find((p) => p.id === prevId)
+  llmKeyConfigured.value = Boolean(meta?.key?.configured)
+  llmKeyDraft.value = ''
+  // 共用 model/baseUrl 字段：切到别家时若仍是旧默认值，改用新默认（表单留空）
+  if (prevId !== id) {
+    if (!llmModel.value || llmModel.value === prevMeta?.defaultModel) llmModel.value = ''
+    if (!llmBaseUrl.value || llmBaseUrl.value === prevMeta?.defaultBaseUrl) llmBaseUrl.value = ''
+  }
+  llmSaveMsg.value = ''
+  llmModalOpen.value = true
+}
+
+function closeLlmModal() {
+  if (llmSaving.value) return
+  llmModalOpen.value = false
+  llmSaveMsg.value = ''
+}
+
+function onAnalyzerAction(value) {
+  const id = String(value || '').replace(/^llm:/, '')
+  openLlmModal(id)
+}
+
+async function saveLlmSettings() {
+  if (llmSaving.value) return
+  llmSaving.value = true
+  llmSaveMsg.value = ''
+  try {
+    const payload = {
+      'mood.llm.enabled': llmEnabled.value ? 'true' : 'false',
+      'mood.llm.provider': llmProvider.value,
+      'mood.llm.model': String(llmModel.value || '').trim(),
+      'mood.llm.baseUrl': String(llmBaseUrl.value || '').trim(),
+    }
+    const keyVal = String(llmKeyDraft.value || '').trim()
+    if (keyVal && keyVal !== '********') {
+      payload[`mood.llm.key.${llmProvider.value}`] = keyVal
+    }
+    await api.settings.update(payload)
+    llmKeyDraft.value = ''
+    llmSaveMsg.value = '已保存'
+    const res = await api.library.moodAiStatus({ probe: false })
+    applyLlmStatus(res.data?.llm)
+  } catch (e) {
+    llmSaveMsg.value = e.message || '保存失败'
+  } finally {
+    llmSaving.value = false
+  }
+}
+
 /** 只读偏好 / 安装进度，不 spawn Python */
 async function loadAnalyzerPref() {
   try {
@@ -1331,6 +1508,7 @@ async function loadAnalyzerPref() {
     if (!analyzer.value && (data.analyzer === 'essentia' || data.analyzer === 'heuristic')) {
       analyzer.value = data.analyzer
     }
+    applyLlmStatus(data.llm)
     const install = data.install || {}
     if (install.running) {
       const pct = Number(install.progress) || 0
@@ -1359,6 +1537,7 @@ async function refreshAiStatus({ probe = true } = {}) {
         : (install.message || '准备中…')
       return { resumePrepare: true }
     }
+    applyLlmStatus(data.llm)
     aiStatusText.value = data.hint || (aiReady.value ? 'AI 已就绪' : '')
     if (data.platformOk === false && data.hint) {
       aiStatusText.value = data.hint
@@ -1451,6 +1630,25 @@ async function startAnalyze() {
     await refreshStatus()
   } catch (e) {
     progressText.value = e.message || '无法启动分析'
+  } finally {
+    starting.value = false
+  }
+}
+
+async function startReanalyze() {
+  if (starting.value || analyzing.value) return
+  if (analyzer.value === 'essentia' && !aiReady.value) {
+    progressText.value = '请先点「准备 AI」'
+    return
+  }
+  starting.value = true
+  try {
+    await api.library.moodAnalyzeStart(true, analyzer.value, { reanalyze: true })
+    analyzing.value = true
+    progressText.value = '已开始按新算法重分析（含已分析曲目）…'
+    await refreshStatus()
+  } catch (e) {
+    progressText.value = e.message || '无法启动重分析'
   } finally {
     starting.value = false
   }
@@ -1738,6 +1936,74 @@ onUnmounted(() => {
   padding: 0 4px;
   border-radius: 4px;
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.mood-llm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 15000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+.mood-llm-modal {
+  width: min(420px, 100%);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mood-llm-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.mood-llm-modal-head h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.mood-llm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+.mood-llm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+.mood-llm-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text);
+  font-size: 0.86rem;
+}
+.mood-llm-hint {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.mood-llm-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.mood-llm-msg {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
 }
 .mood-ai-status {
   margin: 0 0 8px;

@@ -36,11 +36,14 @@ import {
   deleteSubsonicCredential,
 } from '../utils/subsonicCredentials.js'
 import {
+  getListenHostPublicStatus,
   getRuntimeListenHost,
   getServicePort,
   isNativeRuntime,
   pickLanIpv4,
+  saveListenIpv6Preference,
 } from '../utils/listenHostConfig.js'
+import { scheduleNativeServiceRestart } from '../utils/selfRestart.js'
 
 export const settingsRouter = Router()
 
@@ -114,7 +117,17 @@ function buildSubsonicServerUrls(req) {
   }
 }
 
-const SENSITIVE_KEYS = new Set(['mail.smtp.pass', 'subsonic.appPassword'])
+const SENSITIVE_KEYS = new Set([
+  'mail.smtp.pass',
+  'subsonic.appPassword',
+  'mood.llm.key.deepseek',
+  'mood.llm.key.openai',
+  'mood.llm.key.qwen',
+])
+
+function isMoodLlmApiKey(key) {
+  return /^mood\.llm\.key\.(deepseek|openai|qwen)$/.test(String(key || ''))
+}
 
 export function sanitizeSettings(settings) {
   const out = { ...settings }
@@ -123,6 +136,9 @@ export function sanitizeSettings(settings) {
   }
   if (out['mail.smtp.pass']) out['mail.smtp.pass'] = '********'
   if (out['subsonic.appPassword']) out['subsonic.appPassword'] = '********'
+  for (const key of Object.keys(out)) {
+    if (isMoodLlmApiKey(key) && out[key]) out[key] = '********'
+  }
   // 访客凭证仅通过 /settings/subsonic 返回，避免混入通用设置接口
   if (out['subsonic.credentials'] != null) delete out['subsonic.credentials']
   // apiKey 可在设置页展示，便于复制到客户端
@@ -232,6 +248,48 @@ settingsRouter.put('/', (req, res) => {
       ? { warning: `有 ${ignored.length} 个 key 不在白名单内，未写入（客户端自定义请使用 app.* 前缀）` }
       : {}),
   })
+})
+
+/** 公网 IPv6 监听开关（飞牛原生；默认关闭） */
+settingsRouter.get('/listen-host', requireAdmin, (_req, res) => {
+  try {
+    res.json({ ok: true, ...getListenHostPublicStatus() })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+settingsRouter.put('/listen-host', requireAdmin, (req, res) => {
+  try {
+    const body = req.body || {}
+    const ipv6 = body.ipv6 === true || body.ipv6 === 'true' || body.ipv6 === 1 || body.ipv6 === '1'
+    const result = saveListenIpv6Preference(ipv6)
+    const status = getListenHostPublicStatus()
+    let restart = { ok: false, reason: 'not-needed' }
+    if (status.pendingRestart && isNativeRuntime()) {
+      // 延迟重启，先把 JSON 响应发出去；前端本页等待服务恢复
+      restart = scheduleNativeServiceRestart({
+        delayMs: 900,
+        reason: ipv6 ? 'listen-ipv6-on' : 'listen-ipv6-off',
+      })
+    }
+    const tip = restart.ok
+      ? '已保存，正在自动重启服务以生效…'
+      : (isNativeRuntime()
+        ? '已保存。自动重启未成功，请到飞牛应用中心停用再启用。'
+        : '已保存。请设置 LISTEN_HOST 或重启进程后生效（当前为开发/容器环境）。')
+    res.json({
+      ok: true,
+      ...result,
+      ...status,
+      restartScheduled: Boolean(restart.ok),
+      restart,
+      tip,
+    })
+  } catch (e) {
+    const statusCode = e?.code === 'NO_CONFIG_PATH' ? 400 : 500
+    res.status(statusCode).json({ error: e.message, code: e.code })
+  }
 })
 
 /** Subsonic 连接信息（本账号） */

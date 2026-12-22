@@ -54,19 +54,31 @@ fi
 
 mkdir -p "${config_path}" "${music_path}" "${downloads_path}" 2>/dev/null || true
 save_paths "${music_path}" "${downloads_path}" "${config_path}"
+ensure_pkg_user_acl "${music_path}" "${downloads_path}"
 
-# 写入运行环境（安装不填端口，默认 7983；占用时提示到应用设置修改）
+# 写入运行环境（安装不填端口，默认 7983；默认仅 IPv4）
+# 注意：向导 switch 用空 initValue 才能显示「关」；提交空串时不能走「保留旧偏好」，
+# 否则卸载保留数据 / 重装会把旧 listen-host.json 的 ipv6:true 带回来，设置页变成开。
 mkdir -p "${TRIM_PKGETC}" 2>/dev/null || true
 listen_port="$(resolve_service_port)"
+_w_ipv6="$(echo "${wizard_listen_ipv6:-}" | tr 'A-Z' 'a-z' | tr -d ' \r')"
+case "${_w_ipv6}" in
+  on|1|true|yes|::) listen_host="::" ;;
+  *) listen_host="0.0.0.0" ;;
+esac
+export CONFIG_PATH="${config_path}"
+write_listen_host_preference "${listen_host}" || true
 cat > "${TRIM_PKGETC}/app.env" <<EOF
 PORT=${listen_port}
+LISTEN_HOST=${listen_host}
 LEMON_NATIVE=1
 DOWNLOAD_PATH=${music_path}
 CONFIG_PATH=${config_path}
 MUSIC_HOST_PATH=${music_path}
 DOWNLOADS_HOST_PATH=${downloads_path}
+PKGETC_PATH=${TRIM_PKGETC}
+APP_ENV_FILE=${TRIM_PKGETC}/app.env
 EOF
-export CONFIG_PATH="${config_path}"
 append_dau_env "${TRIM_PKGETC}/app.env" || true
 
 case "${music_path}" in

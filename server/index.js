@@ -75,6 +75,7 @@ import {
   syncNativeDesktopProtocol,
   writeDesktopProtocolHint,
 } from './utils/httpsConfig.js'
+import { syncListenHostPreferenceToEtc } from './utils/listenHostConfig.js'
 
 installServerRuntimeLog()
 installSourceFaultHandlers()
@@ -90,13 +91,21 @@ const GATEWAY_PREFIX = normalizeGatewayPrefix(
   process.env.GATEWAY_PREFIX || process.env.FNNAS_GATEWAY_PREFIX || '',
 )
 
-/** 默认双栈 `::`（对齐 1.2.21）；飞牛网页入口走统一网关，不强制公网直连端口 */
+/** 默认仅 IPv4；飞牛网页入口走统一网关。双栈需用户在设置中显式开启 LISTEN_HOST=:: */
 function resolveListenHost() {
   const raw = String(process.env.LISTEN_HOST || '').trim()
   if (raw) return raw
-  return '::'
+  return '0.0.0.0'
 }
 const LISTEN_HOST = resolveListenHost()
+try {
+  const synced = syncListenHostPreferenceToEtc()
+  if (synced?.ok) {
+    console.log(`[listen-host] synced preference host=${synced.host} appEnv=${synced.appEnvUpdated}`)
+  }
+} catch (e) {
+  console.warn('[listen-host] sync failed:', e?.message || e)
+}
 
 const app = express()
 const tls = resolveTlsListen()
@@ -168,6 +177,12 @@ try {
 } catch (e) {
   console.warn('[auth] 初始化默认管理员失败:', e?.message || e)
 }
+import('./utils/remoteFeatureFlags.js')
+  .then(({ setRemoteFeatureFlagsConfigPath, loadRemoteFeatureFlagsFromDisk }) => {
+    setRemoteFeatureFlagsConfigPath(CONFIG_PATH)
+    loadRemoteFeatureFlagsFromDisk(CONFIG_PATH)
+  })
+  .catch(() => {})
 // 音源元数据刷新 / 沙箱加载放到 listen 之后后台跑，避免拖慢「应用可打开」
 
 // Audiobookshelf 兼容（有声书入口 → 柠檬播客）：须在柠檬 /api 之前认领 ABS 路径
@@ -377,7 +392,14 @@ function startBootJobs() {
       .catch(() => {})
   }, 10 * 60 * 1000).unref?.()
 
-  // 5) ~15min：音乐库目录监测（大库指纹 walk 很重）
+  // 5a) ~12s：首次安装且库为空时自动扫库（有路径才扫，只跑一次）
+  setTimeout(() => {
+    import('./utils/libraryAutoWatch.js')
+      .then(({ maybeStartInitialLibraryScan }) => maybeStartInitialLibraryScan({ delayMs: 0 }))
+      .catch(() => {})
+  }, 12 * 1000).unref?.()
+
+  // 5b) ~15min：音乐库目录监测（大库指纹 walk 很重）
   // 自动备份改为「用户数据变更后安静 10 分钟」触发，不再拉 GitHub 新版本备份
   setTimeout(() => {
     startLibraryAutoWatch()
@@ -392,6 +414,39 @@ function startBootJobs() {
     const raw = Number.parseInt(String(process.env.LEMON_RADIO_WARM_BOOT_MS || ''), 10)
     if (Number.isFinite(raw) && raw >= 0) return raw
     return 12 * 60 * 1000
+  })()).unref?.()
+
+  // 6b) 国内 FM（iptv.hacks.tools 同源 m3u，排除电视 IPTV；可用 LEMON_HACKS_FM_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/hacksFmCatalog.js')
+      .then(({ startHacksFmCatalogWarm }) => startHacksFmCatalogWarm())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_HACKS_FM_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 3 * 60 * 1000
+  })()).unref?.()
+
+  // 6c) 公共电台连通/延迟静默探测（推荐页按可用+低延迟排序；可用 LEMON_RADIO_PROBE_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/radioStreamProbe.js')
+      .then(({ startRadioStreamProbe }) => startRadioStreamProbe())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_RADIO_PROBE_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 5 * 60 * 1000
+  })()).unref?.()
+
+  // 6d) 播客公共目录（getpodcast.xyz + 声链；可用 LEMON_PODCAST_CATALOG_BOOT_MS）
+  setTimeout(() => {
+    import('./utils/podcastCatalogSync.js')
+      .then(({ startPodcastCatalogWarm }) => startPodcastCatalogWarm())
+      .catch(() => {})
+  }, (() => {
+    const raw = Number.parseInt(String(process.env.LEMON_PODCAST_CATALOG_BOOT_MS || ''), 10)
+    if (Number.isFinite(raw) && raw >= 0) return raw
+    return 4 * 60 * 1000
   })()).unref?.()
 
   // 7) ~30min：发现页预热（内部默认再隔 6h）

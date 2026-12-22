@@ -30,12 +30,17 @@ write_app_env() {
   fi
 
   mkdir -p "${music}" "${downloads}" "${config}" "${TRIM_PKGETC}" 2>/dev/null || true
-  local listen_port
+  # 先写入 CONFIG_PATH，便于 resolve 读到应用内保存的 listen-host.json
+  export CONFIG_PATH="${config}"
+  local listen_port listen_host
   listen_port="$(resolve_service_port)"
-  # 双栈 ::（对齐 1.2.21）；飞牛入口走统一网关，公网不依赖直连端口
+  listen_host="$(resolve_listen_host)"
+  # 注意：不要在每次 start 时 write_listen_host_preference ——
+  # 若路径解析失败会把设置页已开的 IPv6 覆盖回 0.0.0.0
+  # 默认仅 IPv4；双栈需应用设置显式开启。飞牛网页入口走统一网关。
   cat > "${ENV_FILE}" <<EOF
 PORT=${listen_port}
-LISTEN_HOST=::
+LISTEN_HOST=${listen_host}
 LEMON_NATIVE=1
 SOCKET_PATH=${GATEWAY_SOCKET}
 GATEWAY_PREFIX=${GATEWAY_PREFIX}
@@ -45,9 +50,12 @@ MUSIC_HOST_PATH=${music}
 DOWNLOADS_HOST_PATH=${downloads}
 LOG_PATH=${TRIM_PKGVAR}/log
 PKGVAR_PATH=${TRIM_PKGVAR}
+PKGETC_PATH=${TRIM_PKGETC}
+APP_ENV_FILE=${ENV_FILE}
 EOF
   append_dau_env "${ENV_FILE}" || true
   save_paths "${music}" "${downloads}" "${config}" 2>/dev/null || true
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] write_app_env LISTEN_HOST=${listen_host} CONFIG_PATH=${config}" >> "${TRIM_PKGVAR}/log/app.log" 2>/dev/null || true
 }
 
 load_app_env() {
@@ -115,6 +123,12 @@ start_service() {
   save_accessible_paths 2>/dev/null || true
   write_app_env
   load_app_env
+  # 包用户扫库依赖 TrimACL；启用时再补一次（安装/配置回调若已授权则幂等）
+  if declare -F ensure_pkg_user_acl >/dev/null 2>&1; then
+    ensure_pkg_user_acl \
+      "${MUSIC_HOST_PATH:-${DOWNLOAD_PATH:-}}" \
+      "${DOWNLOADS_HOST_PATH:-}" 2>/dev/null || true
+  fi
 
   root="$(app_root)"
   if [ ! -f "${root}/server/index.js" ]; then
@@ -171,7 +185,7 @@ start_service() {
   write_app_env
   load_app_env
   local listen_port="${PORT:-$(read_saved_service_port)}"
-  local listen_host="${LISTEN_HOST:-::}"
+  local listen_host="${LISTEN_HOST:-$(read_saved_listen_host)}"
   if port_blocked_by_others "${listen_port}"; then
     echo "端口 ${listen_port} 已被占用。请到「应用设置」改为 1024–65535 内的空闲端口后再启用。" > "${TRIM_TEMP_LOGFILE}"
     return 1
@@ -180,11 +194,11 @@ start_service() {
   # 局域网第三方（Subsonic）需要时放行；公网网页走统一网关，不依赖此口
   case "${listen_host}" in
     0.0.0.0|::)
-      open_service_port "${listen_port}" || true
+      open_service_port "${listen_port}" "${listen_host}" || true
       ;;
   esac
 
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] start root=${root} node=${node_bin} listen=${listen_host}:${listen_port} socket=${GATEWAY_SOCKET}" >> "${APP_LOG}" 2>/dev/null || true
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] start user=$(id -un 2>/dev/null || echo '?') root=${root} node=${node_bin} listen=${listen_host}:${listen_port} socket=${GATEWAY_SOCKET}" >> "${APP_LOG}" 2>/dev/null || true
   rm -f "${GATEWAY_SOCKET}" 2>/dev/null || true
 
   (
@@ -194,7 +208,7 @@ start_service() {
     [ -f "${ENV_FILE}" ] && . "${ENV_FILE}"
     set +a
     export PORT="${PORT:-$(read_saved_service_port)}"
-    export LISTEN_HOST="${LISTEN_HOST:-::}"
+    export LISTEN_HOST="${LISTEN_HOST:-$(read_saved_listen_host)}"
     export LEMON_NATIVE=1
     export SOCKET_PATH="${SOCKET_PATH:-$GATEWAY_SOCKET}"
     export GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/lemon-music}"
@@ -202,7 +216,7 @@ start_service() {
     export CONFIG_PATH="${CONFIG_PATH}"
     export MUSIC_HOST_PATH="${MUSIC_HOST_PATH:-$DOWNLOAD_PATH}"
     export DOWNLOADS_HOST_PATH="${DOWNLOADS_HOST_PATH:-$DOWNLOAD_PATH}"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] node spawn LISTEN_HOST=${LISTEN_HOST} PORT=${PORT} GATEWAY_PREFIX=${GATEWAY_PREFIX}" >> "${APP_LOG}" 2>/dev/null || true
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] node spawn user=$(id -un 2>/dev/null || echo '?') LISTEN_HOST=${LISTEN_HOST} PORT=${PORT} GATEWAY_PREFIX=${GATEWAY_PREFIX}" >> "${APP_LOG}" 2>/dev/null || true
     nohup "${node_bin}" server/index.js >> "${APP_LOG}" 2>&1 &
     echo $! > "${PID_FILE}"
   )
@@ -245,6 +259,13 @@ start_service() {
 
 case $1 in
 start)
+  if start_service; then
+    exit 0
+  fi
+  exit 1
+  ;;
+restart)
+  # 设置页「公网 IPv6」等：进程内调度 self-restart 调用
   if start_service; then
     exit 0
   fi

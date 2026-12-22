@@ -285,22 +285,151 @@ ensure_better_sqlite3_native() {
   return 1
 }
 
-# 放行服务端口：Docker 映射常自动通外网；原生进程需主机防火墙/双栈
+# 放行服务端口（尽力；包用户可能无 iptables 权限，失败忽略）
+# 仅当 listen_host 为 :: 时才尝试 ip6tables，避免默认暴露 IPv6
 open_service_port() {
   local port="${1:-7983}"
+  local listen_host="${2:-0.0.0.0}"
   local log_file="${TRIM_PKGVAR}/log/app.log"
   mkdir -p "${TRIM_PKGVAR}/log" 2>/dev/null || true
 
-  # 尽力放行（飞牛若用自研防火墙，仍建议在「控制面板→防火墙」加一条入站允许 TCP 7983）
   if command -v iptables >/dev/null 2>&1; then
     iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null \
       || iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
   fi
-  if command -v ip6tables >/dev/null 2>&1; then
+  if [ "${listen_host}" = "::" ] && command -v ip6tables >/dev/null 2>&1; then
     ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null \
       || ip6tables -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
   fi
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] open_service_port ${port} attempted" >> "${log_file}" 2>/dev/null || true
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] open_service_port ${port} host=${listen_host} attempted" >> "${log_file}" 2>/dev/null || true
+}
+
+DEFAULT_LISTEN_HOST="0.0.0.0"
+
+is_valid_listen_host() {
+  case "${1:-}" in
+    0.0.0.0|::|127.0.0.1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 从单个目录读取 listen-host.json；成功则 echo host 并 return 0
+_read_listen_host_pref_in_dir() {
+  local cfg="${1:-}" pref=""
+  [ -n "${cfg}" ] || return 1
+  pref="${cfg}/listen-host.json"
+  [ -f "${pref}" ] || return 1
+  if grep -q '"ipv6"[[:space:]]*:[[:space:]]*true' "${pref}" 2>/dev/null; then
+    echo "::"
+    return 0
+  fi
+  if grep -q '"host"[[:space:]]*:[[:space:]]*"::"' "${pref}" 2>/dev/null; then
+    echo "::"
+    return 0
+  fi
+  if grep -qE '"ipv6"[[:space:]]*:[[:space:]]*false|"host"[[:space:]]*:[[:space:]]*"0\.0\.0\.0"' "${pref}" 2>/dev/null; then
+    echo "0.0.0.0"
+    return 0
+  fi
+  return 1
+}
+
+read_listen_host_preference_file() {
+  local cfg="" h="" env_cfg=""
+  # 优先读 etc/（与 app.env 同目录）——设置页会同步写一份，启动脚本一定找得到
+  if h="$(_read_listen_host_pref_in_dir "${TRIM_PKGETC}")"; then
+    echo "${h}"
+    return 0
+  fi
+  if declare -F resolve_config_path >/dev/null 2>&1; then
+    cfg="$(resolve_config_path 2>/dev/null || true)"
+    if h="$(_read_listen_host_pref_in_dir "${cfg}")"; then
+      echo "${h}"
+      return 0
+    fi
+  fi
+  if h="$(_read_listen_host_pref_in_dir "${CONFIG_PATH:-}")"; then
+    echo "${h}"
+    return 0
+  fi
+  if [ -f "${TRIM_PKGETC}/app.env" ]; then
+    env_cfg="$(awk -F= '/^CONFIG_PATH=/{print $2}' "${TRIM_PKGETC}/app.env" 2>/dev/null | tail -n 1 | tr -d ' \r')"
+    if h="$(_read_listen_host_pref_in_dir "${env_cfg}")"; then
+      echo "${h}"
+      return 0
+    fi
+  fi
+  if h="$(_read_listen_host_pref_in_dir "${TRIM_PKGVAR}/config")"; then
+    echo "${h}"
+    return 0
+  fi
+  return 1
+}
+
+read_saved_listen_host() {
+  local h=""
+  # 应用内开关写入的偏好优先于 app.env 旧值
+  if h="$(read_listen_host_preference_file)"; then
+    echo "${h}"
+    return 0
+  fi
+  if [ -f "${TRIM_PKGETC}/app.env" ]; then
+    h="$(awk -F= '/^LISTEN_HOST=/{print $2}' "${TRIM_PKGETC}/app.env" 2>/dev/null | tail -n 1 | tr -d ' \r')"
+  fi
+  if is_valid_listen_host "${h}"; then
+    echo "${h}"
+    return 0
+  fi
+  echo "${DEFAULT_LISTEN_HOST}"
+}
+
+# wizard_listen_ipv6=on|off|true|false；空则读偏好/app.env；新装默认仅 IPv4
+resolve_listen_host() {
+  local w="${wizard_listen_ipv6:-}"
+  w="$(echo "${w}" | tr 'A-Z' 'a-z' | tr -d ' \r')"
+  case "${w}" in
+    on|1|true|yes|::)
+      echo "::"
+      return 0
+      ;;
+    off|0|false|no|ipv4|0.0.0.0)
+      echo "0.0.0.0"
+      return 0
+      ;;
+    keep|current|'')
+      ;;
+  esac
+  read_saved_listen_host
+}
+
+# 与应用内开关共用：写入 CONFIG_PATH + TRIM_PKGETC/listen-host.json
+write_listen_host_preference() {
+  local host="${1:-0.0.0.0}"
+  local cfg="" ipv6_json="false" body=""
+  if [ "${host}" = "::" ]; then
+    ipv6_json="true"
+  fi
+  body="$(cat <<EOF
+{
+  "host": "${host}",
+  "ipv6": ${ipv6_json},
+  "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+}
+EOF
+)"
+  if declare -F resolve_config_path >/dev/null 2>&1; then
+    cfg="$(resolve_config_path 2>/dev/null || true)"
+  fi
+  [ -n "${cfg}" ] || cfg="${CONFIG_PATH:-}"
+  if [ -n "${cfg}" ]; then
+    mkdir -p "${cfg}" 2>/dev/null || true
+    printf '%s\n' "${body}" > "${cfg}/listen-host.json" 2>/dev/null || true
+  fi
+  if [ -n "${TRIM_PKGETC}" ]; then
+    mkdir -p "${TRIM_PKGETC}" 2>/dev/null || true
+    printf '%s\n' "${body}" > "${TRIM_PKGETC}/listen-host.json" 2>/dev/null || true
+  fi
+  [ -n "${cfg}" ] || [ -n "${TRIM_PKGETC}" ]
 }
 
 DEFAULT_LEMON_PORT=7983

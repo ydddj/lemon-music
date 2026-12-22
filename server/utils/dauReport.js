@@ -22,6 +22,11 @@ import {
   restoreQualityCounts,
   restoreTagVolumes,
 } from './featureUsage.js'
+import {
+  setRemoteFeatureFlagsConfigPath,
+  loadRemoteFeatureFlagsFromDisk,
+  saveRemoteFeatureFlags,
+} from './remoteFeatureFlags.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const HEARTBEAT_MS = Math.max(
@@ -142,6 +147,54 @@ function getToken() {
   return String(process.env.LEMON_DAU_TOKEN || '').trim()
 }
 
+/** ping URL → flags URL（…/api/dau/ping → …/api/dau/flags） */
+function getFlagsEndpoint() {
+  const ping = getEndpoint()
+  if (!ping) return ''
+  try {
+    const u = new URL(ping)
+    u.pathname = u.pathname.replace(/\/ping\/?$/i, '/flags')
+    if (!/\/flags\/?$/i.test(u.pathname)) {
+      u.pathname = `${u.pathname.replace(/\/$/, '')}/flags`
+    }
+    return u.toString()
+  } catch {
+    return ping.replace(/\/ping\/?$/i, '/flags')
+  }
+}
+
+function applyRemoteFlagsFromPayload(payload, configPath) {
+  const flags = payload?.flags
+  if (!flags || typeof flags !== 'object') return null
+  return saveRemoteFeatureFlags(flags, configPath)
+}
+
+/** 主动拉一次开关（不依赖心跳间隔，启动时也会调） */
+export async function fetchRemoteFeatureFlagsOnce({ configPath } = {}) {
+  const url = getFlagsEndpoint()
+  const token = getToken()
+  if (!url || !token || isDisabled()) return null
+  const ac = new AbortController()
+  const t = setTimeout(() => ac.abort(), 10000)
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'X-DAU-Token': token,
+      },
+      signal: ac.signal,
+    })
+    if (!res.ok) return null
+    const data = await res.json().catch(() => null)
+    return applyRemoteFlagsFromPayload(data, configPath)
+  } catch {
+    return null
+  } finally {
+    clearTimeout(t)
+  }
+}
+
 /**
  * @param {{ configPath?: string, event?: string, force?: boolean }} [opts]
  */
@@ -222,7 +275,23 @@ export async function reportDailyActive(opts = {}) {
     lastBeatAt = now
     writeLastBeatAt(configPath, now)
     if (isInstallEvent) markInstallReported(configPath, event)
-    return { ok: true, day, hour, activeSec, event, features, quality, tagVolumes, clientSurface: body.clientSurface }
+    let remoteFlags = null
+    try {
+      const data = await res.json().catch(() => null)
+      remoteFlags = applyRemoteFlagsFromPayload(data, configPath)
+    } catch {}
+    return {
+      ok: true,
+      day,
+      hour,
+      activeSec,
+      event,
+      features,
+      quality,
+      tagVolumes,
+      clientSurface: body.clientSurface,
+      flags: remoteFlags,
+    }
   } catch (e) {
     if (!isInstallEvent) {
       restoreFeatureCounts(features)
@@ -245,6 +314,10 @@ export async function reportDailyActive(opts = {}) {
  * @param {{ configPath?: string }} [opts]
  */
 export function startDauReporter(opts = {}) {
+  const configPath = opts.configPath || resolveConfigPath()
+  setRemoteFeatureFlagsConfigPath(configPath)
+  loadRemoteFeatureFlagsFromDisk(configPath)
+
   if (isDisabled()) {
     console.info('[dau] 已禁用（LEMON_DAU_DISABLED），跳过上报')
     return () => {}
@@ -257,7 +330,6 @@ export function startDauReporter(opts = {}) {
     `[dau] 上报已启用 → ${getEndpoint()} · edition=${getDeployEdition()} · heartbeat=${Math.round(HEARTBEAT_MS / 60000)}m`,
   )
 
-  const configPath = opts.configPath || resolveConfigPath()
   lastBeatAt = Date.now()
 
   const beat = (event) => {
@@ -267,6 +339,9 @@ export function startDauReporter(opts = {}) {
   if (bootTimer) clearTimeout(bootTimer)
   bootTimer = setTimeout(() => {
     const run = async () => {
+      try {
+        await fetchRemoteFeatureFlagsOnce({ configPath })
+      } catch {}
       try {
         if (!hasInstallReported(configPath)) {
           await reportDailyActive({ configPath, event: 'install', force: true })

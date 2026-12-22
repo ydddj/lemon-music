@@ -562,6 +562,12 @@ export async function safeNeedleRequest(
       current = nextUrl
       continue
     }
+    // 供电台网关解析等需要知道最终落地 URL 的调用方
+    try {
+      Object.defineProperty(resp, 'finalUrl', { value: targetHref, enumerable: true, configurable: true })
+    } catch {
+      try { resp.finalUrl = targetHref } catch {}
+    }
     return resp
   }
   throw new SafeHttpUrlError('重定向次数过多')

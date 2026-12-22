@@ -106,7 +106,7 @@ curl -s "http://127.0.0.1:7983/rest/ping.view?u=USER&p=PASS&v=1.16.1&c=curl&f=js
 - 扫库：`startScan`、`getScanStatus`（对接柠檬本地库扫描任务）
 - 播客（**OpenSubsonic 官方协议**）：见下方 [播客接口说明](#podcast-api)
 - 网络电台（**Subsonic / OpenSubsonic**）：`getInternetRadioStations`、`createInternetRadioStation`、`updateInternetRadioStation`、`deleteInternetRadioStation`（见 [网络电台接口说明](#internet-radio-api)）
-- 公共电台目录 / 搜索（柠檬扩展 `radioBrowser`）：`getPublicRadioStations`（`scope=hot|cn`）、`searchPublicRadio`（`query` / `q`）（见 [公共目录接口](#public-radio-api)）
+- 公共电台目录 / 搜索（柠檬扩展 `radioBrowser`）：`getPublicRadioStations`（`scope=hot|cn|fm`）、`searchPublicRadio`（`query` / `q`）（见 [公共目录接口](#public-radio-api)）
 - 电台封面：列表 / 搜索的 `coverArt` → 标准 `getCoverArt`（`rb-…` 公共台、`ir-…` 收藏台；见 [电台封面客户端对接](#radio-cover-client)）
 - 情绪地图（柠檬扩展 `moodMap`）：见下方 [情绪地图接口](#mood-map-api)
 - 播放历史 / 排行 / 每日推荐（**有标准走标准，否则柠檬自定义**）：专辑 `getAlbumList2?type=recent|frequent`；歌曲/歌手见扩展 `songLists` / `playHistory` / `playRank`；`dailyMix` → `getDailyMix`（见 [曲目列表 / 播放历史 / 排行](#song-lists-api)）
@@ -236,7 +236,7 @@ App（Subsonic `/rest`）与柠檬 Web 共用**同一用户账号下的服务端
 
 | 能力 | 链接 | 主要参数 |
 | --- | --- | --- |
-| 公共目录 | [`getPublicRadioStations`](http://127.0.0.1:7983/rest/getPublicRadioStations.view) | `scope=hot\|cn`（默认 `hot`）；`size` / `limit`（默认 40，最大 100）；`offset`（换页） |
+| 公共目录 | [`getPublicRadioStations`](http://127.0.0.1:7983/rest/getPublicRadioStations.view) | `scope=hot\|cn\|fm`（默认 `hot`；`fm` 为国内 FM）；`size` / `limit`（默认 40，最大 100）；`offset`（换页） |
 | 搜索 | [`searchPublicRadio`](http://127.0.0.1:7983/rest/searchPublicRadio.view) | `query` / `q`；可选 `tag`、`countrycode` / `cc`、`country`；`size` / `limit`；`offset` |
 | 封面 | [`getCoverArt`](http://127.0.0.1:7983/rest/getCoverArt.view) | `id` = `rb-…`（有 favicon 时） |
 | 播放（可选） | [`stream`](http://127.0.0.1:7983/rest/stream.view) | `id` = `rb-…`；**优先**直连结果里的 `streamUrl` |

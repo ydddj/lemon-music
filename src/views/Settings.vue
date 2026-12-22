@@ -4,6 +4,70 @@
       <h2>设置</h2>
       <p class="settings-desc">按使用场景整理的偏好设置</p>
     </div>
+    <div
+      v-if="isAdminUser"
+      class="settings-network-bar"
+      role="group"
+      aria-label="网络"
+    >
+      <div class="settings-network-meta">
+        <span class="settings-network-kicker">网络</span>
+        <div class="settings-network-copy">
+          <span class="settings-network-title">公网 IPv6</span>
+          <span
+            v-if="listenHostRestarting"
+            class="settings-network-warn"
+          >正在重启服务以应用设置，请稍候…</span>
+          <span
+            v-else-if="listenHostInfo.pendingRestart"
+            class="settings-network-warn"
+          >已保存，进程尚未生效（当前 {{ listenHostInfo.runtimeHost }}）。请到应用中心停用再启用。</span>
+          <span
+            v-else-if="listenHostInfo.ipv6"
+            class="settings-network-hint"
+          >已监听 [::]:{{ listenHostInfo.port }}。域名需有 AAAA；直连失败请查日志 LISTEN_HOST。</span>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="settings-network-switch"
+        :class="{ on: listenHostInfo.ipv6, busy: listenHostSaving || listenHostRestarting }"
+        :aria-pressed="listenHostInfo.ipv6"
+        :disabled="listenHostSaving || listenHostRestarting"
+        :title="listenHostInfo.ipv6 ? '已开启，点击关闭' : '已关闭，点击开启'"
+        @click="onListenIpv6Click"
+      >
+        <span class="settings-network-switch-track" aria-hidden="true">
+          <span class="settings-network-switch-thumb" />
+        </span>
+        <span class="settings-network-switch-label">{{ listenHostInfo.ipv6 ? '开' : '关' }}</span>
+      </button>
+    </div>
+
+    <div
+      v-if="listenHostRestarting"
+      class="settings-restart-wait"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="settings-restart-wait-card">
+        <p class="settings-restart-wait-title">正在重启服务</p>
+        <p class="settings-restart-wait-desc">{{ listenHostRestartHint }}</p>
+      </div>
+    </div>
+
+    <ConfirmModal
+      :open="listenIpv6ConfirmOpen"
+      title="开启公网 IPv6？"
+      message="开启后进程将监听 [::] 端口，在公网 IPv6 环境下可能被外网直接访问，存在暴露风险。飞牛网页入口不依赖此项。"
+      confirm-text="确认开启"
+      cancel-text="取消"
+      danger
+      :busy="listenHostSaving"
+      busy-text="保存中…"
+      @confirm="confirmEnableListenIpv6"
+      @cancel="listenIpv6ConfirmOpen = false"
+    />
     <div class="settings-shell">
     <div ref="settingsNavRef" class="settings-tabs">
       <button
@@ -2135,6 +2199,7 @@ import {
   lyricHighlightColor as currentLyricHighlightColor,
 } from '../utils/lyricColors.js'
 import AppSelect from '../components/AppSelect.vue'
+import ConfirmModal from '../components/ConfirmModal.vue'
 import { applyDirToggle, isDirChecked, isDirPathUnder, normalizeDirPath } from '../utils/dirTreeExpand.js'
 import {
   PLATFORM_ORDER,
@@ -3392,6 +3457,18 @@ const needsPathSetup = ref(false)
 const pathsRuntimeIsContainer = ref(false)
 const mountInfo = ref(null)
 const mountProbeText = ref('')
+const listenHostInfo = reactive({
+  native: false,
+  ipv6: false,
+  host: '0.0.0.0',
+  runtimeHost: '0.0.0.0',
+  pendingRestart: false,
+  port: 7983,
+})
+const listenHostSaving = ref(false)
+const listenHostRestarting = ref(false)
+const listenHostRestartHint = ref('公网 IPv6 设置已保存，应用正在后台重启，页面会自动恢复…')
+const listenIpv6ConfirmOpen = ref(false)
 const ffmpegStatus = ref({
   available: false,
   path: '',
@@ -4450,6 +4527,7 @@ watch(() => route.query.tab, (tab) => {
 })
 
 onMounted(async () => {
+  loadListenHost()
   scrollSettingsToTop()
   try { await refreshPluginBootstrap() } catch {}
   const tabFromQuery = resolveSettingsTab(String(route.query.tab || '').trim())
@@ -4713,6 +4791,103 @@ async function disableFfmpeg() {
   }
 }
 
+async function loadListenHost() {
+  if (!isAdminUser.value) return
+  try {
+    const res = await api.settings.listenHost()
+    listenHostInfo.native = Boolean(res.native)
+    listenHostInfo.ipv6 = Boolean(res.ipv6)
+    listenHostInfo.host = String(res.host || '0.0.0.0')
+    listenHostInfo.runtimeHost = String(res.runtimeHost || res.host || '0.0.0.0')
+    listenHostInfo.pendingRestart = Boolean(res.pendingRestart)
+    listenHostInfo.port = Number(res.port) || 7983
+  } catch {
+    // 本地/接口失败时仍展示默认关闭态，避免顶部网络条不出现
+    listenHostInfo.native = false
+    listenHostInfo.ipv6 = false
+    listenHostInfo.host = '0.0.0.0'
+    listenHostInfo.runtimeHost = '0.0.0.0'
+    listenHostInfo.pendingRestart = false
+  }
+}
+
+function onListenIpv6Click() {
+  if (listenHostSaving.value || listenHostRestarting.value) return
+  if (listenHostInfo.ipv6) {
+    applyListenIpv6(false)
+    return
+  }
+  listenIpv6ConfirmOpen.value = true
+}
+
+async function confirmEnableListenIpv6() {
+  // 先关确认框，避免「保存后等重启时弹窗仍开着、看起来像要点两次」
+  listenIpv6ConfirmOpen.value = false
+  await applyListenIpv6(true)
+}
+
+async function waitListenHostRestart(expectedIpv6) {
+  listenHostRestarting.value = true
+  listenHostRestartHint.value = expectedIpv6
+    ? '已开启公网 IPv6，正在重启服务，请稍候…'
+    : '已关闭公网 IPv6，正在重启服务，请稍候…'
+  const started = Date.now()
+  const timeoutMs = 90000
+  // 先等进程退出，避免立刻打到旧进程
+  await new Promise((r) => setTimeout(r, 1500))
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const res = await api.settings.listenHost()
+      listenHostInfo.native = Boolean(res.native)
+      listenHostInfo.ipv6 = Boolean(res.ipv6)
+      listenHostInfo.host = String(res.host || '0.0.0.0')
+      listenHostInfo.runtimeHost = String(res.runtimeHost || res.host || '0.0.0.0')
+      listenHostInfo.pendingRestart = Boolean(res.pendingRestart)
+      listenHostInfo.port = Number(res.port) || 7983
+      const matched = Boolean(res.ipv6) === Boolean(expectedIpv6)
+      if (matched && !res.pendingRestart) {
+        listenHostRestartHint.value = '重启完成，设置已生效'
+        await new Promise((r) => setTimeout(r, 600))
+        listenHostRestarting.value = false
+        return true
+      }
+      listenHostRestartHint.value = res.pendingRestart
+        ? '服务已恢复，正在确认监听地址…'
+        : '服务已恢复，正在同步状态…'
+    } catch {
+      listenHostRestartHint.value = '等待服务重新上线…'
+    }
+    await new Promise((r) => setTimeout(r, 1500))
+  }
+  listenHostRestartHint.value = '等待超时。若页面异常，请手动刷新；仍未生效可到应用中心停用再启用。'
+  await loadListenHost()
+  listenHostRestarting.value = false
+  return false
+}
+
+async function applyListenIpv6(enabled) {
+  if (listenHostSaving.value || listenHostRestarting.value) return
+  listenHostSaving.value = true
+  try {
+    const res = await api.settings.updateListenHost({ ipv6: enabled })
+    listenHostInfo.ipv6 = Boolean(res.ipv6)
+    listenHostInfo.host = String(res.host || (enabled ? '::' : '0.0.0.0'))
+    listenHostInfo.runtimeHost = String(res.runtimeHost || listenHostInfo.runtimeHost)
+    listenHostInfo.pendingRestart = Boolean(res.pendingRestart)
+    if (res.restartScheduled || res.pendingRestart) {
+      // 先进入等待态再放下 saving，避免确认钮短暂可再点
+      listenHostRestarting.value = true
+      listenHostSaving.value = false
+      await waitListenHostRestart(Boolean(res.ipv6))
+      return
+    }
+  } catch {
+    // 静默失败；开关状态保持不变
+  } finally {
+    listenHostSaving.value = false
+  }
+}
+
 async function loadPaths() {
   try {
     const res = await api.paths.list()
@@ -4733,6 +4908,7 @@ async function loadPaths() {
     } else {
       mountProbeText.value = ''
     }
+    await loadListenHost()
     await loadLibraryStats()
     await loadScanSettings()
     initScanTreeExpansion()
@@ -6320,6 +6496,140 @@ function showToast(text, type = 'info') {
   line-height: 1.5;
 }
 
+.settings-network-bar {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+}
+.settings-network-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.settings-network-kicker {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.settings-network-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.settings-network-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.settings-network-warn {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #c45c26;
+}
+.settings-restart-wait {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg, #1a1410) 55%, transparent);
+  backdrop-filter: blur(2px);
+}
+.settings-restart-wait-card {
+  width: min(420px, 100%);
+  padding: 22px 20px;
+  border-radius: 14px;
+  background: var(--card, #2a211c);
+  border: 1px solid color-mix(in srgb, var(--accent, #f07018) 35%, transparent);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+  text-align: center;
+}
+.settings-restart-wait-title {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+  font-weight: 650;
+  color: var(--text, #f5ebe3);
+}
+.settings-restart-wait-desc {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: var(--text-muted, #c4b4a6);
+}
+.settings-network-hint {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-muted, #888);
+}
+.settings-network-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.settings-network-switch:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.settings-network-switch.on {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.settings-network-switch-track {
+  position: relative;
+  width: 36px;
+  height: 22px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  transition: background 0.18s ease;
+}
+.settings-network-switch.on .settings-network-switch-track {
+  background: var(--accent);
+}
+.settings-network-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.18s ease;
+}
+.settings-network-switch.on .settings-network-switch-thumb {
+  transform: translateX(14px);
+}
+.settings-network-switch-label {
+  min-width: 1.2em;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .settings-shell {
   flex: 1 1 0;
   min-height: 0;
@@ -6622,6 +6932,20 @@ function showToast(text, type = 'info') {
 .setting-item-label { font-size: 14px; font-weight: 500; margin-bottom: 2px; }
 .setting-item-label-hint { font-weight: 400; color: var(--text-muted); font-size: 12px; }
 .setting-item-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.setting-item-switch {
+  align-items: flex-start;
+}
+.setting-item-switch .setting-item-main {
+  flex: 1;
+  min-width: 0;
+}
+.setting-item-switch input[type='checkbox'] {
+  margin-top: 4px;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
 .setting-item-action {
   flex-shrink: 0;
   display: flex;
@@ -7883,6 +8207,13 @@ html[data-theme="light"] .source-probe-ratio.level-ok { color: #15803d; }
     overflow: visible;
   }
   .settings-head h2 { font-size: 18px; }
+  .settings-network-bar {
+    grid-template-columns: 1fr;
+    align-items: stretch;
+  }
+  .settings-network-switch {
+    justify-self: start;
+  }
   .settings-shell {
     flex: none;
   }

@@ -2618,24 +2618,32 @@ export function queryGenres(opts = {}) {
   return { items, total, page, limit }
 }
 
-/** 需要情绪分析的曲目：未分析 / 失败 / 文件已变（不因算法版本变更整库重跑） */
-export function listMoodAnalyzePending({ algoVersion = 1, limit = 0 } = {}) {
+/**
+ * 需要情绪分析的曲目：未分析 / 失败 / 文件已变。
+ * includeStale=true 时额外纳入旧算法版本（用于「按新算法重分析」）。
+ */
+export function listMoodAnalyzePending({ algoVersion = 1, limit = 0, includeStale = false } = {}) {
   ensureLibraryCacheTable()
   const db = getDB()
   if (!db) return []
-  void algoVersion // 保留参数兼容调用方；待分析不再按 version 过滤
+  const ver = Math.floor(Number(algoVersion) || 0)
+  const staleClause = includeStale && ver > 0
+    ? ' OR (mood_status = \'ok\' AND mood_version > 0 AND mood_version != ?)'
+    : ''
   const sql = `
-    SELECT file_path, mtime, size, title, artist, album, duration
+    SELECT file_path, mtime, size, title, artist, album, genre, duration
     FROM library_index
     WHERE mood_status = ''
        OR mood_status = 'pending'
        OR mood_status = 'error'
        OR ABS(mood_file_mtime - mtime) > 0.5
+       ${staleClause}
     ORDER BY mtime DESC
   `
+  const bind = includeStale && ver > 0 ? [ver] : []
   const rows = limit > 0
-    ? db.prepare(`${sql} LIMIT ?`).all(limit)
-    : db.prepare(sql).all()
+    ? db.prepare(`${sql} LIMIT ?`).all(...bind, limit)
+    : db.prepare(sql).all(...bind)
   return rows.map((r) => ({
     filePath: r.file_path,
     mtime: r.mtime || 0,
@@ -2643,6 +2651,7 @@ export function listMoodAnalyzePending({ algoVersion = 1, limit = 0 } = {}) {
     title: r.title || '',
     artist: r.artist || '',
     album: r.album || '',
+    genre: r.genre || '',
     duration: r.duration || 0,
   }))
 }

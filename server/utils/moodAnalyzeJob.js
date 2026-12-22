@@ -10,7 +10,6 @@ import {
   getActiveMoodAlgoVersion,
   getMoodAnalyzer,
   setMoodAnalyzerOverride,
-  MOOD_HEURISTIC_VERSION,
 } from './moodAnalyze.js'
 import { getLibraryScanStatus } from './libraryScanJob.js'
 import {
@@ -68,11 +67,11 @@ function emitProgress(extra = {}) {
   })
 }
 
-function maybeCalibrateHeuristic(force = false) {
-  if (getMoodAnalyzer() !== 'heuristic') return
+function maybeCalibrateLibrary(force = false) {
   if (!force && moodState.analyzed > 0 && moodState.analyzed % CALIBRATE_EVERY !== 0) return
   try {
-    const { updated } = recalibrateMoodPercentiles({ version: MOOD_HEURISTIC_VERSION })
+    const ver = getActiveMoodAlgoVersion()
+    const { updated } = recalibrateMoodPercentiles({ version: ver })
     if (updated > 0) {
       emitProgress({ text: `相对标定 ${updated} 首`, calibrated: updated })
     }
@@ -97,7 +96,12 @@ async function analyzeOne(item) {
     return 'error'
   }
 
-  const result = await analyzeTrackMood(filePath)
+  const result = await analyzeTrackMood(filePath, {
+    title: item.title || '',
+    artist: item.artist || '',
+    album: item.album || '',
+    genre: item.genre || '',
+  })
   updateMoodResult(filePath, {
     status: result.status,
     valence: result.valence,
@@ -114,19 +118,19 @@ async function analyzeOne(item) {
 }
 
 /**
- * @param {{ pending?: any[], chunkLimit?: number | null }} [opts]
+ * @param {{ pending?: any[], chunkLimit?: number | null, includeStale?: boolean }} [opts]
  * chunkLimit：自动补跑限流；null/0 表示全量（手动）
  */
-async function runMoodJob({ pending: presetPending = null, chunkLimit = null } = {}) {
+async function runMoodJob({ pending: presetPending = null, chunkLimit = null, includeStale = false } = {}) {
   try {
     moodState.phase = 'prepare'
     moodState.errorMsg = ''
-    emitProgress({ text: '准备分析队列' })
+    emitProgress({ text: includeStale ? '准备按新算法重分析…' : '准备分析队列' })
 
     const algoVersion = getActiveMoodAlgoVersion()
     let pending = Array.isArray(presetPending)
       ? presetPending
-      : listMoodAnalyzePending({ algoVersion })
+      : listMoodAnalyzePending({ algoVersion, includeStale })
     const limit = Number(chunkLimit) > 0 ? Math.floor(Number(chunkLimit)) : 0
     if (limit > 0 && pending.length > limit) {
       pending = pending.slice(0, limit)
@@ -140,9 +144,9 @@ async function runMoodJob({ pending: presetPending = null, chunkLimit = null } =
     emitProgress({ text: pending.length ? `分析 0/${pending.length}` : '无需分析' })
 
     if (!pending.length || abortRequested) {
-      if (!abortRequested && getMoodAnalyzer() === 'heuristic') {
+      if (!abortRequested) {
         moodState.phase = 'calibrate'
-        maybeCalibrateHeuristic(true)
+        maybeCalibrateLibrary(true)
       }
       moodState.phase = abortRequested ? 'idle' : 'done'
       moodState.running = false
@@ -166,14 +170,14 @@ async function runMoodJob({ pending: presetPending = null, chunkLimit = null } =
       }
       moodState.current = Math.min(i + batch.length, pending.length)
       emitProgress({ text: `分析 ${moodState.current}/${pending.length}` })
-      maybeCalibrateHeuristic(false)
+      maybeCalibrateLibrary(false)
       await new Promise((resolve) => setImmediate(resolve))
     }
 
-    if (!abortRequested && getMoodAnalyzer() === 'heuristic') {
+    if (!abortRequested) {
       moodState.phase = 'calibrate'
       emitProgress({ text: '正在按曲库相对分布标定…' })
-      maybeCalibrateHeuristic(true)
+      maybeCalibrateLibrary(true)
     }
 
     moodState.phase = abortRequested ? 'idle' : 'done'
@@ -198,9 +202,16 @@ async function runMoodJob({ pending: presetPending = null, chunkLimit = null } =
 
 /**
  * 启动本地情绪分析（与曲库扫描互斥）
- * @param {{ force?: boolean, analyzer?: string, chunkLimit?: number | null, pending?: any[] }} opts
+ * @param {{ force?: boolean, reanalyze?: boolean, analyzer?: string, chunkLimit?: number | null, pending?: any[] }} opts
+ * reanalyze：把旧算法版本也排进队列（新算法纠偏后用）
  */
-export function startMoodAnalyzeJob({ force = false, analyzer, chunkLimit = null, pending = null } = {}) {
+export function startMoodAnalyzeJob({
+  force = false,
+  reanalyze = false,
+  analyzer,
+  chunkLimit = null,
+  pending = null,
+} = {}) {
   const scan = getLibraryScanStatus()
   if (scan.running) {
     return {
@@ -211,7 +222,7 @@ export function startMoodAnalyzeJob({ force = false, analyzer, chunkLimit = null
   }
 
   if (moodState.running) {
-    if (!force) return getMoodAnalyzeStatus()
+    if (!force && !reanalyze) return getMoodAnalyzeStatus()
     abortRequested = true
   }
 
@@ -231,7 +242,7 @@ export function startMoodAnalyzeJob({ force = false, analyzer, chunkLimit = null
     finishedAt: 0,
   }
 
-  jobPromise = runMoodJob({ pending, chunkLimit }).finally(() => {
+  jobPromise = runMoodJob({ pending, chunkLimit, includeStale: Boolean(reanalyze) }).finally(() => {
     jobPromise = null
     abortRequested = false
   })

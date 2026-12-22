@@ -1,11 +1,12 @@
 /**
  * FPK 安装包落盘路径：
- * - 应用内静默升级：系统临时目录（无需用户到「下载目录」手动导入）
+ * - 应用内静默升级：CONFIG_PATH/cache（包用户可写；勿用易被 root 占住的 /tmp）
  * - 仅当自动安装不可用时：下载目录下的「柠檬音乐更新」，供应用中心手动选取
  */
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { getAppCacheSubdir } from './appPaths.js'
 import { getSharedDownloadSavePath } from './filePaths.js'
 
 /** 下载目录内的更新文件夹名（飞牛文件选择器可见；手动安装回退用） */
@@ -52,7 +53,18 @@ export function getFpkUpdateDir() {
 
 /** 应用内静默升级暂存目录（不占用用户下载目录，也无需手动导入） */
 export function getInAppInstallStagingDir() {
-  const dir = path.join(os.tmpdir(), 'lemon-music-inapp-update')
-  fs.mkdirSync(dir, { recursive: true })
-  return dir
+  const legacy = path.join(os.tmpdir(), 'lemon-music-inapp-update')
+  const dir = getAppCacheSubdir('inapp-update', { legacyPaths: [legacy] })
+  try {
+    fs.accessSync(dir, fs.constants.W_OK)
+    const probe = path.join(dir, `.w-${process.pid}`)
+    fs.writeFileSync(probe, '1')
+    try { fs.unlinkSync(probe) } catch {}
+    return dir
+  } catch {
+    // 飞牛上 /tmp 目录常被 root 创建后包用户不可写；退到 cache 下独立目录
+    const fallback = path.join(getAppCacheSubdir('inapp-update'), `w-${process.pid}`)
+    fs.mkdirSync(fallback, { recursive: true })
+    return fallback
+  }
 }

@@ -5,6 +5,13 @@
         <h1 class="page-title"><PodcastIcon :size="22" />播客</h1>
         <button type="button" class="back-btn" @click="goBack">← 返回</button>
         <button
+          v-if="pluginFlags.podcastPublicCatalog"
+          type="button"
+          class="catalog-entry"
+          title="公共目录"
+          @click="router.push('/podcasts/catalog')"
+        >公共目录</button>
+        <button
           type="button"
           class="fav-entry"
           title="收藏"
@@ -323,6 +330,7 @@
 import { computed, nextTick, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
+import { pluginFlags } from '../stores/plugins.js'
 import ClearableInput from '../components/ClearableInput.vue'
 import ListPager from '../components/ListPager.vue'
 import PodcastFeedEditModal from '../components/PodcastFeedEditModal.vue'
@@ -356,6 +364,7 @@ const feeds = ref([])
 const feedsPage = ref(1)
 const feedsCols = ref(5)
 const feedsMobile = ref(false)
+
 const subGridWrapEl = ref(null)
 let subGridObserver = null
 const feedsPageSize = computed(() => (
@@ -864,15 +873,18 @@ async function loadExtras() {
   } catch {}
 }
 
-async function loadFeeds() {
+async function loadFeeds({ quiet = false } = {}) {
   const hadCache = hydratePodcastsFromCache()
+  const prevCount = feeds.value.length
   // 有缓存先展示，不挡首屏；无缓存才亮整页 loading
-  if (!hadCache) loading.value = true
+  // keep-alive 回访（如从公共目录订阅返回）静默刷新，避免整页闪 loading
+  if (!quiet && !hadCache && !feeds.value.length) loading.value = true
   error.value = ''
   try {
     const res = await api.podcasts.list()
     // 服务端已按 created_at DESC，最新订阅在前
     feeds.value = res.data || res || []
+    if (quiet && feeds.value.length > prevCount) feedsPage.value = 1
     clampFeedsPage()
     persistPodcastsCache()
     runAfterPaint(() => { loadExtras() })
@@ -1027,7 +1039,8 @@ onMounted(() => {
   })
 })
 onActivated(() => {
-  loadExtras()
+  // 从公共目录 / 收藏等子页返回时，重新拉订阅列表
+  loadFeeds({ quiet: true })
   nextTick(() => {
     refreshHistoryNav()
     refreshUpdatesNav()
@@ -1369,8 +1382,28 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .back-btn:active { opacity: 0.7; }
-.fav-entry {
+.catalog-entry {
   margin-left: auto;
+  flex-shrink: 0;
+  height: 40px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.catalog-entry:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
+  color: var(--accent);
+}
+.catalog-entry:active { opacity: 0.85; }
+.fav-entry {
   flex-shrink: 0;
   width: 40px;
   height: 40px;
@@ -1627,6 +1660,11 @@ onUnmounted(() => {
   .section-label {
     margin: 14px 0 8px;
     font-size: 13px;
+  }
+  .catalog-entry {
+    height: 38px;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .history-nav { display: none; }
   .history-scroller { cursor: default; }

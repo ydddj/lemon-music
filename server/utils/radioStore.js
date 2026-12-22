@@ -7,6 +7,7 @@ import { getAppCacheSubdir } from './appPaths.js'
 import {
   ensureRadioBrowserIndexTables,
   getRadioBrowserIndexCount,
+  getRadioBrowserStationByUrlFromIndex,
   getRadioBrowserStationFromIndex,
   isRadioIndexFreshEnough,
   localIndexEnough,
@@ -163,37 +164,136 @@ function normalizeHttpUrl(raw) {
   }
 }
 
+const IMPORT_PLAYLIST_MAX_STATIONS = 500
+
+function playlistPathname(url) {
+  try {
+    return new URL(String(url || '')).pathname.toLowerCase()
+  } catch {
+    return String(url || '').split(/[?#]/)[0].toLowerCase()
+  }
+}
+
 function looksLikePlaylistUrl(url) {
-  const path = String(url || '').split('?')[0].toLowerCase()
-  return /\.(m3u8?|pls)$/i.test(path)
+  return /\.(m3u8?|pls)$/i.test(playlistPathname(url))
+}
+
+/** 分类电台列表（.m3u / .pls），不含 HLS 媒体清单 .m3u8 */
+export function isStationListPlaylistUrl(url) {
+  const p = playlistPathname(url)
+  if (/\.m3u8$/i.test(p)) return false
+  return /\.m3u$/i.test(p) || /\.pls$/i.test(p)
+}
+
+export function isHlsStreamUrl(url) {
+  return /\.m3u8(\?|#|$)/i.test(String(url || '').split('#')[0])
+}
+
+function isHlsUrl(url) {
+  return isHlsStreamUrl(url)
+}
+
+/** HLS 媒体/主播放列表特征（勿当「多台导入」） */
+function isHlsMediaOrMasterPlaylist(text) {
+  return /#EXT-X-(TARGETDURATION|MEDIA-SEQUENCE|STREAM-INF|KEY|MAP|ENDLIST|PLAYLIST-TYPE|BYTERANGE|DISCONTINUITY)/i
+    .test(String(text || ''))
+}
+
+function resolvePlaylistHref(raw, baseUrl = '') {
+  let u = String(raw || '').trim()
+  if (!u || u.startsWith('#')) return ''
+  if (baseUrl && !/^https?:\/\//i.test(u)) {
+    try { u = new URL(u, baseUrl).toString() } catch { return '' }
+  }
+  if (!/^https?:\/\//i.test(u)) return ''
+  return u
 }
 
 function parsePlaylistBody(text, baseUrl = '') {
+  return parsePlaylistEntries(text, baseUrl).map((e) => e.url).filter(Boolean)
+}
+
+/**
+ * 解析 m3u / pls 为电台条目（含 EXTINF 名称、封面、分组）。
+ * @returns {{ name: string, url: string, favicon: string, tags: string }[]}
+ */
+export function parsePlaylistEntries(text, baseUrl = '') {
   const body = String(text || '').replace(/^\uFEFF/, '')
-  const urls = []
-  const push = (raw) => {
-    let u = String(raw || '').trim()
-    if (!u || u.startsWith('#')) return
-    if (baseUrl && !/^https?:\/\//i.test(u)) {
-      try { u = new URL(u, baseUrl).toString() } catch { return }
-    }
-    if (!/^https?:\/\//i.test(u)) return
-    urls.push(u)
-  }
+  const entries = []
 
   if (/^\s*\[playlist\]/im.test(body)) {
-    for (const line of body.split(/\r?\n/)) {
-      const m = /^\s*File\d+\s*=\s*(.+)\s*$/i.exec(line)
-      if (m) push(m[1])
+    /** @type {Map<number, { url?: string, name?: string }>} */
+    const byIdx = new Map()
+    const touch = (idx) => {
+      let row = byIdx.get(idx)
+      if (!row) {
+        row = {}
+        byIdx.set(idx, row)
+      }
+      return row
     }
-  } else {
     for (const line of body.split(/\r?\n/)) {
-      const t = line.trim()
-      if (!t || t.startsWith('#')) continue
-      push(t)
+      const file = /^\s*File(\d+)\s*=\s*(.+)\s*$/i.exec(line)
+      if (file) {
+        const url = resolvePlaylistHref(file[2], baseUrl)
+        if (url) touch(Number(file[1])).url = url
+        continue
+      }
+      const title = /^\s*Title(\d+)\s*=\s*(.+)\s*$/i.exec(line)
+      if (title) {
+        touch(Number(title[1])).name = String(title[2] || '').trim()
+      }
     }
+    const idxs = [...byIdx.keys()].sort((a, b) => a - b)
+    for (const i of idxs) {
+      const row = byIdx.get(i)
+      if (!row?.url) continue
+      entries.push({
+        name: row.name || '',
+        url: row.url,
+        favicon: '',
+        tags: '',
+      })
+    }
+    return entries
   }
-  return urls
+
+  let pending = null
+  for (const line of body.split(/\r?\n/)) {
+    const t = line.trim()
+    if (!t) continue
+    if (/^#EXTINF:/i.test(t)) {
+      const comma = t.indexOf(',')
+      const meta = comma >= 0 ? t.slice(8, comma) : t.slice(8)
+      const name = comma >= 0 ? t.slice(comma + 1).trim() : ''
+      const logo = /(?:tvg-logo|logo)="([^"]*)"/i.exec(meta)?.[1]
+        || /(?:tvg-logo|logo)=([^\s,]+)/i.exec(meta)?.[1]
+        || ''
+      const group = /group-title="([^"]*)"/i.exec(meta)?.[1]
+        || /group-title=([^\s,]+)/i.exec(meta)?.[1]
+        || ''
+      pending = {
+        name,
+        favicon: logo ? resolvePlaylistHref(logo, baseUrl) || logo : '',
+        tags: group,
+      }
+      continue
+    }
+    if (t.startsWith('#')) continue
+    const url = resolvePlaylistHref(t, baseUrl)
+    if (!url) {
+      pending = null
+      continue
+    }
+    entries.push({
+      name: pending?.name || '',
+      url,
+      favicon: pending?.favicon || '',
+      tags: pending?.tags || '',
+    })
+    pending = null
+  }
+  return entries
 }
 
 async function fetchText(url) {
@@ -219,13 +319,65 @@ async function fetchText(url) {
   return String(buf || '')
 }
 
-function isHlsUrl(url) {
-  return /\.m3u8(\?|#|$)/i.test(String(url || '').split('#')[0])
+function shouldImportAsStationList(url, text, entries) {
+  if (!entries?.length) return false
+  if (isHlsUrl(url) || isHlsMediaOrMasterPlaylist(text)) return false
+  if (isStationListPlaylistUrl(url)) return true
+  // 无扩展名但含多条带名称的 EXTINF 流（同类分类列表）
+  return entries.length > 1 && entries.some((e) => e.name)
 }
 
 /**
- * 解析直链 / m3u / pls，返回可播的 http(s) 音频流地址。
- * 浏览器 <audio> 无法直接播 HLS（m3u8），遇到则换列表里的非 HLS 项或明确报错。
+ * 网关式电台地址（如 radio.0472.org/?id=）本身不像 m3u8，跟随跳转后才是 HLS。
+ * 必须拿到最终 URL 作为分片相对路径的 base，否则会一直缓冲。
+ */
+async function resolveOpaqueGatewayStream(url) {
+  const { assertPublicHttpUrl, safeNeedleRequest } = await import('./safeHttpUrl.js')
+  await assertPublicHttpUrl(url)
+  const res = await safeNeedleRequest('get', url, null, {
+    open_timeout: 12_000,
+    response_timeout: 12_000,
+    compressed: true,
+    decode_body: false,
+    headers: {
+      'User-Agent': RB_USER_AGENT,
+      Accept: '*/*',
+      Range: 'bytes=0-8191',
+      'Icy-MetaData': '1',
+    },
+  }, { maxRedirects: 6 })
+  const status = Number(res?.statusCode) || 0
+  if (status === 401 || status === 403 || status === 404 || status >= 500) {
+    throw new Error(`电台流不可用（HTTP ${status}）`)
+  }
+  const finalUrl = String(res?.finalUrl || url).trim() || url
+  let body = res?.body
+  if (typeof body === 'string') body = Buffer.from(body)
+  if (!Buffer.isBuffer(body)) body = Buffer.alloc(0)
+  const head = body.subarray(0, Math.min(body.length, 256)).toString('utf8')
+  const headers = res?.headers || {}
+  const ct = String(headers['content-type'] || headers['Content-Type'] || '')
+  const hlsBody = /^\s*#EXTM3U/im.test(head) || isHlsMediaOrMasterPlaylist(head)
+  const hlsType = /mpegurl|m3u8/i.test(ct)
+  if (isHlsUrl(finalUrl) || hlsBody || hlsType) return finalUrl
+  return finalUrl
+}
+
+function looksLikeOpaqueRadioGateway(url) {
+  try {
+    const u = new URL(String(url || ''))
+    const host = u.hostname.toLowerCase()
+    if (host === 'radio.0472.org' || host.endsWith('.0472.org')) return true
+    // 无明确扩展名的查询型网关（?id= / ?channel=）
+    if (!/\.(mp3|aac|m4a|ogg|opus|flac|m3u8?|pls)(\?|#|$)/i.test(u.pathname + u.search)) {
+      if (/[?&](id|channel|sid|stream)=/i.test(u.search)) return true
+    }
+  } catch {}
+  return false
+}
+
+/**
+ * 解析直链 / m3u / pls，返回可播的 http(s) 音频流地址（含 HLS .m3u8，由前端 hls.js 播放）。
  */
 export async function resolveStreamUrl(inputUrl) {
   const url = normalizeHttpUrl(inputUrl)
@@ -233,45 +385,258 @@ export async function resolveStreamUrl(inputUrl) {
   const { assertPublicHttpUrl } = await import('./safeHttpUrl.js')
   await assertPublicHttpUrl(url)
 
+  // 已是 HLS 清单：原样返回，交给播放端
+  if (isHlsUrl(url) && !isStationListPlaylistUrl(url)) {
+    return url
+  }
+
+  // 网关跳转型：先解析到真实 HLS/音频，避免当普通代理一直缓冲
+  if (!looksLikePlaylistUrl(url) && looksLikeOpaqueRadioGateway(url)) {
+    return resolveOpaqueGatewayStream(url)
+  }
+
   if (!looksLikePlaylistUrl(url)) {
-    if (isHlsUrl(url)) {
-      throw new Error('该电台为 HLS 流，当前播放器暂不支持，请换台或改用直链')
-    }
     return url
   }
 
   const text = await fetchText(url)
-  const candidates = parsePlaylistBody(text, url)
+  const entries = parsePlaylistEntries(text, url)
+  const candidates = entries.map((e) => e.url).filter(Boolean)
   if (!candidates.length) throw new Error('播放列表中没有可用的音频地址')
 
+  // 分类多台列表不应被「取第一条」当单台流；调用方应走 import
+  if (shouldImportAsStationList(url, text, entries)) {
+    throw new Error('这是电台列表地址，请使用「导入播放列表」批量添加')
+  }
+
   const pickPlayable = (list) => {
-    const nonHls = list.find((u) => !isHlsUrl(u) && !looksLikePlaylistUrl(u))
-    if (nonHls) return nonHls
+    // 优先普通直链，其次允许 HLS
+    const nonPlaylist = list.find((u) => !looksLikePlaylistUrl(u) || isHlsUrl(u))
+    if (nonPlaylist) return nonPlaylist
     const nestedPls = list.find((u) => looksLikePlaylistUrl(u) && !isHlsUrl(u))
     return nestedPls || ''
   }
 
-  // 嵌套一层 m3u/pls
   let chosen = pickPlayable(candidates)
   if (!chosen) {
     const first = candidates[0]
     if (looksLikePlaylistUrl(first) && first !== url && !isHlsUrl(first)) {
       const nested = await fetchText(first)
       const nestedUrls = parsePlaylistBody(nested, first)
-      chosen = pickPlayable(nestedUrls) || nestedUrls.find((u) => !isHlsUrl(u)) || ''
+      chosen = pickPlayable(nestedUrls) || nestedUrls[0] || ''
     }
   }
-  if (!chosen) {
-    if (candidates.some(isHlsUrl) || isHlsUrl(url)) {
-      throw new Error('该电台为 HLS 流，当前播放器暂不支持，请换台或改用直链')
-    }
-    chosen = candidates[0]
-  }
-  if (isHlsUrl(chosen)) {
-    throw new Error('该电台为 HLS 流，当前播放器暂不支持，请换台或改用直链')
-  }
+  if (!chosen) chosen = candidates[0]
   await assertPublicHttpUrl(chosen)
   return chosen
+}
+
+/**
+ * 从分类 .m3u / .pls（如 live.hacks.tools 电台分类）批量导入「我的电台」。
+ */
+export async function importStationsFromPlaylist(userId, playlistUrl, opts = {}) {
+  ensureRadioTables()
+  const url = normalizeHttpUrl(playlistUrl)
+  if (!url) throw new Error('请填写有效的播放列表地址（http/https）')
+
+  const text = await fetchText(url)
+  const entries = parsePlaylistEntries(text, url)
+  if (!entries.length) throw new Error('播放列表中没有可用的电台地址')
+  if (isHlsUrl(url) || isHlsMediaOrMasterPlaylist(text)) {
+    throw new Error('这是 HLS 流地址，请作为单个电台添加，而不是导入列表')
+  }
+
+  const limit = Math.min(
+    IMPORT_PLAYLIST_MAX_STATIONS,
+    Math.max(1, Number(opts.limit) || IMPORT_PLAYLIST_MAX_STATIONS),
+  )
+  const slice = entries.slice(0, limit)
+  const stations = []
+  let added = 0
+  let skipped = 0
+
+  for (const entry of slice) {
+    const existed = Boolean(getStationByUrl(userId, entry.url))
+    const st = await addStation(userId, {
+      name: entry.name || opts.name || '',
+      url: entry.url,
+      favicon: entry.favicon || opts.favicon || '',
+      tags: entry.tags || opts.tags || '',
+      homepage: opts.homepage || '',
+      source: 'user',
+      skipResolve: true,
+      forceSingle: true,
+      // EXTINF 已带台名/封面，避免每条再打 Radio Browser
+      skipEnrich: true,
+    })
+    if (existed) skipped += 1
+    else added += 1
+    if (st) stations.push(st)
+  }
+
+  return {
+    added,
+    skipped,
+    total: entries.length,
+    imported: stations.length,
+    truncated: entries.length > limit,
+    stations,
+  }
+}
+
+function getStationByUrl(userId, streamUrl) {
+  const db = getDB()
+  if (!db) return null
+  const url = normalizeHttpUrl(streamUrl)
+  if (!url) return null
+  const row = db.prepare(
+    'SELECT * FROM radio_stations WHERE user_id = ? AND url = ?',
+  ).get(String(userId), url)
+  return row ? rowToStation(row) : null
+}
+
+/** 名称是否像「未填 / 仅域名」——添加时可被目录反查覆盖 */
+function looksLikePlaceholderStationName(name, url) {
+  const n = String(name || '').trim()
+  if (!n || n === '未命名电台') return true
+  try {
+    const host = new URL(url).hostname || ''
+    if (host && (n === host || n === host.replace(/^www\./i, ''))) return true
+  } catch {}
+  // 无中文的纯域名样式（如误用其它站 hostname 当台名）也视为占位
+  if (!/[\u4e00-\u9fff]/.test(n) && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(n)) return true
+  return false
+}
+
+/** 国内 FM 分类列表（含 tvg-logo）；用于单台 m3u8 反查台名/封面。与公共目录 FM 同源，不含电视 IPTV */
+const CN_RADIO_CATALOG_URLS = [
+  'https://cdn.jsdelivr.net/gh/fanmingming/live@master/radio/m3u/fm.m3u',
+  'https://live.hacks.tools/radio/categories/综合广播.m3u',
+  'https://live.hacks.tools/radio/categories/音乐广播.m3u',
+  'https://live.hacks.tools/radio/categories/交通广播.m3u',
+]
+const CN_RADIO_CATALOG_TTL_MS = 12 * 60 * 60 * 1000
+/** @type {{ at: number, byUrl: Map<string, { name: string, favicon: string, tags: string }> } | null} */
+let cnRadioCatalogCache = null
+
+async function loadCnRadioCatalogByUrl() {
+  const now = Date.now()
+  if (cnRadioCatalogCache && now - cnRadioCatalogCache.at < CN_RADIO_CATALOG_TTL_MS) {
+    return cnRadioCatalogCache.byUrl
+  }
+  /** @type {Map<string, { name: string, favicon: string, tags: string }>} */
+  const byUrl = new Map()
+  await Promise.all(CN_RADIO_CATALOG_URLS.map(async (listUrl) => {
+    try {
+      const text = await fetchText(listUrl)
+      for (const entry of parsePlaylistEntries(text, listUrl)) {
+        const key = normalizeHttpUrl(entry.url) || entry.url
+        if (!key || byUrl.has(key)) continue
+        byUrl.set(key, {
+          name: entry.name || '',
+          favicon: entry.favicon || '',
+          tags: entry.tags || '',
+        })
+      }
+    } catch {}
+  }))
+  cnRadioCatalogCache = { at: now, byUrl }
+  return byUrl
+}
+
+async function lookupRadioBrowserMetaByUrl(url) {
+  try {
+    const local = getRadioBrowserStationByUrlFromIndex(url)
+    if (local?.name || local?.favicon || local?.homepage) {
+      return {
+        name: local.name || '',
+        favicon: local.favicon || '',
+        homepage: local.homepage || '',
+        tags: local.tags || '',
+        externalId: local.stationuuid || '',
+      }
+    }
+  } catch {}
+
+  try {
+    const base = await pickRadioBrowserBase()
+    const res = await needle(
+      'get',
+      `${base}/json/stations/byurl?url=${encodeURIComponent(url)}`,
+      null,
+      {
+        open_timeout: RB_TIMEOUT_MS,
+        response_timeout: RB_TIMEOUT_MS,
+        compressed: true,
+        json: true,
+        headers: { 'User-Agent': RB_USER_AGENT, Accept: 'application/json' },
+      },
+    )
+    const list = Array.isArray(res.body) ? res.body : []
+    const first = list[0]
+    if (!first) return null
+    const mapped = mapRbStation(first)
+    try { upsertRadioBrowserStations([mapped]) } catch {}
+    return {
+      name: mapped.name || '',
+      favicon: mapped.favicon || '',
+      homepage: mapped.homepage || '',
+      tags: mapped.tags || '',
+      externalId: mapped.stationuuid || '',
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 按流地址补全台名 / 封面 / 主页 / 标签。
+ * 单台 .m3u8 本身通常无封面；优先国内分类列表的 tvg-logo，其次 Radio Browser。
+ */
+export async function enrichStationMetaFromUrl(url, {
+  needName = true,
+  needCover = true,
+  needHomepage = true,
+  needTags = true,
+} = {}) {
+  const out = { name: '', favicon: '', homepage: '', tags: '', externalId: '' }
+  const target = normalizeHttpUrl(url)
+  if (!target) return out
+
+  if (needName || needCover || needTags) {
+    try {
+      const catalog = await loadCnRadioCatalogByUrl()
+      const hit = catalog.get(target)
+      if (hit) {
+        if (needName && hit.name) out.name = hit.name
+        if (needCover && hit.favicon) out.favicon = hit.favicon
+        if (needTags && hit.tags) out.tags = hit.tags
+      }
+    } catch {}
+  }
+
+  if (
+    (needName && !out.name)
+    || (needCover && !out.favicon)
+    || (needHomepage && !out.homepage)
+    || (needTags && !out.tags)
+  ) {
+    const rb = await lookupRadioBrowserMetaByUrl(target)
+    if (rb) {
+      if (!out.name && rb.name) out.name = rb.name
+      if (!out.favicon && rb.favicon) out.favicon = rb.favicon
+      if (!out.homepage && rb.homepage) out.homepage = rb.homepage
+      if (!out.tags && rb.tags) out.tags = rb.tags
+      if (rb.externalId) out.externalId = rb.externalId
+    }
+  }
+
+  // Radio Browser 常无 favicon：有中文台名时猜测 fanmingming 图床（添加时只存链接，不强制探测）
+  if (!out.favicon && out.name && /[\u4e00-\u9fff]/.test(out.name)) {
+    out.favicon = `https://live.fanmingming.com/radio/${encodeURIComponent(out.name)}.png`
+  }
+
+  return out
 }
 
 export async function addStation(userId, payload = {}) {
@@ -282,29 +647,94 @@ export async function addStation(userId, payload = {}) {
   const url = normalizeHttpUrl(payload.url)
   if (!url) throw new Error('请填写有效的流地址（http/https）')
 
+  // 分类列表 URL：自动批量导入（也可走 /stations/import）
+  if (!payload.skipResolve && !payload.forceSingle) {
+    if (isStationListPlaylistUrl(url) || (looksLikePlaylistUrl(url) && !isHlsUrl(url))) {
+      try {
+        const text = await fetchText(url)
+        const entries = parsePlaylistEntries(text, url)
+        if (shouldImportAsStationList(url, text, entries)) {
+          const result = await importStationsFromPlaylist(userId, url, {
+            name: payload.name,
+            favicon: payload.favicon || payload.cover || payload.imageUrl,
+            tags: payload.tags,
+            homepage: payload.homepage,
+          })
+          // 兼容旧客户端：data 仍给第一台；附带 import 汇总
+          const first = result.stations[0] || null
+          if (!first) throw new Error('播放列表中没有可用的电台地址')
+          first._import = {
+            added: result.added,
+            skipped: result.skipped,
+            total: result.total,
+            imported: result.imported,
+            truncated: result.truncated,
+          }
+          return first
+        }
+      } catch (e) {
+        // 非「应导入列表」的错误继续走单台逻辑；列表专用错误直接抛出
+        if (/电台列表|导入|没有可用的电台|HLS 流地址/.test(String(e?.message || ''))) throw e
+        // 拉取失败时若明确是 .m3u/.pls 列表地址，仍抛出
+        if (isStationListPlaylistUrl(url)) throw e
+      }
+    }
+  }
+
   let name = String(payload.name || '').trim()
+  let homepage = normalizeHttpUrl(payload.homepage) || ''
+  let coverRaw = String(payload.favicon || payload.cover || payload.imageUrl || '').trim()
+  let tags = String(payload.tags || '').trim().slice(0, 200)
+  const source = payload.source === 'radio-browser' ? 'radio-browser' : 'user'
+  let externalId = String(payload.externalId || payload.stationuuid || '').trim().slice(0, 80)
+
+  // 单台直链 / m3u8：未填名称或封面时，按流地址反查台名与 logo
+  const wantAutoName = !name || looksLikePlaceholderStationName(name, url)
+  const wantAutoCover = !coverRaw
+  if (!payload.skipEnrich && (wantAutoName || wantAutoCover || !homepage || !tags)) {
+    try {
+      const enriched = await enrichStationMetaFromUrl(url, {
+        needName: wantAutoName,
+        needCover: wantAutoCover,
+        needHomepage: !homepage,
+        needTags: !tags,
+      })
+      if (wantAutoName && enriched.name) name = enriched.name
+      if (wantAutoCover && enriched.favicon) coverRaw = enriched.favicon
+      if (!homepage && enriched.homepage) homepage = normalizeHttpUrl(enriched.homepage) || enriched.homepage
+      if (!tags && enriched.tags) tags = String(enriched.tags).trim().slice(0, 200)
+      if (!externalId && enriched.externalId) externalId = String(enriched.externalId).slice(0, 80)
+    } catch {}
+  }
+
   if (!name) {
     try { name = new URL(url).hostname || '未命名电台' } catch { name = '未命名电台' }
   }
 
-  const homepage = normalizeHttpUrl(payload.homepage) || ''
-  const coverRaw = String(payload.favicon || payload.cover || payload.imageUrl || '').trim()
-  const tags = String(payload.tags || '').trim().slice(0, 200)
-  const source = payload.source === 'radio-browser' ? 'radio-browser' : 'user'
-  const externalId = String(payload.externalId || payload.stationuuid || '').trim().slice(0, 80)
-
-  // 添加前尝试解析，尽早发现坏链（直链跳过网络探测，仅解析播放列表）
-  if (looksLikePlaylistUrl(url)) {
-    await resolveStreamUrl(url)
+  // 添加前校验：HLS 只做公网检查；普通播放列表尝试解析到可播地址
+  if (!payload.skipResolve) {
+    if (isHlsUrl(url)) {
+      const { assertPublicHttpUrl } = await import('./safeHttpUrl.js')
+      await assertPublicHttpUrl(url)
+    } else if (looksLikePlaylistUrl(url)) {
+      await resolveStreamUrl(url)
+    }
   }
 
   const existing = db.prepare(
     'SELECT * FROM radio_stations WHERE user_id = ? AND url = ?',
   ).get(String(userId), url)
   if (existing) {
-    // 已存在时若带了新封面，允许覆盖封面
-    if (coverRaw) {
-      return updateStation(userId, existing.id, { favicon: coverRaw })
+    // 已存在：补全缺失的名称/封面/主页/标签（不覆盖用户已填内容）
+    const patch = {}
+    if (coverRaw && !existing.favicon) patch.favicon = coverRaw
+    if (name && looksLikePlaceholderStationName(existing.name, existing.url) && !looksLikePlaceholderStationName(name, url)) {
+      patch.name = name
+    }
+    if (homepage && !existing.homepage) patch.homepage = homepage
+    if (tags && !existing.tags) patch.tags = tags
+    if (Object.keys(patch).length) {
+      return updateStation(userId, existing.id, patch)
     }
     return rowToStation(existing)
   }
@@ -470,7 +900,8 @@ function normalizeSearchArgs({
   const countryQ = String(country || '').trim()
   let codeQ = String(countrycode || '').trim().toUpperCase()
   if (!codeQ && /^[A-Z]{2}$/i.test(countryQ)) codeQ = countryQ.toUpperCase()
-  const orderKey = String(order || 'votes').toLowerCase() === 'random' ? 'random' : 'votes'
+  const rawOrder = String(order || 'votes').toLowerCase()
+  const orderKey = rawOrder === 'random' || rawOrder === 'quality' ? rawOrder : 'votes'
   const lim = Math.min(100, Math.max(1, Number(limit) || 40))
   const off = Math.max(0, Math.min(5000, Number(offset) || 0))
   return { name, tagQ, countryQ, codeQ, orderKey, lim, off }
@@ -551,9 +982,27 @@ function buildSearchMeta({
 
 /**
  * 带元信息的搜索（Web 用）：含本地索引总量、本页本地命中数。
+ * 无关键词的浏览推荐默认按连通延迟（quality）排序。
  */
 export async function searchRadioBrowserDetailed(opts = {}) {
   const args = normalizeSearchArgs(opts)
+  // 浏览推荐（无关键词 / 无指定 tag 检索）：优先 quality
+  const browsing = !args.name && !args.tagQ
+  const orderKey = browsing && args.orderKey === 'votes' ? 'quality' : args.orderKey
+  const rankedByLatency = orderKey === 'quality'
+
+  let liveOnly = false
+  if (rankedByLatency) {
+    try {
+      const { countLiveProbedStations } = await import('./radioBrowserIndex.js')
+      const liveCount = countLiveProbedStations({
+        countrycode: args.codeQ,
+      })
+      // 可用样本够一页时，推荐只推已连通的
+      liveOnly = liveCount >= Math.min(args.lim, 12)
+    } catch {}
+  }
+
   const query = {
     q: args.name,
     tag: args.tagQ,
@@ -561,7 +1010,8 @@ export async function searchRadioBrowserDetailed(opts = {}) {
     countrycode: args.codeQ,
     limit: args.lim,
     offset: args.off,
-    order: args.orderKey,
+    order: orderKey,
+    liveOnly,
   }
 
   let local = []
@@ -570,20 +1020,28 @@ export async function searchRadioBrowserDetailed(opts = {}) {
   } catch {}
   const localUuids = new Set(local.map((s) => s.stationuuid).filter(Boolean))
 
-  if (localIndexEnough(local, args.lim)) {
+  if (localIndexEnough(local, args.lim) || (rankedByLatency && local.length > 0)) {
     const stale = local.some((s) => !isRadioIndexFreshEnough(s))
-    if (stale || args.orderKey === 'random') {
-      scheduleSoftRemoteRefresh(query)
+    if (!rankedByLatency && (stale || args.orderKey === 'random')) {
+      scheduleSoftRemoteRefresh({ ...query, order: 'votes', liveOnly: false })
     }
     const data = local.slice(0, args.lim)
     return {
       data,
-      meta: buildSearchMeta({ data, from: 'local', localInPage: data.length }),
+      meta: {
+        ...buildSearchMeta({ data, from: 'local', localInPage: data.length }),
+        rankedBy: rankedByLatency ? 'latency' : (orderKey === 'random' ? 'random' : 'votes'),
+        liveOnly,
+      },
     }
   }
 
   try {
-    const remote = await fetchRadioBrowserRemote(query)
+    const remote = await fetchRadioBrowserRemote({
+      ...query,
+      order: orderKey === 'quality' ? 'votes' : orderKey,
+      liveOnly: false,
+    })
     if (remote.length) {
       // 同步回写公共电台索引，确保客户端拿到搜索结果后立刻点播时服务端可按索引验真
       try { upsertRadioBrowserStations(remote) } catch {}
@@ -592,20 +1050,32 @@ export async function searchRadioBrowserDetailed(opts = {}) {
       const localInPage = remote.filter((s) => localUuids.has(s.stationuuid)).length
       return {
         data: remote,
-        meta: buildSearchMeta({ data: remote, from: 'remote', localInPage }),
+        meta: {
+          ...buildSearchMeta({ data: remote, from: 'remote', localInPage }),
+          rankedBy: 'votes',
+          liveOnly: false,
+        },
       }
     }
     const data = local.slice(0, args.lim)
     return {
       data,
-      meta: buildSearchMeta({ data, from: 'local-fallback', localInPage: data.length }),
+      meta: {
+        ...buildSearchMeta({ data, from: 'local-fallback', localInPage: data.length }),
+        rankedBy: rankedByLatency ? 'latency' : 'votes',
+        liveOnly,
+      },
     }
   } catch (e) {
     if (local.length) {
       const data = local.slice(0, args.lim)
       return {
         data,
-        meta: buildSearchMeta({ data, from: 'local-fallback', localInPage: data.length }),
+        meta: {
+          ...buildSearchMeta({ data, from: 'local-fallback', localInPage: data.length }),
+          rankedBy: rankedByLatency ? 'latency' : 'votes',
+          liveOnly,
+        },
       }
     }
     throw e
@@ -646,6 +1116,8 @@ export async function getRadioBrowserStationByUuid(stationuuid) {
   const uuid = String(stationuuid || '').trim()
   if (!uuid) return null
   const local = getRadioBrowserStationFromIndex(uuid)
+  // 国内 FM（htfm-*）只存在于本地索引，勿打 Radio Browser
+  if (uuid.startsWith('htfm-')) return local
   if (local && isRadioIndexFreshEnough(local)) return local
   try {
     const remote = await getRadioBrowserStationByUuidRemote(uuid)
@@ -658,13 +1130,34 @@ export async function getRadioBrowserStationByUuid(stationuuid) {
 }
 
 /**
- * 公共目录快捷入口：hot=全球热门，cn=国内（countrycode=CN）
+ * 公共目录快捷入口：hot=全球热门，cn=国内（countrycode=CN），fm=国内 FM（hacks.tools 同源）
+ * 浏览态按连通延迟（quality）排序；可用样本足够时只推已连通台。
  */
 export async function listPublicRadioCatalog({ scope = 'hot', limit = 40, offset = 0 } = {}) {
-  const next = String(scope || 'hot').toLowerCase() === 'cn' ? 'cn' : 'hot'
-  return searchRadioBrowser({
-    countrycode: next === 'cn' ? 'CN' : '',
-    limit: next === 'cn' ? (limit || 48) : (limit || 24),
-    offset,
+  const next = String(scope || 'hot').toLowerCase()
+  const lim = next === 'hot' ? (limit || 24) : (limit || 48)
+  const off = Math.max(0, Number(offset) || 0)
+
+  if (next === 'fm') {
+    const { HACKS_FM_TAG } = await import('./hacksFmCatalog.js')
+    const { searchRadioBrowserIndex, countLiveProbedStations } = await import('./radioBrowserIndex.js')
+    const liveCount = countLiveProbedStations({ tag: HACKS_FM_TAG })
+    const liveOnly = liveCount >= Math.min(lim, 12)
+    return searchRadioBrowserIndex({
+      tag: HACKS_FM_TAG,
+      limit: lim,
+      offset: off,
+      order: 'quality',
+      liveOnly,
+    })
+  }
+
+  const countrycode = next === 'cn' ? 'CN' : ''
+  const { data } = await searchRadioBrowserDetailed({
+    countrycode,
+    limit: lim,
+    offset: off,
+    order: 'quality',
   })
+  return data
 }

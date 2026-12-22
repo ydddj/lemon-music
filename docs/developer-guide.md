@@ -270,7 +270,7 @@ lemon-muisc/
 
 ### 音乐库 / 路径 / 其它
 - GET `/library/tracks` · GET `/library/sync-state` · POST `/library/sync|scan-start|scan-batch` · GET `/library/scan-settings|scan-status` · PUT `/library/scan-settings`
-- GET/POST `/podcasts` · GET `/podcasts/{id}/episodes` · GET `/dlna/devices` · POST `/dlna/play` · GET `/dlna/status` · POST `/dlna/stop` · GET/POST `/dlna/session`
+- GET/POST `/podcasts` · GET `/podcasts/catalog` · GET `/podcasts/catalog/status` · GET `/podcasts/{id}/episodes`（详见 [podcasts.md](./podcasts.md)）· GET `/dlna/devices` · POST `/dlna/play` · GET `/dlna/status` · POST `/dlna/stop` · GET/POST `/dlna/session`
 - GET/PUT `/library/playlists` · GET/PUT `/library/user-data`
 - GET `/library/duplicates` · POST `/library/delete-files`(allowMissing 宽容幽灵记录) · POST `/library/organize`(scope: all|dir|files，按歌手迁移)
 - GET/POST/PUT/DELETE `/paths`(写操作 admin) · GET `/paths/stats` · PUT `/paths/download|download/mode|download/personal`

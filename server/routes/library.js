@@ -569,6 +569,7 @@ libraryRouter.post('/mood/analyze-start', requireAdmin, async (req, res) => {
     const { assertFfmpegFeatureReady } = await import('../utils/apePlay.js')
     await assertFfmpegFeatureReady('进行情绪分析')
     const force = Boolean(req.body?.force)
+    const reanalyze = Boolean(req.body?.reanalyze)
     const analyzer = String(req.body?.analyzer || '').toLowerCase()
     const useEssentia = analyzer === 'essentia'
     if (useEssentia) {
@@ -581,7 +582,8 @@ libraryRouter.post('/mood/analyze-start', requireAdmin, async (req, res) => {
       }
     }
     const mood = startMoodAnalyzeJob({
-      force,
+      force: force || reanalyze,
+      reanalyze,
       analyzer: useEssentia ? 'essentia' : (analyzer === 'heuristic' ? 'heuristic' : undefined),
     })
     if (mood.blocked) {
@@ -623,6 +625,7 @@ libraryRouter.get('/mood/ai-status', async (req, res) => {
   try {
     const doProbe = req.query.probe === '1' || req.query.probe === 'true'
     const snapshot = await getMoodAiSetupSnapshot({ probe: doProbe })
+    const { getMoodLlmPublicStatus } = await import('../utils/moodLlm.js')
     res.json({
       ok: true,
       data: {
@@ -630,6 +633,7 @@ libraryRouter.get('/mood/ai-status', async (req, res) => {
         models: getMoodModelsStatus(),
         analyzer: (await import('../utils/moodAnalyze.js')).getMoodAnalyzer(),
         algoVersion: getActiveMoodAlgoVersion(),
+        llm: getMoodLlmPublicStatus(null),
       },
     })
   } catch (e) {

@@ -76,6 +76,7 @@ export default defineConfig({
       '/api/play/local-ape': createStreamProxy(),
       '/api/play/local-smooth': createStreamProxy(),
       '/api/play/proxy': createStreamProxy(),
+      '/api/play/hls': createStreamProxy(),
       '/api/tag/cover': createStreamProxy(),
       '/api': { target: API_TARGET, changeOrigin: true, timeout: 0, proxyTimeout: 0 },
       '/ws': { target: WS_TARGET, ws: true },

@@ -470,12 +470,22 @@ export function resolveTlsListen() {
           fs.writeFileSync(httpsConfigPath(), `${JSON.stringify(snap, null, 2)}\n`, 'utf8')
         } catch {}
       } catch (e) {
-        // 复制失败时仍可直接读系统路径（权限允许时）
-        certPath = pair.certPath
-        keyPath = pair.keyPath
-        try {
-          console.warn(`[https] 复制飞牛证书到配置目录失败，尝试直读系统路径: ${e?.message || e}`)
-        } catch {}
+        // 低权限用户常无法读系统 ssls：优先沿用已有本地副本，再尝试直读系统路径
+        const localCert = path.join(configRoot(), 'ssl', 'server.crt')
+        const localKey = path.join(configRoot(), 'ssl', 'server.key')
+        if (readableFile(localCert) && readableFile(localKey)) {
+          certPath = localCert
+          keyPath = localKey
+          try {
+            console.warn(`[https] 复制飞牛证书失败，使用本地副本: ${e?.message || e}`)
+          } catch {}
+        } else {
+          certPath = pair.certPath
+          keyPath = pair.keyPath
+          try {
+            console.warn(`[https] 复制飞牛证书到配置目录失败，尝试直读系统路径: ${e?.message || e}`)
+          } catch {}
+        }
       }
     }
   }

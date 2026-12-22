@@ -18,6 +18,11 @@ export const FAIL_CLOSED_FLAGS = Object.freeze({
   hasLyricCoverMeta: true,
   sourcePolicy: 'disabled',
   onlineDisabled: true,
+  // 远程版权开关：bootstrap 未就绪时默认显示（避免首屏闪隐）
+  podcastPublicCatalog: true,
+  radioPublicCatalog: true,
+  officialStorePluginMv: true,
+  officialStorePluginOnlineSources: true,
 })
 
 const BOOTSTRAP_TTL_MS = 60_000
@@ -56,6 +61,10 @@ export function createPluginBootstrapStore(defaultFetcher = defaultBootstrapFetc
       hasLyricCoverMeta: f.hasLyricCoverMeta !== false,
       sourcePolicy: policy,
       onlineDisabled,
+      podcastPublicCatalog: f.podcastPublicCatalog !== false,
+      radioPublicCatalog: f.radioPublicCatalog !== false,
+      officialStorePluginMv: f.officialStorePluginMv !== false,
+      officialStorePluginOnlineSources: f.officialStorePluginOnlineSources !== false,
     }
   })
 

@@ -58,6 +58,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { currentUser, patchLocalUser, logout } from '../utils/auth.js'
 import { APP_ICON_URL } from '../utils/appIcon.js'
+import { toRouterPath } from '../utils/appBase.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -101,7 +102,7 @@ async function submit() {
     })
     if (res.user) patchLocalUser(res.user)
     const redirect = String(route.query.redirect || '').trim()
-    router.replace(redirect && redirect.startsWith('/') ? redirect : '/library')
+    router.replace(toRouterPath(redirect))
   } catch (e) {
     error.value = e.message || '保存失败'
     if (String(e.message || '').includes('未登录')) {

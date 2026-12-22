@@ -66,7 +66,7 @@ export function toPublicRadioStation(rb) {
   return out
 }
 
-/** 公共目录：hot / cn */
+/** 公共目录：hot / cn / fm */
 export async function getPublicRadioStations({ scope = 'hot', size = 40, offset = 0 } = {}) {
   const list = await listPublicRadioCatalog({ scope, limit: size, offset })
   return list.map(toPublicRadioStation).filter(Boolean)
@@ -101,6 +101,10 @@ async function proxyLiveStream(req, res, rawUrl) {
   }
   if (!/^https?:\/\//i.test(url)) {
     return { ok: false, code: 0, message: 'Invalid stream URL' }
+  }
+  // Subsonic stream 无法承载 HLS 分片清单；请用柠檬 Web 收听
+  if (/\.m3u8(\?|#|$)/i.test(url.split('#')[0])) {
+    return { ok: false, code: 0, message: '该电台为 HLS 流，请在柠檬 Web 端收听' }
   }
 
   const upstream = needle.get(url, {

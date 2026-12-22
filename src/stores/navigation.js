@@ -42,6 +42,7 @@ const ROUTE_PAGE_MAP = {
   Podcasts: 'podcasts',
   PodcastFeed: 'podcasts',
   PodcastFavorites: 'podcasts',
+  PodcastCatalog: 'podcasts',
   PluginMv: 'mv',
   PluginMvPlayer: 'mv',
   Radio: 'radio',

@@ -9,8 +9,8 @@ import { buildGithubAccelerateUrls } from './githubAccelerate.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT_PATH = path.join(__dirname, '../scripts/mood_essentia_predict.py')
 
-/** AI 通道算法版本（与启发式版本隔离，切换引擎会触发重分析） */
-export const MOOD_ESSENTIA_VERSION = 204
+/** AI 通道算法版本（与启发式版本隔离；「按新算法重分析」时覆盖旧版） */
+export const MOOD_ESSENTIA_VERSION = 208
 
 /**
  * Essentia 官方两段式情绪模型（配合使用，非二选一）：

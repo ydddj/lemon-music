@@ -93,14 +93,31 @@ def predict(audio_path: str, models_dir: str):
     if not rows:
         fail("模型无有效输出")
 
-    a_sum = sum(r[0] for r in rows)
-    v_sum = sum(r[1] for r in rows)
-    n = float(len(rows))
-    arousal_raw = a_sum / n
-    valence_raw = v_sum / n
+    def robust_mean(values):
+        """去掉首尾与极端帧，取中段中位数，减轻前奏/尾奏与偶发野点。"""
+        vals = [float(v) for v in values if v is not None]
+        if not vals:
+            return 0.0
+        if len(vals) == 1:
+            return vals[0]
+        # 丢掉前后各约 15%
+        trim = max(1, int(len(vals) * 0.15)) if len(vals) >= 8 else 0
+        core = vals[trim: len(vals) - trim] if trim else list(vals)
+        core.sort()
+        # 再裁剪上下各 10% 极端值
+        cut = max(0, int(len(core) * 0.1)) if len(core) >= 10 else 0
+        mid = core[cut: len(core) - cut] if cut else core
+        if not mid:
+            mid = core
+        n = len(mid)
+        if n % 2:
+            return mid[n // 2]
+        return 0.5 * (mid[n // 2 - 1] + mid[n // 2])
 
-    # 部分权重输出顺序可能是 [valence, arousal]；用元数据提示，默认按 Essentia 文档 arousal, valence
-    # 若数值都在 [1,9] 外则再做一次兜底归一
+    arousal_raw = robust_mean([r[0] for r in rows])
+    valence_raw = robust_mean([r[1] for r in rows])
+
+    # 部分权重输出顺序可能是 [valence, arousal]；默认按 Essentia 文档 arousal, valence
     def maybe_rescale(x):
         if 1.0 <= x <= 9.0:
             return map_1_9_to_signed(x)
@@ -120,6 +137,7 @@ def predict(audio_path: str, models_dir: str):
             "arousal": round(arousal_raw, 4),
             "valence": round(valence_raw, 4),
             "frames": len(rows),
+            "agg": "trimmed-median",
         },
     }, ensure_ascii=False))
 

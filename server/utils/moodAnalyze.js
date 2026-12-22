@@ -3,16 +3,23 @@ import fs from 'fs'
 import { assertFfmpegFeatureReady } from './apePlay.js'
 import { getMergedSettings } from './userSettings.js'
 import { MOOD_ESSENTIA_VERSION, predictMoodWithEssentia } from './moodAiEssentia.js'
+import { blendMoodWithTextPrior, computeMoodTextPrior } from './moodTextPrior.js'
+import { blendMoodWithLlm, getMoodLlmConfig, refineMoodWithLlm } from './moodLlm.js'
 
 /**
- * 算法版本：bump 后会触发全库重分析。
+ * 算法版本：手动「按新算法重分析」时会覆盖旧 version；自动补跑仍只处理未分析/改文件。
  * v2：跳过前奏、多频段能量、谱滚降/带宽、onset 密度、更稳的 BPM 与映射。
  * v3：降低低音惩罚、节奏纳入开心轴（矫枉过正，多数点挤到欢快）。
  * v4：开心↔悲伤以音色为主、快慢以节奏能量为主，两轴解耦并去掉正向偏置。
  * v5：多段中位数 + 粗 chroma 调式弱先验；库内百分位标定（相对分布，非绝对情绪）。
- * v204：Essentia emoMusic AI（效价/唤醒）测试通道。
+ * v6：歌名/风格文本先验纠偏「明亮编曲+伤感歌词」等；AI 与启发式轻度融合。
+ * v7：补强「爱与痛/心痛」等标题；强伤感歌名硬钳，避免仍落在开心半区。
+ * v8：怀旧/古风/梅花谣类标题纠偏（再唱梅花谣等不得判开心）。
+ * v9：可选 DeepSeek / OpenAI / 通义 在线 AI 情绪分析（OpenAI 兼容协议）。
+ * v205–v207：Essentia + 文本先验迭代。
+ * v208：同 v9 可选在线 AI 分析。
  */
-export const MOOD_HEURISTIC_VERSION = 5
+export const MOOD_HEURISTIC_VERSION = 9
 /** @deprecated 兼容旧引用；请用 getActiveMoodAlgoVersion() */
 export const MOOD_ALGO_VERSION = MOOD_HEURISTIC_VERSION
 
@@ -638,13 +645,94 @@ async function loadAnalysisSamples(filePath) {
   return pickEnergeticWindow(samples, SAMPLE_RATE, 36)
 }
 
+function applyTextPriorToMood(mood, meta, { maxMix = 0.42 } = {}) {
+  if (!mood) return mood
+  const prior = computeMoodTextPrior(meta || {})
+  const blended = blendMoodWithTextPrior(mood.valence, mood.arousal, prior, { maxMix })
+  return {
+    ...mood,
+    valence: Math.round(blended.valence * 1000) / 1000,
+    arousal: Math.round(blended.arousal * 1000) / 1000,
+    textPrior: prior.confidence > 0.08
+      ? { confidence: prior.confidence, valence: prior.valence, arousal: prior.arousal }
+      : undefined,
+  }
+}
+
+/** AI 与启发式融合：西方模型在华语曲上易偏，轻拉回本地特征 */
+function fuseAiWithHeuristic(aiMood, heurMood) {
+  if (!aiMood) return heurMood
+  if (!heurMood) return aiMood
+  const dv = Math.abs((aiMood.valence || 0) - (heurMood.valence || 0))
+  const da = Math.abs((aiMood.arousal || 0) - (heurMood.arousal || 0))
+  // 分歧大时多信启发式一点；接近时更信 AI
+  const disagree = clamp((dv + da) / 2, 0, 1)
+  const aiW = clamp(0.78 - disagree * 0.28, 0.5, 0.82)
+  const hW = 1 - aiW
+  return {
+    valence: Math.round(clamp(aiMood.valence * aiW + heurMood.valence * hW, -1, 1) * 1000) / 1000,
+    arousal: Math.round(clamp(aiMood.arousal * aiW + heurMood.arousal * hW, -1, 1) * 1000) / 1000,
+    bpm: heurMood.bpm || aiMood.bpm,
+  }
+}
+
+/** 可选在线 AI 情绪分析；未启用或失败时原样返回 */
+async function maybeApplyLlmRefine(mood, meta, engineBase) {
+  if (!mood) return mood
+  const cfg = getMoodLlmConfig(null)
+  if (!cfg.ready) return { ...mood, engine: engineBase || mood.engine }
+  try {
+    const llm = await refineMoodWithLlm(meta, mood, cfg)
+    if (!llm?.ok) {
+      return {
+        ...mood,
+        engine: engineBase || mood.engine,
+        llmError: llm?.error || 'llm-failed',
+      }
+    }
+    const blended = blendMoodWithLlm(mood, llm, { mix: 0.72 })
+    return {
+      ...blended,
+      engine: `${engineBase || mood.engine || 'heuristic'}+llm-${cfg.provider}`,
+    }
+  } catch (e) {
+    return {
+      ...mood,
+      engine: engineBase || mood.engine,
+      llmError: e?.message || String(e),
+    }
+  }
+}
+
+function finalizeMoodResult(mood, version, engineBase) {
+  const valence = Number(mood.valence)
+  const arousal = Number(mood.arousal)
+  return {
+    status: 'ok',
+    version,
+    engine: mood.engine || engineBase,
+    rawValence: valence,
+    rawArousal: arousal,
+    valence,
+    arousal,
+    bpm: mood.bpm,
+    ...(mood.llm ? { llm: mood.llm } : {}),
+    ...(mood.llmError ? { llmError: mood.llmError } : {}),
+    ...(mood.textPrior ? { textPrior: mood.textPrior } : {}),
+    ...(mood.fallbackError ? { fallbackError: mood.fallbackError } : {}),
+  }
+}
+
 /**
  * 分析单个音频文件的情绪坐标
+ * @param {string} filePath
+ * @param {{ title?: string, artist?: string, album?: string, genre?: string }} [meta]
  * @returns {Promise<{ status: string, valence?: number, arousal?: number, bpm?: number, version: number, engine?: string }>}
  */
-export async function analyzeTrackMood(filePath) {
+export async function analyzeTrackMood(filePath, meta = {}) {
   const version = getActiveMoodAlgoVersion()
   const analyzer = getMoodAnalyzer()
+  const trackMeta = { ...meta, filePath }
 
   let samples
   try {
@@ -667,49 +755,42 @@ export async function analyzeTrackMood(filePath) {
     if (!features) {
       return { status: 'skipped', version, reason: 'no-features' }
     }
+    const heurBase = analyzeHeuristicMultiSegment(samples) || featuresToMood(features)
     try {
       const ai = await predictMoodWithEssentia(filePath)
       if (ai?.ok && Number.isFinite(ai.valence) && Number.isFinite(ai.arousal)) {
-        return {
-          status: 'ok',
-          version: MOOD_ESSENTIA_VERSION,
-          engine: ai.engine || 'essentia-emomusic',
-          valence: Math.round(clamp(ai.valence, -1, 1) * 1000) / 1000,
-          arousal: Math.round(clamp(ai.arousal, -1, 1) * 1000) / 1000,
-          bpm: Math.round(features.bpm * 10) / 10,
-        }
+        const fused = fuseAiWithHeuristic(
+          { valence: ai.valence, arousal: ai.arousal, bpm: heurBase.bpm },
+          heurBase,
+        )
+        let mood = applyTextPriorToMood(fused, trackMeta, { maxMix: 0.38 })
+        mood = await maybeApplyLlmRefine(mood, trackMeta, ai.engine || 'essentia-emomusic')
+        return finalizeMoodResult({
+          ...mood,
+          bpm: Math.round((mood.bpm || heurBase.bpm) * 10) / 10,
+        }, MOOD_ESSENTIA_VERSION, mood.engine)
       }
-      const mood = analyzeHeuristicMultiSegment(samples) || featuresToMood(features)
-      return {
-        status: 'ok',
-        version: MOOD_ESSENTIA_VERSION,
-        engine: 'heuristic-fallback',
+      let mood = applyTextPriorToMood(heurBase, trackMeta)
+      mood = await maybeApplyLlmRefine(mood, trackMeta, 'heuristic-fallback')
+      return finalizeMoodResult({
+        ...mood,
         fallbackError: ai?.error || 'ai-failed',
-        ...mood,
-      }
+      }, MOOD_ESSENTIA_VERSION, mood.engine)
     } catch (e) {
-      const mood = analyzeHeuristicMultiSegment(samples) || featuresToMood(features)
-      return {
-        status: 'ok',
-        version: MOOD_ESSENTIA_VERSION,
-        engine: 'heuristic-fallback',
-        fallbackError: e.message || String(e),
+      let mood = applyTextPriorToMood(heurBase, trackMeta)
+      mood = await maybeApplyLlmRefine(mood, trackMeta, 'heuristic-fallback')
+      return finalizeMoodResult({
         ...mood,
-      }
+        fallbackError: e.message || String(e),
+      }, MOOD_ESSENTIA_VERSION, mood.engine)
     }
   }
 
-  const mood = analyzeHeuristicMultiSegment(samples)
-  if (!mood) {
+  const base = analyzeHeuristicMultiSegment(samples)
+  if (!base) {
     return { status: 'skipped', version, reason: 'no-features' }
   }
-  return {
-    status: 'ok',
-    version: MOOD_HEURISTIC_VERSION,
-    engine: 'heuristic',
-    // raw 与 valence 同值；库内百分位标定后只改展示坐标
-    rawValence: mood.valence,
-    rawArousal: mood.arousal,
-    ...mood,
-  }
+  let mood = applyTextPriorToMood(base, trackMeta, { maxMix: 0.45 })
+  mood = await maybeApplyLlmRefine(mood, trackMeta, 'heuristic')
+  return finalizeMoodResult(mood, MOOD_HEURISTIC_VERSION, mood.engine)
 }

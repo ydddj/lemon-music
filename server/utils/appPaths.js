@@ -32,6 +32,28 @@ export function getAppCacheDir() {
  * @param {string} name
  * @param {{ legacyPaths?: string[] }} [opts]
  */
+/**
+ * 插件 zip 上传/在线安装临时目录。
+ * 飞牛上 /tmp/lemon-plugin-upload 曾被 root 创建导致包用户 EACCES，
+ * 统一落到 CONFIG_PATH/cache/plugin-upload（可写），并尽量迁移旧目录。
+ */
+export function getPluginUploadDir() {
+  const legacy = path.join(os.tmpdir(), 'lemon-plugin-upload')
+  const dir = getAppCacheSubdir('plugin-upload', { legacyPaths: [legacy] })
+  // 若仍不可写（罕见：cache 属主错），退到唯一子目录再试一次
+  try {
+    fs.accessSync(dir, fs.constants.W_OK)
+    const probe = path.join(dir, `.w-${process.pid}`)
+    fs.writeFileSync(probe, '1')
+    try { fs.unlinkSync(probe) } catch {}
+    return dir
+  } catch {
+    const fallback = path.join(getAppCacheDir(), `plugin-upload-${process.pid}`)
+    try { fs.mkdirSync(fallback, { recursive: true }) } catch {}
+    return fallback
+  }
+}
+
 export function getAppCacheSubdir(name, { legacyPaths = [] } = {}) {
   const dir = path.join(getAppCacheDir(), String(name || 'misc'))
 

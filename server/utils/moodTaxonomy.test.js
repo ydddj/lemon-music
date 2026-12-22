@@ -13,6 +13,8 @@ test('classifyMoodPoint covers main categories', () => {
   assert.equal(classifyMoodPoint(-0.9, -0.2), 'sad')
   assert.equal(classifyMoodPoint(0.3, 0.95), 'fire')
   assert.equal(classifyMoodPoint(-0.3, -0.9), 'night')
+  // 中心弱信号不应总贴「旅行」
+  assert.notEqual(classifyMoodPoint(0, 0), 'travel')
 })
 
 test('mood tags commute / memory regions', () => {

@@ -1,8 +1,69 @@
 import { assertPublicHttpUrl, safeNeedleGet, SafeHttpUrlError } from './safeHttpUrl.js'
 
 const FETCH_TIMEOUT_MS = 60000
+/** GetPodcast 的 podwise 代理在国内常不可达，单独短超时并走 iTunes 回退 */
+const PODWISE_TIMEOUT_MS = 12_000
 /** 喜马拉雅等长专辑 RSS 常超过 8MB；苹果播客可订阅，这里放宽。单集数量不截断，以完整入库为准 */
 const MAX_BYTES = 32 * 1024 * 1024
+
+const itunesFeedCache = new Map()
+
+export function isPodwiseRssUrl(url) {
+  try {
+    return /(^|\.)rssgen\.podwise\.ai$/i.test(new URL(String(url || '').trim()).hostname)
+  } catch {
+    return false
+  }
+}
+
+/** 通过 Apple Podcasts lookup 解析真实 RSS（带内存缓存） */
+export async function resolveItunesPodcastFeedUrl(itunesId) {
+  const id = String(itunesId || '').trim()
+  if (!/^\d{5,15}$/.test(id)) return ''
+  if (itunesFeedCache.has(id)) return itunesFeedCache.get(id)
+  try {
+    await assertPublicHttpUrl(`https://itunes.apple.com/lookup?id=${encodeURIComponent(id)}`)
+    const res = await safeNeedleGet(
+      `https://itunes.apple.com/lookup?id=${encodeURIComponent(id)}&entity=podcast`,
+      {
+        parse_response: true,
+        timeout: 15_000,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'LemonMusic/1.2 (podcast; itunes-lookup)',
+        },
+      },
+    )
+    const status = res.statusCode || 0
+    if (status >= 400) {
+      itunesFeedCache.set(id, '')
+      return ''
+    }
+    const body = typeof res.body === 'string'
+      ? JSON.parse(res.body)
+      : (res.body && typeof res.body === 'object' ? res.body : null)
+    const feedUrl = String(body?.results?.[0]?.feedUrl || '').trim()
+    const ok = /^https?:\/\//i.test(feedUrl) ? feedUrl : ''
+    itunesFeedCache.set(id, ok)
+    return ok
+  } catch {
+    itunesFeedCache.set(id, '')
+    return ''
+  }
+}
+
+/**
+ * GetPodcast 的 rssgen.podwise.ai 常不可达：若有 iTunes ID 则换成官方 feedUrl。
+ * @returns {Promise<string>} 可用的 RSS，失败时返回原 URL
+ */
+export async function preferReachablePodcastRss(feedUrl, { itunesId = '' } = {}) {
+  const url = String(feedUrl || '').trim()
+  if (!url || !isPodwiseRssUrl(url)) return url
+  const id = String(itunesId || '').trim()
+  if (!id) return url
+  const alt = await resolveItunesPodcastFeedUrl(id)
+  return alt || url
+}
 
 function stripCdata(s) {
   return String(s || '')
@@ -131,10 +192,7 @@ function looksLikeHtml(text, contentType) {
   return /<!doctype html|<html[\s>]/.test(head)
 }
 
-export async function fetchPodcastFeed(feedUrl) {
-  const url = String(feedUrl || '').trim()
-  if (!/^https?:\/\//i.test(url)) throw new Error('请填写 http(s) 播客 RSS 地址')
-  if (isLikelyWebPageUrl(url)) throw new Error(WEB_PAGE_HINT)
+async function fetchPodcastFeedXml(url, timeoutMs = FETCH_TIMEOUT_MS) {
   try {
     await assertPublicHttpUrl(url)
   } catch (e) {
@@ -143,7 +201,7 @@ export async function fetchPodcastFeed(feedUrl) {
   }
   const res = await safeNeedleGet(url, {
     parse_response: false,
-    timeout: FETCH_TIMEOUT_MS,
+    timeout: timeoutMs,
     headers: {
       Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
       'User-Agent': 'iTunes/16.0 LemonMusic/1.2 (podcast)',
@@ -164,5 +222,37 @@ export async function fetchPodcastFeed(feedUrl) {
   const meta = parseChannel(xml)
   const episodes = parseItems(xml)
   if (!meta.title && !episodes.length) throw new Error('未能解析到节目，请确认是播客 RSS')
-  return { meta, episodes, xmlBytes: buf.length }
+  return { meta, episodes, xmlBytes: buf.length, resolvedUrl: url }
+}
+
+/**
+ * @param {string} feedUrl
+ * @param {{ itunesId?: string }} [opts]
+ */
+export async function fetchPodcastFeed(feedUrl, opts = {}) {
+  let url = String(feedUrl || '').trim()
+  if (!/^https?:\/\//i.test(url)) throw new Error('请填写 http(s) 播客 RSS 地址')
+  if (isLikelyWebPageUrl(url)) throw new Error(WEB_PAGE_HINT)
+
+  const itunesId = String(opts.itunesId || '').trim()
+  if (isPodwiseRssUrl(url) && itunesId) {
+    const alt = await resolveItunesPodcastFeedUrl(itunesId)
+    if (alt) url = alt
+  }
+
+  if (isPodwiseRssUrl(url)) {
+    try {
+      return await fetchPodcastFeedXml(url, PODWISE_TIMEOUT_MS)
+    } catch (e) {
+      if (itunesId) {
+        const alt = await resolveItunesPodcastFeedUrl(itunesId)
+        if (alt && alt !== url) return fetchPodcastFeedXml(alt)
+      }
+      throw new Error(
+        '该 GetPodcast 代理源暂时无法访问，请改用声链目录中的同名播客，或粘贴喜马拉雅 / Apple Podcasts 的 RSS',
+      )
+    }
+  }
+
+  return fetchPodcastFeedXml(url)
 }
