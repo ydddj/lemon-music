@@ -256,9 +256,21 @@ function assertHttpUrl(url, label = '地址') {
   return u
 }
 
-/** SSRF 防护：自定义商店/插件包地址必须为可解析的公网 http(s) 地址 */
+/**
+ * SSRF 防护：自定义商店/插件包地址必须为公网 http(s)。
+ * GitHub 源站在部分网络会被 DNS 污染（如解析到 0.0.0.0），但目录/包下载会走加速镜像；
+ * 对已知 GitHub 主机仅做字面量公网形态校验，真实请求仍由 safeNeedleGet 对每个候选 URL 做完整 SSRF。
+ */
 async function assertPublicStoreUrl(url, label = '地址') {
   const u = assertHttpUrl(url, label)
+  if (isGithubOriginUrl(u)) {
+    if (!isLikelyPublicHttpUrl(u)) {
+      throw Object.assign(new Error(`${label}不可使用内网或非法主机地址`), {
+        code: 'INVALID_STORE_URL',
+      })
+    }
+    return u
+  }
   try {
     await assertPublicHttpUrl(u)
   } catch (e) {

@@ -30,6 +30,7 @@ const {
   getPluginStoreCatalogInfo,
   installPluginFromOnline,
   normalizeControlledErrorCode,
+  normalizeStoreCatalogUrl,
   removePluginStoreCatalog,
   sanitizeErrorDetails,
   sanitizeStoreErrorMessage,
@@ -580,6 +581,33 @@ test('按 storeId 单源查询、精准安装与 HTTP 路由状态码/鉴权守�
   } finally {
     await closeServer(zipSrv)
   }
+})
+
+test('GitHub 商店: 解开 gh-proxy/blob，源站 DNS 污染时入口仍可校验（拉取走加速候选）', async () => {
+  const input = 'https://gh-proxy.org/https://github.com/ydddj/lemon-music-plugins/blob/main/catalog.json'
+  assert.equal(
+    normalizeStoreCatalogUrl(input),
+    'https://raw.githubusercontent.com/ydddj/lemon-music-plugins/main/catalog.json',
+  )
+  // 不注入 assertUrlFn：走真实 assertPublicStoreUrl。GitHub 源站即使本机 DNS 污染也不应在入口被拒。
+  const checked = await fetchAndValidateStoreCatalog(input, {
+    fetchJsonFn: async () => ({
+      version: 1,
+      plugins: [
+        {
+          id: 'demo.plugin',
+          name: 'Demo',
+          version: '1.0.0',
+          zipUrl: 'https://raw.githubusercontent.com/ydddj/lemon-music-plugins/main/demo.zip',
+        },
+      ],
+    }),
+  })
+  assert.equal(checked.validCount, 1)
+  await assert.rejects(
+    () => fetchAndValidateStoreCatalog('https://user:pass@raw.githubusercontent.com/ydddj/lemon-music-plugins/main/catalog.json'),
+    (err) => err?.code === 'INVALID_STORE_URL',
+  )
 })
 
 test('安全边界: SSRF 拦截（配置篡改 + 安装包内网地址）与 tryLocalZipForUrl 仅限官方仓库', async () => {

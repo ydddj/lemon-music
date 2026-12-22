@@ -379,7 +379,7 @@
                 :disabled="storeBusy"
                 @keydown.enter.prevent="submitStoreForm"
               />
-              <span class="tip">须为规范 catalog.json（含 plugins 数组即可，可为空）。添加校验通过后自动启用。</span>
+              <span class="tip">须为规范 catalog.json（含 plugins 数组即可，可为空）。GitHub 可用 raw / blob 地址（会自动加速），也可填 jsDelivr；不必再套一层 gh-proxy。添加校验通过后自动启用。</span>
             </label>
             <div class="store-form-actions">
               <button type="button" class="btn-primary btn-sm" :disabled="storeBusy || !storeFormUrl.trim()" @click="submitStoreForm">

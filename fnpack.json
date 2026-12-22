@@ -36,23 +36,6 @@
       "is_docker": false,
       "service_port": "7983",
       "releases": {
-        "1.2.28": {
-          "changelog": "本版重点；安全加固：流媒体 ticket、插件门控、多用户隔离与 CORS 等；初始化管理员账户创建流程（取消默认弱口令体验）；播放：ended 后点播归零、双声叠加、局域网缓冲不出声、公网弱网误提示；默认试听音质改为「原音质」；安装包",
-          "updated_at": "2026-12-08T19:38:38+08:00",
-          "os_min_version": "1.1.3100",
-          "packages": {
-            "x86": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.28/lemon-music-1.2.28-x86.fpk",
-              "sha256": "005afb409f899f8550a90dc0ab84b3e3ea678c6a3d7916ce304ce9a5f8eb1a3a",
-              "size": 6940764
-            },
-            "arm": {
-              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.28/lemon-music-1.2.28-arm.fpk",
-              "sha256": "1202acdb5cd4c28a6db5ac8d5d16258f9290f0b0be331305b05e37ce5d28943e",
-              "size": 6940769
-            }
-          }
-        },
         "1.2.29": {
           "changelog": "本版重点；飞牛路径选择：网关 `/app-auth` 与直连 `:7983` 兜底；设置支持手动输入目录；挂载路径对象不会再显示成 `[object Object]`；默认头像改为透明耳机图标；未设置头像时使用该默认图；在线插件安装：仅 GitHub 链接才套加速器，其它直链接直连；插件商店目录更新（保留官方播客/电台，新增社区插件条目）；音源监测：多关键词 / 多候选曲 / 音质回退，降低误判；搜索空结果不再自动关闭平台",
           "updated_at": "2026-12-08T23:49:42+08:00",
@@ -237,6 +220,23 @@
               "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.39/lemon-music-1.2.39-arm.fpk",
               "sha256": "b87420ed26bf4528e03b93bdea8dc8f3307a6c286ebcf2fe7a0ffe3e8f849962",
               "size": 7371953
+            }
+          }
+        },
+        "1.2.40": {
+          "changelog": "本版重点；第三方插件商店：GitHub catalog 在国内 DNS 污染时不再被误判为「内网地址」；添加商店时自动解开 gh-proxy / blob 页地址，拉取仍走加速镜像与 SSRF 护栏；商店表单提示改为推荐 raw / jsDelivr，不必再手动套一层代理；安装包",
+          "updated_at": "2026-12-21T12:10:52+08:00",
+          "os_min_version": "1.1.3100",
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.40/lemon-music-1.2.40-x86.fpk",
+              "sha256": "a52ec830426c1b6395c156f44ebf48d3f7e7a3b5973a1145ea4603fef1ca68dc",
+              "size": 7372035
+            },
+            "arm": {
+              "download_url": "https://github.com/jia070310/lemon-music/releases/download/v1.2.40/lemon-music-1.2.40-arm.fpk",
+              "sha256": "8cdd00dd328177e748418711381b0182e3f7785889628f413c952d3a7140c2bc",
+              "size": 7372044
             }
           }
         }
